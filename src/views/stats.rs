@@ -8,7 +8,7 @@ use crate::state::{App, Sheet};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
 use crate::ui;
 use rune::{El, ScrollSpec, col, el, row, text};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// What some days of reading add up to.
 #[derive(Default)]
@@ -37,6 +37,30 @@ impl Tally {
     fn streak(&self, today: i32) -> usize {
         let last = if self.days.contains(&today) { today } else { today - 1 };
         (0..).take_while(|back| self.days.contains(&(last - back))).count()
+    }
+}
+
+/// The words a minute that tell how long a book takes: the reader's own in that book once
+/// ten minutes of it are counted, else the reader's own in the whole library, else 250.
+pub struct Pace {
+    books: HashMap<BookId, i64>,
+    library: i64,
+}
+
+impl Pace {
+    pub fn of(reading: &[Read]) -> Pace {
+        let mut by_book: HashMap<BookId, Vec<&Read>> = HashMap::new();
+        for read in reading {
+            by_book.entry(read.book).or_default().push(read);
+        }
+        let steady = |read: Tally| read.speed().filter(|_| read.seconds >= 600);
+        Pace { books: by_book.into_iter().filter_map(|(book, rows)| Some((book, steady(tally(rows))?))).collect(), library: tally(reading).speed().unwrap_or(250) }
+    }
+
+    /// How long the whole book takes at that pace, where its words are counted.
+    pub fn time_to_read(&self, book: &BookRow) -> Option<String> {
+        let speed = self.books.get(&book.id).copied().unwrap_or(self.library).max(1);
+        (book.words > 0).then(|| span(book.words as i64 * 60 / speed))
     }
 }
 
@@ -248,7 +272,8 @@ pub fn sheet(s: &App, id: BookId) -> El {
         .child(figure("Days read", read.days.len().to_string(), &p))
         .child(figure("First read", days(read.days.first()), &p))
         .child(figure("Last read", days(read.days.last()), &p))
-        .child(figure("Time left at your speed", dash(left), &p));
+        .child(figure("Time left at your speed", dash(left), &p))
+        .child(figure("The whole book", dash(Pace::of(&s.data.reading).time_to_read(book)), &p));
     let close = ui::button("close-stats", "Close", s).on_press(|s: &mut App| s.sheet = None);
     // Over the reader, the book is open already.
     let buttons = if s.reader.is_some() {
@@ -260,4 +285,22 @@ pub fn sheet(s: &App, id: BookId) -> El {
         }))
     };
     ui::sheet("book-stats", 560.0, col().gap(28.0).child(about).child(figures).child(chart(reading, today, s.pointed, &p)).child(buttons))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_book_takes_its_words_at_the_readers_own_pace() {
+        let read = |book, seconds, words| Read { book, day: 1, seconds, words };
+        let book = |id, words| BookRow { id, words, ..BookRow::default() };
+        // Ten minutes in book 1 at 300 words a minute. Two minutes in book 2 are too few to go by.
+        let pace = Pace::of(&[read(1, 600, 3_000), read(2, 120, 200)]);
+        assert_eq!(pace.time_to_read(&book(1, 30_000)).as_deref(), Some("1 h 40 min"));
+        // 3,200 words in 12 minutes over the library: 266 words a minute.
+        assert_eq!(pace.time_to_read(&book(2, 26_600)).as_deref(), Some("1 h 40 min"));
+        assert_eq!(pace.time_to_read(&book(3, 0)), None);
+        assert_eq!(Pace::of(&[]).time_to_read(&book(3, 15_000)).as_deref(), Some("1 h 0 min"));
+    }
 }

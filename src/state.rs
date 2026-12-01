@@ -48,6 +48,7 @@ pub enum SortBy {
     Tags,
     Rating,
     Format,
+    Words,
     Column(i64),
 }
 
@@ -564,6 +565,7 @@ fn compare(a: &BookRow, b: &BookRow, by: SortBy) -> std::cmp::Ordering {
         SortBy::Tags => text(&a.tags.join(", "), &b.tags.join(", ")),
         SortBy::Rating => a.rating.cmp(&b.rating),
         SortBy::Format => a.format.cmp(&b.format),
+        SortBy::Words => a.words.cmp(&b.words),
         SortBy::Column(id) => text(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
     }
 }

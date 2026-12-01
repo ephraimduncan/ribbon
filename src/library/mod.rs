@@ -44,7 +44,7 @@ impl Library {
     fn record(&self, file: &Path, format: &str, parsed: &book::Book, now: i64) -> Result<BookId, String> {
         let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
         let cover = parsed.cover.as_deref().and_then(thumbnail);
-        self.db.add_book(&self.relative(file), format, &parsed.meta, size, cover.as_deref(), now).map_err(|e| e.to_string())
+        self.db.add_book(&self.relative(file), format, &parsed.meta, (size, parsed.words()), cover.as_deref(), now).map_err(|e| e.to_string())
     }
 
     pub(crate) fn relative(&self, file: &Path) -> String {
@@ -117,7 +117,22 @@ impl Library {
                 self.record(&file, format, &parsed, now)?;
             }
         }
-        self.find_covers(&books)
+        self.find_covers(&books)?;
+        self.count_words(&books)
+    }
+
+    /// Counts the words of the books that came in before Ribbon kept the count. A book
+    /// whose file does not open keeps 0, and the count is not tried again.
+    fn count_words(&self, books: &[BookRow]) -> Result<(), String> {
+        if self.db.setting("words-counted").is_some() {
+            return Ok(());
+        }
+        for book in books.iter().filter(|b| b.words == 0) {
+            if let Ok(parsed) = book::open(&self.path_of(book)) {
+                self.db.set_words(book.id, parsed.words()).map_err(|e| e.to_string())?;
+            }
+        }
+        self.db.set_setting("words-counted", "1").map_err(|e| e.to_string())
     }
 
     /// Looks again in the files of the books that have no cover, once for each revision of the

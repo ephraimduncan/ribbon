@@ -358,7 +358,7 @@ fn stock(lib: &Library) {
         let size = if i == 0 { 2_580_000 } else { 2_540_000 };
         // The three books with no metadata came in this week; the rest are older.
         let added = NOW - if i < 3 { DAY } else { (40 + i as i64) * DAY };
-        let Ok(id) = db.add_book(&path, b.format, &meta, size, cover.as_deref(), added) else { continue };
+        let Ok(id) = db.add_book(&path, b.format, &meta, (size, size as usize / 6), cover.as_deref(), added) else { continue };
         let _ = db.set_rating(id, b.rating);
         let _ = db.set_cell(id, source, b.source);
         if b.opened > 0 {

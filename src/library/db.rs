@@ -55,6 +55,8 @@ pub struct BookRow {
     /// What the reader last showed, kept so the library can say it without opening the file.
     pub reading: Reading,
     pub size: u64,
+    /// The words in the book, counted when it came in. 0 where they are not counted yet.
+    pub words: u64,
     pub has_cover: bool,
     pub custom: BTreeMap<i64, String>,
 }
@@ -183,7 +185,7 @@ CREATE TABLE IF NOT EXISTS books (
     chapter INTEGER NOT NULL DEFAULT 0, block INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0,
     label TEXT NOT NULL DEFAULT '', excerpt TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0,
     pages INTEGER NOT NULL DEFAULT 0, minutes_left INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,
-    cover BLOB);
+    cover BLOB, words INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tags (book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, tag TEXT NOT NULL, PRIMARY KEY (book, tag));
 CREATE TABLE IF NOT EXISTS columns (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS cells (book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
@@ -210,11 +212,11 @@ impl Db {
     fn prepare(conn: Connection) -> Result<Db> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
-        // A library made before highlights had a colour and a stroke gets the two columns.
-        for column in ["tint", "stroke"] {
-            let known: i64 = conn.query_row("SELECT count(*) FROM pragma_table_info('highlights') WHERE name = ?1", [column], |r| r.get(0))?;
+        // A library made before these columns were there gets them.
+        for (table, column) in [("highlights", "tint"), ("highlights", "stroke"), ("books", "words")] {
+            let known: i64 = conn.query_row(&format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| r.get(0))?;
             if known == 0 {
-                conn.execute_batch(&format!("ALTER TABLE highlights ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"))?;
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"))?;
             }
         }
         Ok(Db { conn })
@@ -223,7 +225,7 @@ impl Db {
     pub fn books(&self) -> Result<Vec<BookRow>> {
         let mut books = self
             .conn
-            .prepare("SELECT id, path, title, author, series, series_index, rating, format, description, published, translator, added, opened, status, progress, chapter, block, offset, label, excerpt, page, pages, minutes_left, size, cover IS NOT NULL FROM books ORDER BY title COLLATE NOCASE")?
+            .prepare("SELECT id, path, title, author, series, series_index, rating, format, description, published, translator, added, opened, status, progress, chapter, block, offset, label, excerpt, page, pages, minutes_left, size, cover IS NOT NULL, words FROM books ORDER BY title COLLATE NOCASE")?
             .query_map([], book_row)?
             .collect::<Result<Vec<_>>>()?;
         let mut tags = self.conn.prepare("SELECT book, tag FROM tags ORDER BY rowid")?;
@@ -240,10 +242,10 @@ impl Db {
         Ok(books)
     }
 
-    pub fn add_book(&self, path: &str, format: &str, meta: &Meta, size: u64, cover: Option<&[u8]>, now: i64) -> Result<BookId> {
+    pub fn add_book(&self, path: &str, format: &str, meta: &Meta, (size, words): (u64, usize), cover: Option<&[u8]>, now: i64) -> Result<BookId> {
         self.conn.execute(
-            "INSERT INTO books (path, title, author, series, series_index, format, description, published, translator, added, size, cover) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![path, meta.title, meta.author, meta.series, meta.series_index, format, meta.description, meta.published, meta.translator, now, size as i64, cover],
+            "INSERT INTO books (path, title, author, series, series_index, format, description, published, translator, added, size, cover, words) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![path, meta.title, meta.author, meta.series, meta.series_index, format, meta.description, meta.published, meta.translator, now, size as i64, cover, words as i64],
         )?;
         let id = self.conn.last_insert_rowid();
         self.set_tags(id, &meta.tags)?;
@@ -276,6 +278,10 @@ impl Db {
 
     pub fn set_path(&self, id: BookId, path: &str) -> Result<()> {
         self.conn.execute("UPDATE books SET path = ?2 WHERE id = ?1", params![id, path]).map(drop)
+    }
+
+    pub fn set_words(&self, id: BookId, words: usize) -> Result<()> {
+        self.conn.execute("UPDATE books SET words = ?2 WHERE id = ?1", params![id, words as i64]).map(drop)
     }
 
     pub fn set_cover(&self, id: BookId, cover: &[u8]) -> Result<()> {
@@ -435,6 +441,7 @@ fn book_row(r: &Row) -> Result<BookRow> {
         reading: Reading { label: r.get(18)?, excerpt: r.get(19)?, page: r.get(20)?, pages: r.get(21)?, minutes_left: r.get(22)? },
         size: r.get::<_, i64>(23)? as u64,
         has_cover: r.get(24)?,
+        words: r.get::<_, i64>(25)? as u64,
         tags: Vec::new(),
         custom: BTreeMap::new(),
     })

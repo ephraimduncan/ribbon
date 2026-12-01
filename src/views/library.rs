@@ -1,5 +1,6 @@
 //! The library: the sidebar, and the covers, the table or the highlights beside it.
 
+use super::stats::Pace;
 use super::{cover, day, megabytes, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookRow, Highlight, Status};
@@ -79,18 +80,27 @@ fn sidebar(s: &App, p: &Palette) -> El {
         .child(text(root).font(face(12.0, 500.0, 17.0)).color(p.ink).truncate_middle())
         .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
         .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
-    // The state of the backup stands over the folder. A press starts one, or shows why the last one failed.
+    // The backup is a row like the rows above it: a name, the leader, and how it stands. A
+    // press starts a backup, or shows why the last one failed.
     let backup = s.backup();
-    let said = match &backup {
-        Backup::Off => "Back up to GitHub…".to_string(),
-        Backup::Saving => "Backing up…".to_string(),
-        Backup::Saved(None) => "Backup is on".to_string(),
-        Backup::Saved(Some(at)) => format!("Backed up at {}", super::clock(*at)),
-        Backup::Failed(_) => "The backup failed. Why?".to_string(),
+    let (stands, colour) = match &backup {
+        Backup::Off => ("off".to_string(), p.label),
+        Backup::Saving => ("saving…".to_string(), p.label),
+        Backup::Saved(None) => ("on".to_string(), p.label),
+        Backup::Saved(Some(at)) => (super::clock(*at), p.label),
+        Backup::Failed(_) => ("failed".to_string(), theme::ribbon()),
     };
-    let failed = matches!(backup, Backup::Failed(_));
-    let backup_line = row().key("backup").role("button").px(20.0)
-        .child(text(said).font(face(12.0, 400.0, 17.0)).color(if failed { theme::ribbon() } else { p.label }))
+    let hint = match &backup {
+        Backup::Off => "Back up the library to GitHub",
+        Backup::Saving => "The library is on its way to GitHub",
+        Backup::Saved(_) => "Back up now",
+        Backup::Failed(_) => "See why the backup failed",
+    };
+    let backup_row = row().key("backup").role("button").label("Backup").help(hint).h(32.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
+        .child(ui::label("Backup", p))
+        .child(ui::leader(p))
+        .child(text(stands).font(tabular(face(12.0, 400.0, 16.0))).color(colour))
+        .focusable(true).focus_ring(2.0, -2.0, p.ink)
         .on_press(|s: &mut App| match s.backup() {
             Backup::Off => actions::ask_backup(s),
             Backup::Failed(why) => s.sheet = Some(Sheet::BackupFailed(why)),
@@ -100,6 +110,8 @@ fn sidebar(s: &App, p: &Palette) -> El {
                 s.back_up_soon();
             }
         });
+    // A line sets the foot apart from the lists, which scroll up to it.
+    let rule = el().h(1.0).mx(8.0).mb(4.0).fill(p.hairline);
     // The places stay where they are. The lists under them scroll when a library has more
     // shelves and series than the window is tall. Their padding is inside the scroll, so that
     // the mark of the open row shows at the edge.
@@ -107,7 +119,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
         .child(row().h(12.0).window_drag())
         .child(places.px(12.0))
         .child(lists.px(12.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
-    side.child(col().gap(6.0).child(backup_line).child(foot)).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
+    side.child(col().gap(4.0).child(col().px(12.0).child(rule).child(ui::pressable(backup_row))).child(foot)).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
         let menu = PopupMenu::new().item(PopupItem::new("shelf", "New shelf…"));
         tx.popup_menu(menu, press, |s: &mut App, picked, _| {
             if picked.is_some() {
@@ -305,6 +317,14 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
 }
 
 const DASH: &str = "—";
+/// The least width of the title column, which has the room that the other columns leave.
+const TITLE: f32 = 240.0;
+
+/// A column of the table that gives up some of its width when the window is too narrow for
+/// them all. The header cell and the cells below it narrow by the same amount.
+fn narrows(cell: El) -> El {
+    cell.shrink().min_w(110.0)
+}
 
 fn table(s: &App, p: &Palette) -> El {
     let books = s.shown();
@@ -321,23 +341,23 @@ fn table(s: &App, p: &Palette) -> El {
     let tick_all = row().key("check-all").role("checkbox").label("Select all").checked(all).w(28.0).h(30.0).center_y().child(ui::checkbox(all)).on_press(move |s: &mut App| s.tick_all(!all));
     let mut header = row().key("header").h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(tick_all)
-        .child(head("head-title", "Title", Some(280.0), SortBy::Title))
-        .child(head("head-author", "Author", Some(170.0), SortBy::Author))
-        .child(head("head-series", "Series", Some(170.0), SortBy::Series))
-        .child(head("head-tags", "Tags", Some(160.0), SortBy::Tags))
+        // The title has the room that the other columns leave.
+        .child(head("head-title", "Title", None, SortBy::Title).min_w(TITLE))
+        .child(narrows(head("head-author", "Author", Some(170.0), SortBy::Author)))
+        .child(narrows(head("head-series", "Series", Some(170.0), SortBy::Series)))
+        .child(narrows(head("head-tags", "Tags", Some(160.0), SortBy::Tags)))
         .child(head("head-rating", "Rating", Some(84.0), SortBy::Rating))
+        .child(head("head-time", "Time to read", Some(112.0), SortBy::Words))
         .child(head("head-format", "Format", Some(64.0), SortBy::Format));
-    for (i, column) in s.data.columns.iter().enumerate() {
+    for column in &s.data.columns {
         let id = column.id;
         let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(13.0, 16.0)).color(p.label)
             .on_press(move |s: &mut App| s.table_sort = Sort { by: SortBy::Column(id), down: s.table_sort.by == SortBy::Column(id) && !s.table_sort.down });
-        header = header.child(if i == 0 { cell.grow(1.0).min_w(0.0) } else { cell.w(140.0) });
-    }
-    if s.data.columns.is_empty() {
-        header = header.child(el().grow(1.0));
+        header = header.child(cell.w(140.0));
     }
     let header = header.on_secondary_press(|s: &mut App, press, tx: &mut Tx| actions::column_menu(s, press, tx));
-    let rows = col().w_full().pb(96.0).children(books.iter().map(|b| table_row(s, b, p)));
+    let pace = Pace::of(&s.data.reading);
+    let rows = col().w_full().pb(96.0).children(books.iter().map(|b| table_row(s, b, &pace, p)));
     let mut page = main("table", 24.0)
         .child(toolbar(s, p, "Search, or try author:eliot tag:sea", 360.0, layout_and_add(s)))
         .child(col().grow(1.0).min_h(0.0).child(header).child(rows.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)));
@@ -354,7 +374,7 @@ fn muted(value: &str, size: f32, p: &Palette, ink: bool) -> El {
     text(value).font(face(size, 400.0, 16.0)).color(if ink { p.ink } else { p.label }).truncate()
 }
 
-fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
+fn table_row(s: &App, book: &BookRow, pace: &Pace, p: &Palette) -> El {
     let id = book.id;
     let on = s.selected.contains(&id);
     let series = match (book.series.as_str(), book.series_index) {
@@ -367,15 +387,16 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
     let rating = if book.rating == 0 { row().w(84.0).child(muted("", 13.0, p, false)) } else { row().w(84.0).center_y().child(ui::stars(book.rating, p.ink)) };
     let mut line = row().key(format!("row-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(row().key("check").role("checkbox").checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
-        .child(row().w(280.0).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
-        .child(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink()))
-        .child(row().w(170.0).pr(12.0).child(muted(&series, 13.0, p, true).shrink()))
-        .child(row().w(160.0).pr(12.0).child(muted(&book.tags.join(", "), 12.0, p, false).shrink()))
+        .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
+        .child(narrows(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink())))
+        .child(narrows(row().w(170.0).pr(12.0).child(muted(&series, 13.0, p, true).shrink())))
+        .child(narrows(row().w(160.0).pr(12.0).child(muted(&book.tags.join(", "), 12.0, p, false).shrink())))
         .child(rating)
+        .child(row().w(112.0).child(muted(&pace.time_to_read(book).unwrap_or_default(), 12.0, p, false).font(tabular(face(12.0, 400.0, 16.0)))))
         .child(text(&book.format).font(tracked(face(10.0, 400.0, 16.0), 0.06)).text_case(TextCase::Uppercase).color(p.label).w(64.0));
-    for (i, column) in s.data.columns.iter().enumerate() {
+    for column in &s.data.columns {
         let value = muted(book.custom.get(&column.id).map_or("", String::as_str), 12.0, p, false);
-        line = line.child(if i == 0 { row().grow(1.0).min_w(0.0).child(value.shrink()) } else { row().w(140.0).child(value.shrink()) });
+        line = line.child(row().w(140.0).child(value.shrink()));
     }
     let line = if on { line.fill(p.plinth) } else { line.hover_fill(theme::rgb(0xFAFAFA)) };
     line.on_press_tx(move |s: &mut App, tx: &mut Tx| {
