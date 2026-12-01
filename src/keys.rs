@@ -1,0 +1,66 @@
+//! What the keyboard does outside a text field.
+
+use crate::actions;
+use crate::reader::{Layout, Panel, view};
+use crate::state::{App, Nav, Screen};
+use rune::{Key, KeyEvent, Tx};
+
+pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.sheet.is_some() {
+        return false;
+    }
+    match s.screen {
+        Screen::Reader => reader(s, event, tx),
+        Screen::Library => library(s, event, tx),
+        Screen::Fetch => crate::fetch::on_key(s, event),
+        Screen::FirstRun => false,
+    }
+}
+
+fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let chosen: Vec<i64> = s.selected.iter().copied().collect();
+    match &event.key {
+        Key::Command('f') => tx.focus("search-input", false),
+        Key::Command('a') if s.table && s.nav != Nav::Highlights => s.selected = s.shown().iter().map(|b| b.id).collect(),
+        Key::Escape if !s.selected.is_empty() => s.selected.clear(),
+        Key::Enter if chosen.len() == 1 => actions::open(s, chosen[0]),
+        Key::Backspace | Key::Delete if !chosen.is_empty() => actions::ask_remove(s, chosen),
+        _ => return false,
+    }
+    true
+}
+
+fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(r) = &mut s.reader else { return false };
+    let space = matches!(&event.key, Key::Text(t) if t == " ");
+    // Any key pauses auto-scroll, and Space starts it again.
+    if r.look.layout == Layout::AutoScroll && (r.auto || space) {
+        r.auto = space && !r.auto;
+        tx.request_poll();
+        return true;
+    }
+    let paged = r.look.pages();
+    match &event.key {
+        Key::Escape if r.note.take().is_some() || r.picked.take().is_some() => tx.clear_text_selection(),
+        Key::Escape if r.appearance => r.appearance = false,
+        Key::Escape if r.panel.is_some() => {
+            r.panel = None;
+            r.retype();
+        }
+        Key::Escape => view::close(s),
+        Key::Command('z') => {
+            if let Some(lib) = &s.lib {
+                r.undo(lib);
+            }
+        }
+        Key::Command('f') => {
+            r.panel = Some(Panel::Search);
+            r.retype();
+        }
+        Key::Right | Key::PageDown if paged => view::turn(s, true),
+        Key::Left | Key::PageUp if paged => view::turn(s, false),
+        _ if space && paged => view::turn(s, !event.mods.shift),
+        _ => return false,
+    }
+    true
+}

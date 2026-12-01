@@ -5,6 +5,7 @@ mod book;
 #[cfg(debug_assertions)]
 mod demo;
 mod fetch;
+mod keys;
 mod library;
 mod reader;
 mod state;
@@ -25,6 +26,10 @@ fn main() {
             ("covers", demo::covers),
             ("table", demo::table),
             ("highlights", demo::highlights),
+            ("reader", demo::reader),
+            ("book", demo::book),
+            ("reader-scroll", demo::reader_scroll),
+            ("reader-night", demo::reader_night),
             ("states", demo::states),
         ],
         fonts: &[
@@ -32,16 +37,21 @@ fn main() {
             include_bytes!("../assets/fonts/Literata-Italic.ttf"),
             include_bytes!("../assets/fonts/Newsreader.ttf"),
             include_bytes!("../assets/fonts/Newsreader-Italic.ttf"),
+            include_bytes!("../assets/fonts/Inter.ttf"),
+            include_bytes!("../assets/fonts/Inter-Italic.ttf"),
         ],
         families: ("Literata", "ui-monospace"),
         setup: Some(|s: &mut App, waker| s.waker = Some(waker)),
-        poll: Some(|s: &mut App, _, tx| {
+        poll: Some(|s: &mut App, clock, tx| {
             let copied = s.take_in_next();
             if copied && !s.incoming.is_empty() {
                 tx.request_poll();
             }
-            copied
+            let read = s.reader.as_mut().is_some_and(|r| r.tick(clock, tx));
+            let fetched = fetch::poll(s);
+            copied || read || fetched
         }),
+        on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)
     };
     rune::App::new(spec)

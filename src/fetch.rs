@@ -13,3 +13,11 @@ impl Fetch {
 pub fn view(_s: &App) -> El {
     el()
 }
+
+pub fn poll(_s: &mut App) -> bool {
+    false
+}
+
+pub fn on_key(_s: &mut App, _event: &rune::KeyEvent) -> bool {
+    false
+}

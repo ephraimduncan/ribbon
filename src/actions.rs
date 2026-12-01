@@ -34,7 +34,7 @@ pub fn open_at(s: &mut App, id: BookId, place: Place) {
     let (Some(lib), Some(row)) = (&s.lib, s.book(id)) else { return };
     match book::open(&lib.path_of(row)) {
         Ok(parsed) => {
-            s.reader = Some(Reader::new(lib, row.clone(), parsed, place));
+            s.reader = Some(Reader::new(lib, row.clone(), parsed, place, s.waker.clone()));
             s.screen = Screen::Reader;
         }
         Err(e) => s.notice = Some(format!("{}: {e}", row.title)),
@@ -255,6 +255,10 @@ pub fn save_edit(s: &mut App) {
 pub fn fetch(s: &mut App, ids: Vec<BookId>) {
     let books = rows(s, &ids);
     if books.is_empty() {
+        return;
+    }
+    if !cfg!(feature = "fetch-screen") {
+        s.notice = Some("Fetch metadata is not built yet.".into());
         return;
     }
     s.fetch = Some(Fetch::start(books, s.waker.clone(), s.demo));

@@ -129,6 +129,72 @@ pub fn highlights(s: &mut App) {
     s.nav = Nav::Highlights;
 }
 
+const LOOMINGS: &str = "<h2>Chapter 1<br/>Loomings.</h2>
+<p>Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world. It is a way I have of driving off the spleen and regulating the circulation. Whenever I find myself growing grim about the mouth; whenever it is a damp, drizzly November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing up the rear of every funeral I meet; and especially whenever my hypos get such an upper hand of me, that it requires a strong moral principle to prevent me from deliberately stepping into the street, and methodically knocking people’s hats off—then, I account it high time to get to sea as soon as I can. This is my substitute for pistol and ball. With a philosophical flourish Cato throws himself upon his sword; I quietly take to the ship. There is nothing surprising in this. If they but knew it, almost all men in their degree, some time or other, cherish very nearly the same feelings towards the ocean with me.</p>
+<p>There now is your insular city of the Manhattoes, belted round by wharves as Indian isles by coral reefs—commerce surrounds it with her surf. Right and left, the streets take you waterward. Its extreme downtown is the battery, where that noble mole is washed by waves, and cooled by breezes, which a few hours previous were out of sight of land. Look at the crowds of water-gazers there.</p>
+<p>Circumambulate the city of a dreamy Sabbath afternoon. Go from Corlears Hook to Coenties Slip, and from thence, by Whitehall, northward. What do you see?—Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries. Some leaning against the spiles; some seated upon the pier-heads; some looking over the bulwarks of ships from China; some high aloft in the rigging, as if striving to get a still better seaward peep. But these are all landsmen; of week days pent up in lath and plaster—tied to counters, nailed to benches, clinched to desks. How then is this? Are the green fields gone? What do they here?</p>
+<p>But look! here come more crowds, pacing straight for the water, and seemingly bound for a dive. Strange! Nothing will content them but the extremest limit of the land; loitering under the shady lee of yonder warehouses will not suffice. No. They must get just as nigh the water as they possibly can without falling in. And there they stand—miles of them—leagues. Inlanders all, they come from lanes and alleys, streets and avenues—north, east, south, and west. Yet here they all unite.</p>
+<p>Once more. Say you are in the country; in some high land of lakes. Take almost any path you please, and ten to one it carries you down in a dale, and leaves you there by a pool in the stream. There is magic in it. Let the most absent-minded of men be plunged in his deepest reveries—stand that man on his legs, set his feet a-going, and he will infallibly lead you to water, if water there be in all that region.</p>";
+
+/// Moby-Dick open in the reader.
+pub fn reader(s: &mut App) {
+    covers(s);
+    let Some(row) = s.data.books.iter().find(|b| b.title == "Moby-Dick").cloned() else { return };
+    let mut book = crate::book::Book { meta: Meta { title: row.title.clone(), author: row.author.clone(), ..Meta::default() }, ..Default::default() };
+    book.chapters.push(crate::book::Chapter { title: "Loomings".into(), blocks: crate::book::html::blocks(LOOMINGS).blocks });
+    book.toc.push(crate::book::TocEntry { title: "Chapter 1: Loomings".into(), chapter: 0, block: 0, depth: 0 });
+    if let Some(lib) = &s.lib {
+        let mut reader = crate::reader::Reader::new(lib, row, book, Place::default(), None);
+        reader.look.layout = crate::reader::Layout::Pages;
+        reader.retype();
+        s.reader = Some(reader);
+        s.screen = Screen::Reader;
+    }
+}
+
+/// A book file of your own, open in the reader: `RIBBON_BOOK` names the file, `RIBBON_AT` a
+/// contents entry to open at, and `RIBBON_LAYOUT=pages` the paged layout.
+pub fn book(s: &mut App) {
+    empty(s);
+    let Some(file) = std::env::var_os("RIBBON_BOOK").map(PathBuf::from) else { return };
+    let at = std::env::var("RIBBON_AT").unwrap_or_default();
+    if let Some(Err(e)) = s.lib.as_ref().map(|lib| lib.add(&file, "", NOW)) {
+        eprintln!("{}: {e}", file.display());
+        return;
+    }
+    s.refresh();
+    let Some(lib) = &s.lib else { return };
+    let Some(row) = s.data.books.first().cloned() else { return };
+    let Ok(parsed) = crate::book::open(&lib.path_of(&row)) else { return };
+    let entry = parsed.toc.iter().find(|t| !at.is_empty() && t.title.contains(&at));
+    let place = entry.map_or(Place::default(), |t| Place { chapter: t.chapter, block: t.block, offset: 0 });
+    eprintln!("{}: {} chapters, {} contents entries, {} words, opens at {place:?}", row.title, parsed.chapters.len(), parsed.toc.len(), parsed.words());
+    let mut reader = crate::reader::Reader::new(lib, row, parsed, place, None);
+    if std::env::var("RIBBON_LAYOUT").is_ok_and(|l| l == "pages") {
+        reader.look.layout = crate::reader::Layout::Pages;
+        reader.retype();
+    }
+    s.reader = Some(reader);
+    s.screen = Screen::Reader;
+}
+
+pub fn reader_scroll(s: &mut App) {
+    reader(s);
+    if let Some(r) = &mut s.reader {
+        r.look.layout = crate::reader::Layout::Scroll;
+        r.panel = Some(crate::reader::Panel::Contents);
+        r.retype();
+    }
+}
+
+pub fn reader_night(s: &mut App) {
+    reader(s);
+    if let Some(r) = &mut s.reader {
+        r.look.paper = crate::reader::Paper::Night;
+        r.appearance = true;
+    }
+}
+
 pub fn states(s: &mut App) {
     *s = base();
     s.screen = Screen::Library;

@@ -1,18 +1,738 @@
+//! Reading a book: where the reader is, how the page looks, and what has been marked.
+
+pub mod flow;
 pub mod lines;
 pub mod view;
 
-use crate::book::Book;
+use crate::book::{Book, Kind};
 use crate::library::Library;
-use crate::library::db::{BookRow, Place};
+use crate::library::db::{BookRow, Bookmark, Highlight, Place, Reading};
+use crate::theme::Palette;
+use flow::{Column, Flow, Type};
+use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
+use serde::{Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Paper {
+    White,
+    Paper,
+    Dusk,
+    Night,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Font {
+    Literata,
+    Newsreader,
+    Inter,
+    /// The typeface the book's publisher put in the file.
+    Publisher,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Step {
+    Less,
+    Normal,
+    More,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Layout {
+    Pages,
+    Scroll,
+    AutoScroll,
+}
+
+/// How the reader has set the page.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    pub paper: Paper,
+    pub font: Font,
+    /// Type size in points, 12 to 26.
+    pub size: f32,
+    pub spacing: Step,
+    pub margins: Step,
+    pub layout: Layout,
+    pub justify: bool,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look { paper: Paper::White, font: Font::Literata, size: 18.0, spacing: Step::Normal, margins: Step::Normal, layout: Layout::Scroll, justify: true }
+    }
+}
+
+pub const SIZES: (f32, f32) = (12.0, 26.0);
+
+impl Look {
+    pub fn palette(&self) -> Palette {
+        match self.paper {
+            Paper::White => Palette::day(),
+            Paper::Paper => Palette::paper(),
+            Paper::Dusk => Palette::dusk(),
+            Paper::Night => Palette::night(),
+        }
+    }
+
+    /// Line height in whole points: 29 for 18-point type at normal spacing.
+    pub fn line(&self) -> f32 {
+        let ratio = match self.spacing {
+            Step::Less => 1.42,
+            Step::Normal => 29.0 / 18.0,
+            Step::More => 1.85,
+        };
+        (self.size * ratio).round()
+    }
+
+    /// The share of the window's width that each side margin takes.
+    fn margin(&self) -> f32 {
+        match (self.pages(), self.margins) {
+            (true, Step::Less) => 0.04,
+            (true, Step::Normal) => 152.0 / 1440.0,
+            (true, Step::More) => 0.17,
+            (false, Step::Less) => 0.05,
+            (false, Step::Normal) => 0.16,
+            (false, Step::More) => 0.25,
+        }
+    }
+
+    pub fn pages(&self) -> bool {
+        self.layout == Layout::Pages
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Panel {
+    Contents,
+    Bookmarks,
+    Highlights,
+    Search,
+}
+
+/// The toolbar shows when the pointer nears the top edge and hides two seconds after it leaves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bar {
+    Hidden,
+    Shown,
+    /// Still shown; hides at this time on the frame clock.
+    Leaving(f64),
+}
+
+pub const BAR_HEIGHT: f32 = 52.0;
+const BAR_LINGER: f64 = 2.0;
+
+/// The text the reader has just selected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picked {
+    pub start: Place,
+    pub end: Place,
+    pub text: String,
+}
+
+pub struct NoteDraft {
+    pub highlight: i64,
+    pub edit: TextEdit,
+}
+
+pub struct Found {
+    pub place: Place,
+    pub label: String,
+    pub snippet: String,
+}
+
+/// The shape of the paged layout in a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spread {
+    /// Pages side by side: two, or one in a narrow window.
+    pub pages: usize,
+    pub margin: f32,
+    pub gap: f32,
+    pub column: f32,
+    /// Height of the text on a page: a whole number of lines.
+    pub height: f32,
+}
+
+pub const HEAD: f32 = 72.0;
+pub const BODY_TOP: f32 = 40.0;
+pub const FOOT: f32 = 90.0;
+pub const PROGRESS: f32 = 2.0;
+pub const PAGE_GAP: f32 = 96.0;
+pub const SIDE: f32 = 320.0;
+/// Where the scroll layout's first line sits under the toolbar's band.
+pub const SCROLL_TOP: f32 = 60.0;
 
 pub struct Reader {
     pub row: BookRow,
     pub book: Book,
+    pub look: Look,
+    pub flow: RefCell<Flow>,
     pub place: Place,
+    pub bar: Bar,
+    pub panel: Option<Panel>,
+    pub appearance: bool,
+    pub highlights: Vec<Highlight>,
+    pub bookmarks: Vec<Bookmark>,
+    pub picked: Option<Picked>,
+    pub note: Option<NoteDraft>,
+    /// Highlights made in this sitting, newest last, for ⌘Z.
+    pub undo: Vec<i64>,
+    pub find: TextEdit,
+    pub found: Vec<Found>,
+    pub auto: bool,
+    /// How far a swipe has dragged the page sideways.
+    pub swipe: f32,
+    /// The window's size as the view last saw it.
+    pub window: Cell<(f32, f32)>,
+    pub scroll: Rc<Cell<f32>>,
+    /// A place the scroll layout must move to once it is on screen.
+    pub jump: Option<Place>,
+    /// The first row of each chapter in the scroll layout, which lists every block of the book.
+    pub starts: Vec<usize>,
+    publisher: Option<&'static str>,
+    last_tick: f64,
+    pictures: RefCell<Pictures>,
+    waker: Option<Waker>,
+}
+
+/// The book's pictures: how large each one is, and the few most lately shown as pixels.
+#[derive(Default)]
+struct Pictures {
+    sizes: HashMap<String, Option<(f32, f32)>>,
+    shown: Vec<(String, Pixels)>,
+}
+
+/// Decoded pictures kept at once. A page shows a few; an atlas has hundreds.
+const PICTURES_KEPT: usize = 16;
+
+/// A family name kept for the life of the app, as Rune's text styles ask for.
+fn family_name(name: String) -> &'static str {
+    thread_local!(static NAMES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) });
+    NAMES.with_borrow_mut(|names| match names.iter().find(|n| **n == name) {
+        Some(known) => known,
+        None => {
+            let kept: &'static str = Box::leak(name.into_boxed_str());
+            names.push(kept);
+            kept
+        }
+    })
 }
 
 impl Reader {
-    pub fn new(_lib: &Library, row: BookRow, book: Book, place: Place) -> Reader {
-        Reader { row, book, place }
+    pub fn new(lib: &Library, row: BookRow, book: Book, place: Place, waker: Option<Waker>) -> Reader {
+        let look: Look = lib.db.setting("look").and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        let publisher = book.fonts.iter().flat_map(|bytes| rune::text::add_font(bytes.clone())).next().map(family_name);
+        let mut starts = Vec::with_capacity(book.chapters.len());
+        let mut rows = 0;
+        for chapter in &book.chapters {
+            starts.push(rows);
+            rows += chapter.blocks.len();
+        }
+        let mut reader = Reader {
+            highlights: lib.db.highlights(Some(row.id)).unwrap_or_default(),
+            bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
+            flow: RefCell::new(Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 0.0 }, &book)),
+            row,
+            book,
+            look,
+            place,
+            bar: Bar::Hidden,
+            panel: None,
+            appearance: false,
+            picked: None,
+            note: None,
+            undo: Vec::new(),
+            find: TextEdit::new(""),
+            found: Vec::new(),
+            auto: false,
+            swipe: 0.0,
+            window: Cell::new((1440.0, 900.0)),
+            scroll: Rc::new(Cell::new(0.0)),
+            jump: Some(place),
+            starts,
+            publisher,
+            last_tick: 0.0,
+            pictures: RefCell::default(),
+            waker,
+        };
+        reader.place.chapter = reader.place.chapter.min(reader.book.chapters.len().saturating_sub(1));
+        reader.retype();
+        reader
+    }
+
+    pub fn has_publisher_font(&self) -> bool {
+        self.publisher.is_some()
+    }
+
+    pub fn family(&self, font: Font) -> &'static str {
+        match font {
+            Font::Literata => "Literata",
+            Font::Newsreader => "Newsreader",
+            Font::Inter => "Inter",
+            Font::Publisher => self.publisher.unwrap_or("Literata"),
+        }
+    }
+
+    pub fn spread(&self) -> Spread {
+        let (width, height) = self.window.get();
+        let room = width - if self.panel.is_some() { SIDE } else { 0.0 };
+        let line = self.look.line();
+        let lines = ((height - HEAD - BODY_TOP - FOOT - PROGRESS) / line).floor().max(4.0);
+        let margin = (room * self.look.margin()).round().max(32.0);
+        // Two pages side by side need room for two columns a person can read.
+        let two = self.look.pages() && (room - 2.0 * margin - PAGE_GAP) / 2.0 >= 380.0;
+        let (pages, gap) = if two { (2, PAGE_GAP) } else { (1, 0.0) };
+        let column = ((room - 2.0 * margin - gap) / pages as f32).floor().max(200.0);
+        Spread { pages, margin, gap, column, height: lines * line }
+    }
+
+    fn ty(&self) -> Type {
+        let spread = self.spread();
+        let page = if self.look.pages() { spread.height } else { 0.0 };
+        Type { family: self.family(self.look.font), size: self.look.size, line: self.look.line(), column: spread.column, justify: self.look.justify, page }
+    }
+
+    /// Lays the book out again when the type or the column has changed.
+    pub fn retype(&mut self) {
+        let ty = self.ty();
+        if self.flow.borrow().ty != ty {
+            self.flow = RefCell::new(Flow::new(ty, &self.book));
+        }
+    }
+
+    pub fn column(&self, chapter: usize) -> Rc<Column> {
+        self.flow.borrow_mut().column(&self.book, chapter, &mut |name| self.picture_size(name))
+    }
+
+    /// A picture's width and height in pixels, read from the head of its file.
+    fn picture_size(&self, name: &str) -> Option<(f32, f32)> {
+        if let Some(known) = self.pictures.borrow().sizes.get(name) {
+            return *known;
+        }
+        let size = crate::book::image(&self.book.file, name)
+            .and_then(|bytes| image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok())
+            .map(|(w, h)| (w as f32, h as f32));
+        self.pictures.borrow_mut().sizes.insert(name.to_string(), size);
+        size
+    }
+
+    /// A picture to draw `width` points wide. It is empty at first and fills in when a worker
+    /// thread has read and decoded it, so a page of pictures never holds up the text.
+    pub fn picture(&self, name: &str, width: f32) -> Pixels {
+        let mut pictures = self.pictures.borrow_mut();
+        if let Some(at) = pictures.shown.iter().position(|(shown, _)| shown == name) {
+            let kept = pictures.shown.remove(at);
+            pictures.shown.push(kept);
+            return pictures.shown[pictures.shown.len() - 1].1.clone();
+        }
+        let pixels = Pixels::new();
+        pictures.shown.push((name.to_string(), pixels.clone()));
+        if pictures.shown.len() > PICTURES_KEPT {
+            pictures.shown.remove(0);
+        }
+        let (file, name, target, waker) = (self.book.file.clone(), name.to_string(), pixels.clone(), self.waker.clone());
+        let load = move || {
+            let Some(decoded) = crate::book::image(&file, &name).and_then(|bytes| image::load_from_memory(&bytes).ok()) else { return };
+            // Twice the drawn width is enough for a sharp picture on a dense display.
+            let limit = (width * 2.0) as u32;
+            let decoded = if decoded.width() > limit { decoded.resize(limit, u32::MAX, image::imageops::FilterType::Triangle) } else { decoded };
+            let rgba = decoded.to_rgba8();
+            target.set(rgba.width(), rgba.height(), rgba.into_raw());
+            if let Some(waker) = waker {
+                waker();
+            }
+        };
+        // With no window to wake, as in a snapshot, the picture has to be there at once.
+        if self.waker.is_some() {
+            std::thread::spawn(load);
+        } else {
+            load();
+        }
+        pixels
+    }
+
+    /// What the foot of the scroll layout says: how far through the book the reader is, and how
+    /// long the rest of the chapter takes at 250 words a minute.
+    pub fn standing(&self) -> (String, String) {
+        let chapter = &self.book.chapters[self.place.chapter];
+        let words: usize = chapter.blocks.iter().skip(self.place.block).map(|b| b.text.split_whitespace().count()).sum();
+        let left = match words / 250 {
+            0 => "less than a minute left in the chapter".to_string(),
+            1 => "about 1 minute left in the chapter".to_string(),
+            minutes => format!("about {minutes} minutes left in the chapter"),
+        };
+        (format!("{:.0}% of the book", self.progress(self.place) * 100.0), left)
+    }
+
+    /// Lays out chapters not seen yet, for a few milliseconds. True while there are more.
+    fn lay_more(&mut self) -> bool {
+        let began = std::time::Instant::now();
+        while began.elapsed().as_millis() < 6 {
+            let Some(chapter) = self.flow.borrow().pending() else { return false };
+            self.column(chapter);
+        }
+        true
+    }
+
+    /// Pages in a chapter: counted when it is laid out, else judged from its length.
+    fn pages_in(&self, chapter: usize, height: f32) -> usize {
+        if let Some(column) = self.flow.borrow().laid(chapter) {
+            return column.pages(height);
+        }
+        let letters: usize = self.book.chapters[chapter].blocks.iter().map(|b| b.text.len()).sum();
+        let per_page = (self.spread().column * height / (self.look.size * self.look.size * 0.75)).max(200.0);
+        ((letters as f32 / per_page).ceil() as usize).max(1)
+    }
+
+    /// The pages before a chapter, and the pages in the whole book.
+    pub fn page_counts(&self, chapter: usize) -> (usize, usize) {
+        let height = self.spread().height;
+        let counts: Vec<usize> = (0..self.book.chapters.len()).map(|c| self.pages_in(c, height)).collect();
+        (counts[..chapter.min(counts.len())].iter().sum(), counts.iter().sum())
+    }
+
+    /// The page of the current chapter that holds a place, counted from 0. In a spread of two
+    /// it is the left one.
+    pub fn local_page(&self, place: Place) -> usize {
+        let spread = self.spread();
+        let page = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
+        page - page % spread.pages
+    }
+
+    /// The page number of a place, counted from 1 through the whole book.
+    pub fn page_number(&self, place: Place) -> usize {
+        let spread = self.spread();
+        let local = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
+        self.page_counts(place.chapter).0 + local + 1
+    }
+
+    /// Turns the page forward or back. Past a chapter's end is the next chapter's start.
+    pub fn turn(&mut self, forward: bool) {
+        let spread = self.spread();
+        let line = self.look.line();
+        let chapter = self.place.chapter;
+        let page = self.local_page(self.place);
+        let last = self.column(chapter).pages(spread.height) - 1;
+        let (chapter, page) = match (forward, page) {
+            (true, page) if page + spread.pages <= last => (chapter, page + spread.pages),
+            (true, _) if chapter + 1 < self.book.chapters.len() => (chapter + 1, 0),
+            (false, page) if page >= spread.pages => (chapter, page - spread.pages),
+            (false, _) if chapter > 0 => {
+                let last = self.column(chapter - 1).pages(spread.height) - 1;
+                (chapter - 1, last - last % spread.pages)
+            }
+            _ => return,
+        };
+        let (block, offset) = self.column(chapter).at(page as f32 * spread.height, line);
+        self.place = Place { chapter, block, offset };
+        self.picked = None;
+    }
+
+    pub fn go(&mut self, place: Place) {
+        self.place = Place { chapter: place.chapter.min(self.book.chapters.len().saturating_sub(1)), ..place };
+        self.jump = Some(self.place);
+        self.picked = None;
+    }
+
+    /// The row of the scroll layout that holds a block.
+    pub fn row_of(&self, chapter: usize, block: usize) -> usize {
+        self.starts.get(chapter).copied().unwrap_or(0) + block
+    }
+
+    pub fn block_of(&self, row: usize) -> (usize, usize) {
+        let chapter = self.starts.partition_point(|start| *start <= row).saturating_sub(1);
+        (chapter, row - self.starts.get(chapter).copied().unwrap_or(0))
+    }
+
+    pub fn rows(&self) -> usize {
+        self.book.chapters.iter().map(|c| c.blocks.len()).sum()
+    }
+
+    /// The contents entry the place falls under.
+    pub fn toc_at(&self, place: Place) -> Option<usize> {
+        self.book.toc.iter().rposition(|t| (t.chapter, t.block) <= (place.chapter, place.block))
+    }
+
+    /// "Chapter 1, Loomings": where a place is, as the library and the highlights say it.
+    pub fn label_at(&self, place: Place) -> String {
+        let Some(entry) = self.toc_at(place).map(|i| &self.book.toc[i]) else { return String::new() };
+        match numbered(&entry.title) {
+            (Some(n), rest) if rest.is_empty() => format!("Chapter {n}"),
+            (Some(n), rest) => format!("Chapter {n}, {rest}"),
+            (None, title) => title,
+        }
+    }
+
+    /// How far through the book a place is, from 0 to 1, by its text.
+    fn progress(&self, place: Place) -> f64 {
+        let sizes: Vec<usize> = self.book.chapters.iter().map(|c| c.blocks.iter().map(|b| b.text.len()).sum()).collect();
+        let total: usize = sizes.iter().sum();
+        let chapter = &self.book.chapters[place.chapter];
+        let inside: usize = chapter.blocks.iter().take(place.block).map(|b| b.text.len()).sum::<usize>() + place.offset;
+        let before: usize = sizes[..place.chapter].iter().sum();
+        if total == 0 { 0.0 } else { ((before + inside) as f64 / total as f64).min(1.0) }
+    }
+
+    /// What the library shows for the book: the chapter, the page, the time left and a line of the text.
+    pub fn reading(&self) -> (f64, Reading) {
+        let progress = self.progress(self.place);
+        let (_, pages) = self.page_counts(0);
+        let chapter = &self.book.chapters[self.place.chapter];
+        let block = chapter.blocks.iter().skip(self.place.block).find(|b| b.kind == Kind::Para || b.kind == Kind::Quote);
+        let excerpt = block.map(|b| {
+            let from = if self.place.block < chapter.blocks.len() && std::ptr::eq(b, &chapter.blocks[self.place.block]) { self.place.offset.min(b.text.len()) } else { 0 };
+            let mut from = from;
+            while !b.text.is_char_boundary(from) {
+                from += 1;
+            }
+            let line: String = b.text[from..].chars().take(170).collect();
+            let line = line.rsplit_once(' ').map_or(line.clone(), |(head, _)| head.to_string());
+            if from > 0 { format!("…{line}") } else { line }
+        });
+        let words = (self.book.words() as f64 * (1.0 - progress)) as u32;
+        let reading = Reading { label: self.label_at(self.place), excerpt: excerpt.unwrap_or_default(), page: self.page_number(self.place) as u32, pages: pages as u32, minutes_left: words / 250 };
+        // The last page of the last chapter is the end of the book.
+        let last = self.place.chapter + 1 == self.book.chapters.len() && self.local_page(self.place) + self.spread().pages >= self.column(self.place.chapter).pages(self.spread().height);
+        (if last && self.look.pages() { 1.0 } else { progress }, reading)
+    }
+
+    pub fn save(&self, lib: &Library, now: i64) {
+        let (progress, reading) = self.reading();
+        let _ = lib.db.save_place(self.row.id, self.place, progress, &reading, now);
+    }
+
+    pub fn save_look(&self, lib: &Library) {
+        if let Ok(json) = serde_json::to_string(&self.look) {
+            let _ = lib.db.set_setting("look", &json);
+        }
+    }
+
+    /// Reads a selection off the page as places in the book.
+    pub fn pick(&self, selection: &TextSelection) -> Option<Picked> {
+        let ends = selection.texts().iter().filter(|t| t.is_selected()).filter_map(|t| {
+            let (chapter, block) = view::block_in(t.path())?;
+            let column = self.flow.borrow().laid(chapter)?;
+            let laid = column.blocks.get(block)?;
+            Some((Place { chapter, block, offset: laid.source_at(t.range().start) }, Place { chapter, block, offset: laid.source_at(t.range().end) }))
+        });
+        let ends: Vec<(Place, Place)> = ends.collect();
+        let (start, end) = (ends.first()?.0, ends.last()?.1);
+        let text = self.text_between(start, end);
+        (start.chapter == end.chapter && !text.trim().is_empty()).then_some(Picked { start, end, text })
+    }
+
+    /// The book's own words between two places in one chapter.
+    pub fn text_between(&self, start: Place, end: Place) -> String {
+        let blocks = &self.book.chapters[start.chapter].blocks;
+        let mut out = Vec::new();
+        for block in start.block..=end.block.min(blocks.len().saturating_sub(1)) {
+            let text = &blocks[block].text;
+            let from = if block == start.block { start.offset.min(text.len()) } else { 0 };
+            let to = if block == end.block { end.offset.min(text.len()) } else { text.len() };
+            if from < to && text.is_char_boundary(from) && text.is_char_boundary(to) {
+                out.push(text[from..to].replace('\n', " "));
+            }
+        }
+        out.join("\n")
+    }
+
+    /// Marks the selected text. Nothing is asked; ⌘Z takes it back.
+    pub fn highlight(&mut self, lib: &Library, now: i64) -> Option<i64> {
+        let picked = self.picked.take()?;
+        let mark = Highlight { id: 0, book: self.row.id, start: picked.start, end: picked.end, text: picked.text, note: String::new(), created: now, label: self.label_at(picked.start), page: self.page_number(picked.start) as u32 };
+        let id = lib.db.add_highlight(&mark).ok()?;
+        self.highlights.push(Highlight { id, ..mark });
+        self.highlights.sort_by_key(|h| (h.start, h.end));
+        self.undo.push(id);
+        Some(id)
+    }
+
+    pub fn remove_highlight(&mut self, lib: &Library, id: i64) {
+        if lib.db.delete_highlight(id).is_ok() {
+            self.highlights.retain(|h| h.id != id);
+            self.undo.retain(|u| *u != id);
+        }
+    }
+
+    pub fn undo(&mut self, lib: &Library) -> bool {
+        let Some(id) = self.undo.last().copied() else { return false };
+        self.remove_highlight(lib, id);
+        true
+    }
+
+    pub fn save_note(&mut self, lib: &Library) {
+        let Some(draft) = self.note.take() else { return };
+        let note = draft.edit.text.trim().to_string();
+        if lib.db.set_note(draft.highlight, &note).is_ok()
+            && let Some(h) = self.highlights.iter_mut().find(|h| h.id == draft.highlight)
+        {
+            h.note = note;
+        }
+    }
+
+    /// Puts a bookmark on the page, or takes off the one that is there.
+    pub fn toggle_bookmark(&mut self, lib: &Library, now: i64) {
+        if let Some(id) = self.bookmark_here() {
+            if lib.db.delete_bookmark(id).is_ok() {
+                self.bookmarks.retain(|b| b.id != id);
+            }
+            return;
+        }
+        let (_, reading) = self.reading();
+        let mark = Bookmark { id: 0, book: self.row.id, place: self.place, label: reading.label, page: reading.page, created: now };
+        if let Ok(id) = lib.db.add_bookmark(&mark) {
+            self.bookmarks.push(Bookmark { id, ..mark });
+            self.bookmarks.sort_by_key(|b| b.place);
+        }
+    }
+
+    /// The bookmark on the pages in view, if there is one.
+    pub fn bookmark_here(&self) -> Option<i64> {
+        let here = self.local_page(self.place);
+        self.bookmarks.iter().find(|b| b.place.chapter == self.place.chapter && self.local_page(b.place) == here).map(|b| b.id)
+    }
+
+    /// Finds the words in the search field through the whole book.
+    pub fn search(&mut self) {
+        let needle = self.find.text.trim().to_lowercase();
+        self.found.clear();
+        if needle.len() < 2 {
+            return;
+        }
+        for (chapter, c) in self.book.chapters.iter().enumerate() {
+            for (block, b) in c.blocks.iter().enumerate() {
+                let lower = b.text.to_lowercase();
+                // A lowered text can differ in length, so only offsets that are still boundaries are used.
+                for (offset, _) in lower.match_indices(&needle).take(3) {
+                    if self.found.len() >= 300 || !b.text.is_char_boundary(offset) {
+                        continue;
+                    }
+                    let mut from = offset.saturating_sub(40);
+                    while !b.text.is_char_boundary(from) {
+                        from -= 1;
+                    }
+                    let snippet: String = b.text[from..].chars().take(110).collect();
+                    let place = Place { chapter, block, offset };
+                    self.found.push(Found { place, label: self.label_at(place), snippet: snippet.replace('\n', " ") });
+                }
+            }
+        }
+    }
+
+    /// Any key, click or scroll pauses auto-scroll; Space starts it again.
+    pub fn pause(&mut self) {
+        self.auto = false;
+    }
+
+    pub fn show_bar(&mut self) {
+        self.bar = Bar::Shown;
+    }
+
+    /// The pointer has left the top edge: the toolbar stays two more seconds.
+    pub fn leave_bar(&mut self, clock: f64, tx: &mut Tx) {
+        if self.bar == Bar::Shown && !self.bar_held() {
+            self.bar = Bar::Leaving(clock + BAR_LINGER);
+            tx.wake_after(std::time::Duration::from_secs_f64(BAR_LINGER));
+        }
+    }
+
+    /// The toolbar stays while one of its panels is open.
+    fn bar_held(&self) -> bool {
+        self.panel.is_some() || self.appearance
+    }
+
+    pub fn bar_shown(&self) -> bool {
+        self.bar != Bar::Hidden || self.bar_held()
+    }
+
+    /// Runs the reader's timers. True when something on screen changed.
+    pub fn tick(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        let step = (clock - self.last_tick).clamp(0.0, 0.1);
+        self.last_tick = clock;
+        let mut changed = false;
+        if let Bar::Leaving(due) = self.bar
+            && clock >= due
+        {
+            self.bar = Bar::Hidden;
+            changed = true;
+        }
+        if self.lay_more() {
+            tx.wake_after(std::time::Duration::from_millis(1));
+            changed = true;
+        }
+        if self.look.layout == Layout::Scroll || self.look.layout == Layout::AutoScroll {
+            if let Some(place) = self.jump.take() {
+                tx.scroll_key_to(view::block_key("", place.chapter, place.block), SCROLL_TOP + BAR_HEIGHT);
+            }
+            if self.auto && self.look.layout == Layout::AutoScroll {
+                self.scroll.set(self.scroll.get() + AUTO_SPEED * step as f32);
+                tx.scroll_to_instant("page", 0.0, self.scroll.get());
+                tx.wake_after(std::time::Duration::from_millis(8));
+            }
+        }
+        changed
+    }
+}
+
+/// Points a second: a line of 18-point type every two seconds.
+const AUTO_SPEED: f32 = 14.0;
+
+pub fn parse_key(key: &str) -> Option<(usize, usize)> {
+    let (chapter, block) = key.rsplit_once('b')?.1.split_once('-')?;
+    Some((chapter.parse().ok()?, block.parse().ok()?))
+}
+
+/// Splits "Chapter 12: Biographical" or "XII. Biographical" into the number and the name.
+pub fn numbered(title: &str) -> (Option<u32>, String) {
+    let lower = title.to_lowercase();
+    let rest = lower.strip_prefix("chapter ").map_or(title, |_| &title[8..]);
+    let end = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+    let (head, tail) = rest.split_at(end);
+    let number = head.parse::<u32>().ok().or_else(|| roman(head));
+    let named = lower.starts_with("chapter ") || tail.trim_start().starts_with(['.', ':', '—', '–']) || (tail.is_empty() && head.parse::<u32>().is_ok());
+    match number {
+        Some(n) if named => (Some(n), tail.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string()),
+        _ => (None, title.to_string()),
+    }
+}
+
+fn roman(word: &str) -> Option<u32> {
+    if word.is_empty() || word.len() > 9 {
+        return None;
+    }
+    let value = |c: char| match c.to_ascii_uppercase() {
+        'I' => Some(1),
+        'V' => Some(5),
+        'X' => Some(10),
+        'L' => Some(50),
+        'C' => Some(100),
+        _ => None,
+    };
+    let digits: Option<Vec<u32>> = word.chars().map(value).collect();
+    let digits = digits?;
+    Some(digits.iter().enumerate().map(|(i, d)| if digits.get(i + 1).is_some_and(|next| next > d) { -(*d as i32) } else { *d as i32 }).sum::<i32>() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chapter_titles_split_into_number_and_name() {
+        assert_eq!(numbered("Chapter 12: Biographical"), (Some(12), "Biographical".into()));
+        assert_eq!(numbered("XII. Biographical"), (Some(12), "Biographical".into()));
+        assert_eq!(numbered("Chapter 7"), (Some(7), String::new()));
+        assert_eq!(numbered("Loomings"), (None, "Loomings".into()));
+        assert_eq!(numbered("I Have a Dream"), (None, "I Have a Dream".into()));
+        assert_eq!(numbered("Etymology"), (None, "Etymology".into()));
+    }
+
+    #[test]
+    fn keys_name_a_chapter_and_a_block() {
+        assert_eq!(parse_key("b3-17"), Some((3, 17)));
+        assert_eq!(parse_key("right-b0-2"), Some((0, 2)));
+        assert_eq!(parse_key("toolbar"), None);
     }
 }

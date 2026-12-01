@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 description = "A native desktop ebook reader"
 
+[features]
+fetch-screen = []
+
 [dependencies]
 base64 = "0.23.1"
 chrono = "0.4.45"

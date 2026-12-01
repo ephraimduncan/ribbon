@@ -168,7 +168,7 @@ impl App {
     pub fn open_library(&mut self, root: &Path) {
         match Library::open(root) {
             Ok(lib) => {
-                if let Err(e) = lib.sync(self.now) {
+                if let Err(e) = lib.sync(self.time()) {
                     self.notice = Some(e);
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
@@ -222,7 +222,12 @@ impl App {
     }
 
     fn context(&self) -> (Vec<(i64, String)>, i64) {
-        (self.data.columns.iter().map(|c| (c.id, c.name.to_lowercase().replace(' ', "-"))).collect(), self.now)
+        (self.data.columns.iter().map(|c| (c.id, c.name.to_lowercase().replace(' ', "-"))).collect(), self.time())
+    }
+
+    /// The time in seconds since 1970. A scene's clock stands still.
+    pub fn time(&self) -> i64 {
+        if self.demo { self.now } else { now() }
     }
 
     /// The books a sidebar row holds.
@@ -298,7 +303,7 @@ impl App {
             _ => String::new(),
         };
         if let Some(lib) = &self.lib
-            && let Err(e) = lib.add(&path, &shelf, self.now)
+            && let Err(e) = lib.add(&path, &shelf, self.time())
         {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.notice = Some(format!("{name}: {e}"));

@@ -1,6 +1,687 @@
-use crate::state::App;
-use rune::{Cx, El, el};
+//! The reader on screen: pages or a scroll of text, the toolbar, and the panels it opens.
 
-pub fn view(_s: &App, _cx: &mut Cx<App>) -> El {
-    el()
+use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
+use super::lines::Face;
+use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, numbered, parse_key};
+use crate::library::Library;
+use crate::library::db::Place;
+use crate::state::{App, Screen};
+use crate::theme::{self, Palette, RADIUS_CONTROL, face, family, old_style, tabular, tracked};
+use crate::ui;
+use rune::{Align, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use std::borrow::Cow;
+
+pub fn block_key(prefix: &str, chapter: usize, block: usize) -> String {
+    format!("{prefix}b{chapter}-{block}")
+}
+
+/// Runs a reader action that needs the library and the time.
+fn act(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64)) {
+    let now = s.time();
+    if let (Some(lib), Some(reader)) = (&s.lib, &mut s.reader) {
+        f(reader, lib, now);
+    }
+}
+
+/// Changes how the page looks, lays the book out again and remembers the choice.
+fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
+    act(s, |r, lib, _| {
+        f(r);
+        r.retype();
+        r.jump = Some(r.place);
+        r.save_look(lib);
+    });
+}
+
+pub fn close(s: &mut App) {
+    act(s, |r, lib, now| r.save(lib, now));
+    s.reader = None;
+    s.screen = Screen::Library;
+    s.refresh();
+}
+
+pub fn turn(s: &mut App, forward: bool) {
+    act(s, |r, lib, now| {
+        r.turn(forward);
+        r.save(lib, now);
+    });
+}
+
+pub fn view(s: &App, _: &mut Cx<App>) -> El {
+    let Some(r) = &s.reader else { return el() };
+    let p = r.look.palette();
+    let page = if r.look.pages() { paged(r, &p) } else { scrolled(r, &p) };
+    let mut window = el().key("reader").w_full().h_full().fill(p.wall).child(page)
+        .on_layout(|s: &mut App, [_, _, w, h]| {
+            if let Some(r) = &mut s.reader {
+                r.window.set((w, h));
+                r.retype();
+            }
+        })
+        .on_pointer_move_local(|s: &mut App, at, tx: &mut Tx| {
+            let Some(r) = &mut s.reader else { return };
+            let before = r.bar;
+            if at.y <= BAR_HEIGHT {
+                r.show_bar();
+            } else {
+                r.leave_bar(tx.clock(), tx);
+            }
+            if r.bar == before {
+                tx.live_only();
+            }
+        });
+    if r.bar_shown() {
+        window = window.child(toolbar(r, &p));
+    }
+    if r.appearance {
+        window = window.child(appearance(r, &p));
+    }
+    window
+}
+
+fn toolbar(r: &Reader, p: &Palette) -> El {
+    let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press(close);
+    let toggle = |panel: Panel| move |s: &mut App| {
+        if let Some(r) = &mut s.reader {
+            r.panel = if r.panel == Some(panel) { None } else { Some(panel) };
+            r.appearance = false;
+            r.retype();
+        }
+    };
+    let contents = matches!(r.panel, Some(Panel::Contents | Panel::Bookmarks | Panel::Highlights));
+    let tools = row().grow(1.0).justify_end().center_y()
+        .child(ui::word("tool-contents", "Contents", contents, p).on_press(move |s: &mut App| {
+            if let Some(r) = &mut s.reader {
+                r.panel = if contents { None } else { Some(Panel::Contents) };
+                r.appearance = false;
+                r.retype();
+            }
+        }))
+        .child(ui::word("tool-search", "Search", r.panel == Some(Panel::Search), p).on_press(toggle(Panel::Search)))
+        .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
+        .child(ui::word("tool-look", "Aa", r.appearance, p).on_press(|s: &mut App| {
+            if let Some(r) = &mut s.reader {
+                r.appearance = !r.appearance;
+            }
+        }));
+    let title = row().gap(8.0).center_y()
+        .child(text(&r.row.title).font(face(13.0, 600.0, 16.0)).color(p.ink))
+        .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label));
+    row().key("toolbar").absolute(0.0, 0.0).w_full().h(BAR_HEIGHT).pl(20.0).pr(12.0).center_y().fill(p.wall).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).window_drag()
+        .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back))
+        .child(title)
+        .child(tools)
+}
+
+fn running_head(s: impl Into<String>, p: &Palette) -> El {
+    text(s).font(tracked(face(11.0, 500.0, 16.0), 0.08)).text_case(TextCase::Uppercase).color(p.label)
+}
+
+fn paged(r: &Reader, p: &Palette) -> El {
+    let spread = r.spread();
+    let chapter = r.place.chapter;
+    let column = r.column(chapter);
+    let first = r.local_page(r.place);
+    let (before, total) = r.page_counts(chapter);
+    let two = spread.pages == 2;
+    let name = r.toc_at(r.place).map(|i| numbered(&r.book.toc[i].title)).map(|(_, name)| name).unwrap_or_default();
+    let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() { 0.0 } else { 1.0 })
+        .child(running_head(&r.row.title, p).w(spread.column).truncate());
+    let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap)
+        .child(text((before + first + 1).to_string()).font(old_style(face(13.0, 400.0, 16.0))).color(p.label).w(spread.column));
+    let mut pages = row().h(spread.height + BODY_TOP).px(spread.margin).pt(BODY_TOP).gap(spread.gap).child(page(r, p, &column, chapter, first, "left-"));
+    if two {
+        heads = heads.child(running_head(name, p).w(spread.column).align(Align::End).truncate());
+        let shown = first + 1 < column.pages(spread.height);
+        numbers = numbers.child(text(if shown { (before + first + 2).to_string() } else { String::new() }).font(old_style(face(13.0, 400.0, 16.0))).color(p.label).w(spread.column).align(Align::End));
+        pages = pages.child(page(r, p, &column, chapter, first + 1, "right-"));
+    }
+    let done = (before + first + 1) as f32 / total.max(1) as f32;
+    let progress = row().key("progress").w_full().h(2.0).fill(p.hairline).child(el().w_frac(done.clamp(0.0, 1.0)).h(2.0).fill(theme::ribbon()));
+    let edge = |key: &'static str, forward: bool| {
+        let strip = el().key(key).role("button").label(if forward { "Next page" } else { "Previous page" }).w(spread.margin).h(spread.height).on_press(move |s: &mut App| turn(s, forward));
+        if forward { strip.pin(None, Some(HEAD + BODY_TOP), Some(0.0), None) } else { strip.absolute(0.0, HEAD + BODY_TOP) }
+    };
+    let mut sheet = col().key("spread").grow(1.0).min_w(0.0).h_full().child(heads).child(pages.offset(r.swipe, 0.0)).child(numbers).child(progress)
+        .child(edge("previous", false))
+        .child(edge("next", true))
+        .on_wheel(|s: &mut App, wheel, _| swipe(s, wheel.dx, wheel.dy, wheel.phase));
+    if r.bookmark_here().is_some() {
+        let ribbon = Drawing::new().view_box(14.0, 52.0).fill_svg("M0 0h14v52l-7-6-7 6z", theme::ribbon());
+        sheet = sheet.child(canvas(ribbon).key("bookmark").size(14.0, 52.0).pin(None, Some(0.0), Some(110.0), None));
+    }
+    match r.panel {
+        Some(_) => row().w_full().h_full().child(side_panel(r, p)).child(sheet),
+        None => sheet,
+    }
+}
+
+/// A swipe drags the page with the fingers. Let go past a quarter of the width and it turns;
+/// short of that it comes back.
+fn swipe(s: &mut App, dx: f32, dy: f32, phase: rune::GesturePhase) -> bool {
+    let Some(r) = &mut s.reader else { return false };
+    let width = r.window.get().0;
+    match phase {
+        rune::GesturePhase::Ended => {
+            let pulled = std::mem::take(&mut r.swipe);
+            if pulled.abs() > width * 0.25 {
+                turn(s, pulled < 0.0);
+            }
+            true
+        }
+        _ if dx.abs() > dy.abs() || r.swipe != 0.0 => {
+            r.swipe += dx;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One page: the part of the chapter's column that it shows.
+fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize, prefix: &'static str) -> El {
+    let spread = r.spread();
+    let top = number as f32 * spread.height;
+    let mut frame = el().w(spread.column).h(spread.height).clip_soft(0.0);
+    for (i, laid) in column.blocks.iter().enumerate() {
+        let y = column.tops[i];
+        if y + laid.height > top && y < top + spread.height {
+            frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
+        }
+    }
+    let mut leaf = selectable(el().key(format!("{prefix}page")).w(spread.column).h(spread.height).child(frame));
+    if let Some(float) = floating(r, p, chapter, |block, offset| {
+        let y = column.tops.get(block)? + column.blocks.get(block)?.line_top(offset, r.look.line()) - top;
+        (0.0..spread.height).contains(&y).then_some(y)
+    }) {
+        leaf = leaf.child(float);
+    }
+    leaf
+}
+
+/// Lets the reader select the text inside, and hears the selection when the drag ends.
+fn selectable(e: El) -> El {
+    e.selection_group(true)
+        .selection_copy(|selection| Some(selection.text().replace('\u{a0}', " ").replace(super::flow::JOINER, "")))
+        .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
+            let Some(r) = &mut s.reader else { return };
+            // The menu appears on release, not during the drag.
+            let picked = if change.dragging() { None } else { change.selection().and_then(|sel| r.pick(sel)) };
+            if picked == r.picked {
+                tx.live_only();
+            } else {
+                r.picked = picked;
+                r.note = None;
+            }
+        })
+}
+
+/// The selection menu or the note field, under the line where the selection ends.
+fn floating(r: &Reader, p: &Palette, chapter: usize, line_top: impl Fn(usize, usize) -> Option<f32>) -> Option<El> {
+    let line = r.look.line();
+    let width = r.spread().column;
+    if let Some(draft) = &r.note {
+        let mark = r.highlights.iter().find(|h| h.id == draft.highlight)?;
+        let y = (mark.start.chapter == chapter).then(|| line_top(mark.end.block, mark.end.offset)).flatten()?;
+        return Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(note_field(draft, p)));
+    }
+    let picked = r.picked.as_ref().filter(|picked| picked.end.chapter == chapter)?;
+    let y = line_top(picked.end.block, picked.end.offset.saturating_sub(1))?;
+    Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(selection_menu()))
+}
+
+fn selection_menu() -> El {
+    let swatch = el().size(9.0, 9.0).radius(2.0).fill(theme::mark());
+    let highlight = ui::bar_item("menu-highlight", "Highlight").child(swatch.paint_order(-1)).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        act(s, |r, lib, now| drop(r.highlight(lib, now)));
+        tx.clear_text_selection();
+    });
+    ui::floating_bar("selection-menu").keeps_text_selection()
+        .child(highlight)
+        .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            act(s, |r, lib, now| {
+                if let Some(id) = r.highlight(lib, now) {
+                    r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new("") });
+                }
+            });
+            tx.clear_text_selection();
+            tx.focus("note", false);
+        }))
+        .child(ui::bar_item("menu-copy", "Copy").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
+                tx.copy(picked.text);
+            }
+            tx.clear_text_selection();
+        }))
+        .child(ui::bar_item("menu-look-up", "Look up").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
+                look_up(&picked.text, tx);
+            }
+            tx.clear_text_selection();
+        }))
+}
+
+/// Opens the system dictionary on a Mac, and Wiktionary elsewhere.
+fn look_up(words: &str, tx: &mut Tx) {
+    let query: String = words.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("open").arg(format!("dict://{}", query.replace(' ', "%20"))).spawn();
+    } else {
+        let _ = tx.open_url(&format!("https://en.wiktionary.org/wiki/{}", query.replace(' ', "_")));
+    }
+}
+
+fn note_field(draft: &NoteDraft, p: &Palette) -> El {
+    let day = Palette::day();
+    let input = rune::text_input(&draft.edit, face(13.0, 400.0, 16.0)).key("note").label("Note").placeholder("Write a note", day.label).color(day.ink)
+        .w(280.0).single_line()
+        .on_edit(|s: &mut App| match s.reader.as_mut().and_then(|r| r.note.as_mut()) {
+            Some(draft) => &mut draft.edit,
+            None => &mut s.search,
+        })
+        .on_submit(|s: &mut App, _| act(s, |r, lib, _| r.save_note(lib)));
+    let save = ui::primary("note-save", "Save").on_press(|s: &mut App| act(s, |r, lib, _| r.save_note(lib)));
+    let panel = row().key("note-field").padding(6.0).pl(12.0).gap(8.0).center_y().radius(8.0).fill(day.wall).child(input).child(save)
+        .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
+            if at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h {
+                act(s, |r, lib, _| r.save_note(lib));
+            } else {
+                tx.live_only();
+            }
+        });
+    let _ = p;
+    theme::floating().into_iter().fold(panel, El::box_shadow).box_shadow(theme::ring(1.0, rune::oklcha(0.0, 0.0, 0.0, 0.07)))
+}
+
+/// A block of the book as an element: a chapter's title, a heading, a gap or a paragraph.
+fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key: String) -> El {
+    let ty = r.flow.borrow().ty;
+    let width = ty.column;
+    match &laid.shape {
+        Shape::Gap => el().w(width).h(laid.height),
+        Shape::Picture { name, width: w, height: h } => {
+            let picture = el().size(*w, *h).fill(p.plinth).pixels_fit(&r.picture(name, *w), SurfaceFit::Fill);
+            row().key(key).w(width).h(laid.height).pb(ty.line).center().child(picture)
+        }
+        Shape::Opening { label, title } => {
+            let mut head = col().key(key).w(width).h(laid.height);
+            if !label.is_empty() {
+                head = head.child(running_head(label, p).h(LABEL_LINE).mb(LABEL_GAP));
+            }
+            head.child(text(title).font(ty.title()).color(p.ink).w_full().wrap())
+        }
+        Shape::Heading | Shape::Text { .. } => {
+            let heading = laid.shape == Shape::Heading;
+            let quote = laid.shape == Shape::Text { quote: true };
+            let spans = laid.spans.iter().map(|(range, face)| {
+                let span = Span::new(range.start, range.end);
+                match face {
+                    Face::Italic => span.italic(),
+                    Face::Bold => span.bold(),
+                    Face::BoldItalic => span.bold().italic(),
+                    Face::Caps => span.size(ty.caps()),
+                    Face::Regular => span,
+                }
+            });
+            let rules = laid.links.iter().filter(|_| !heading).map(|(range, _)| Span::new(range.start, range.end).underline(p.leader));
+            let inset = if quote { ty.indent() } else { 0.0 };
+            let mut words = rich(laid.display.clone(), spans.chain(rules).collect()).key(key).font(if heading { ty.heading() } else { ty.body() }).color(p.ink)
+                .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
+            if laid.center {
+                words = words.align(Align::Center);
+            } else if ty.justify && !heading {
+                words = words.justify();
+            }
+            // A link is underlined where it rests, except in a heading, which links back to the contents.
+            for (range, target) in &laid.links {
+                words = words.link(Link::new(range.clone(), target.clone()).hover(LinkPaint::new().underline(p.ink)));
+            }
+            if !laid.links.is_empty() {
+                words = words.on_link(follow);
+            }
+            if laid.indent > 0.0 {
+                words = words.text_indent(laid.indent);
+            }
+            for hyphen in &laid.hyphens {
+                words = words.uncopied(hyphen.clone());
+            }
+            let source = &r.book.chapters[chapter].blocks[index].text;
+            let marks = r.highlights.iter().filter(|h| h.start.chapter == chapter && h.start.block <= index && index <= h.end.block).filter_map(|h| {
+                let from = if h.start.block == index { h.start.offset } else { 0 };
+                let to = if h.end.block == index { h.end.offset } else { source.len() };
+                let range = laid.display_at(from)..laid.display_at(to);
+                (range.start < range.end).then(|| TextHighlight::new(range, theme::mark()).radius(2.0).pad(1.0).vpad(0.0).color(Palette::day().ink))
+            });
+            let words = words.text_highlights(marks);
+            if heading {
+                el().w(width).pt(ty.line).child(words)
+            } else if quote {
+                el().w(width).px(inset).child(words)
+            } else {
+                words
+            }
+        }
+    }
+}
+
+/// Goes where a link in the text leads: to a place in the book, or out to the web.
+fn follow(s: &mut App, target: &str, tx: &mut Tx) {
+    if let Some(address) = target.strip_prefix("web:") {
+        if let Err(e) = tx.open_url(address) {
+            s.notice = Some(e.to_string());
+        }
+        return;
+    }
+    let place = target.strip_prefix("to:").and_then(|to| to.split_once(':')).and_then(|(chapter, block)| Some(Place { chapter: chapter.parse().ok()?, block: block.parse().ok()?, offset: 0 }));
+    if let Some(place) = place {
+        go_to(place)(s);
+        tx.request_poll();
+    }
+}
+
+fn scrolled(r: &Reader, p: &Palette) -> El {
+    let offset = r.scroll.clone();
+    let rows = selectable(col().key("rows").w_full().growth(GrowthSpec::default()))
+        .virtual_rows(r.rows(), r.look.line() * 4.0, |s: &App, i| {
+            let (chapter, block) = s.reader.as_ref().map_or((0, i), |r| r.block_of(i));
+            Cow::Owned(block_key("", chapter, block))
+        }, scroll_row)
+        .on_visible_rows(|s: &mut App, visible| {
+            let Some(r) = &mut s.reader else { return false };
+            let (chapter, block) = r.block_of(visible.start);
+            let before = (r.place.chapter, r.standing());
+            r.place = Place { chapter, block, offset: 0 };
+            before != (chapter, r.standing())
+        });
+    let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).pb(120.0).child(rows).scroll(ScrollSpec::default())
+        .on_scroll_offset(move |at: ScrollPos| offset.set(at.offset[1]))
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            match s.reader.as_mut().filter(|r| r.auto) {
+                Some(r) => r.pause(),
+                None => tx.live_only(),
+            }
+            false
+        });
+    let (_, reading) = r.reading();
+    let done = if reading.pages == 0 { 0.0 } else { reading.page as f32 / reading.pages as f32 };
+    let progress = row().key("progress").w_full().h(2.0).fill(p.hairline).child(el().w_frac(done.clamp(0.0, 1.0)).h(2.0).fill(theme::ribbon()));
+    let mut body = row().grow(1.0).min_h(0.0);
+    if r.panel.is_some() {
+        body = body.child(side_panel(r, p));
+    }
+    // Where the paged layout has page numbers, the scroll has how far the reader has come.
+    let (through, left) = r.standing();
+    let figures = tabular(face(12.0, 400.0, 16.0));
+    let foot = row().key("standing").h(40.0).px(r.spread().margin).justify_between().center_y()
+        .child(text(through).font(figures).color(p.label))
+        .child(text(left).font(figures).color(p.label));
+    let main = col().grow(1.0).min_w(0.0).min_h(0.0).child(sheet).child(foot);
+    col().w_full().h_full().pt(BAR_HEIGHT).child(body.child(main)).child(progress)
+}
+
+/// A row of the scroll layout: one block, centred, with its notes in the margin.
+fn scroll_row(s: &App, i: usize) -> El {
+    let Some(r) = &s.reader else { return el() };
+    let p = r.look.palette();
+    let (chapter, index) = r.block_of(i);
+    let column = r.column(chapter);
+    let Some(laid) = column.blocks.get(index) else { return el() };
+    let line = r.look.line();
+    let width = r.flow.borrow().ty.column;
+    let mut cell = el().w(width).child(block(r, &p, chapter, index, laid, "text".into()));
+    let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - width) / 2.0;
+    if room >= 43.0 + 192.0 + 12.0 {
+        for mark in r.highlights.iter().filter(|h| !h.note.is_empty() && h.start.chapter == chapter && h.start.block == index) {
+            let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, laid.line_top(mark.start.offset, line) + 5.0).w(192.0).pl(12.0).gap(6.0)
+                .border_sides([0.0, 0.0, 0.0, 3.0], theme::mark())
+                .child(text(&mark.note).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
+                .child(text(crate::views::day(mark.created)).font(face(12.0, 400.0, 16.0)).color(p.label));
+            cell = cell.child(note);
+        }
+    }
+    if let Some(float) = floating(r, &p, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
+        cell = cell.child(float);
+    }
+    // A new chapter starts after some air, except at the top of the book.
+    let lead = if index == 0 && chapter > 0 { 3.0 * line } else { 0.0 };
+    row().w_full().pt(lead).justify_center().child(cell)
+}
+
+fn side_panel(r: &Reader, p: &Palette) -> El {
+    let tab = |key: &'static str, name: &'static str, panel: Panel| {
+        let on = r.panel == Some(panel);
+        let cell = row().key(key).role("tab").h(32.0).center_y().child(ui::label(name, p).color(if on { p.ink } else { p.label }))
+            .on_press(move |s: &mut App| {
+                if let Some(r) = &mut s.reader {
+                    r.panel = Some(panel);
+                }
+            });
+        if on { cell.border_sides([0.0, 0.0, 2.0, 0.0], p.ink) } else { cell }
+    };
+    let list = match r.panel {
+        Some(Panel::Bookmarks) => bookmarks(r, p),
+        Some(Panel::Highlights) => marked(r, p),
+        Some(Panel::Search) => found(r, p),
+        _ => contents(r, p),
+    };
+    let mut side = col().key("side").w(SIDE).h_full().px(12.0).pt(16.0).gap(12.0).border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
+    if r.panel != Some(Panel::Search) {
+        side = side.child(row().key("tabs").h(32.0).px(8.0).gap(20.0).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+            .child(tab("tab-contents", "Contents", Panel::Contents))
+            .child(tab("tab-bookmarks", "Bookmarks", Panel::Bookmarks))
+            .child(tab("tab-highlights", "Highlights", Panel::Highlights)));
+    }
+    let side = side.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    if r.look.pages() { el().h_full().pt(BAR_HEIGHT).child(side) } else { side }
+}
+
+fn go_to(place: Place) -> impl Fn(&mut App) {
+    move |s: &mut App| act(s, |r, lib, now| {
+        r.go(place);
+        r.save(lib, now);
+    })
+}
+
+/// A row of a side list: an optional number, a name, the leader and a page.
+fn side_row(key: String, number: Option<u32>, name: &str, page: Option<usize>, here: bool, p: &Palette) -> El {
+    let figures = tabular(face(12.0, 400.0, 16.0));
+    let mut line = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
+        .child(text(number.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label).w(18.0))
+        .child(ui::label(name, p).shrink().truncate())
+        .child(ui::leader(p))
+        .child(text(page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label));
+    if here {
+        line = line.child(ui::tick());
+    }
+    line
+}
+
+fn contents(r: &Reader, p: &Palette) -> El {
+    let here = r.toc_at(r.place);
+    let laid = |chapter: usize| r.flow.borrow().laid(chapter);
+    col().key("contents").w_full().children(r.book.toc.iter().enumerate().map(|(i, entry)| {
+        let (number, name) = numbered(&entry.title);
+        let name = if name.is_empty() { entry.title.clone() } else { name };
+        let place = Place { chapter: entry.chapter, block: entry.block, offset: 0 };
+        let page = laid(entry.chapter).map(|_| r.page_number(place));
+        side_row(format!("toc-{i}"), number, &name, page, here == Some(i), p).on_press(go_to(place))
+    }))
+}
+
+fn empty_list(words: &str, p: &Palette) -> El {
+    text(words).font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap().px(8.0).py(8.0)
+}
+
+fn bookmarks(r: &Reader, p: &Palette) -> El {
+    if r.bookmarks.is_empty() {
+        return col().w_full().child(empty_list("No bookmarks yet. Bookmark in the toolbar marks the page you are on.", p));
+    }
+    col().key("bookmarks").w_full().children(r.bookmarks.iter().map(|mark| {
+        let id = mark.id;
+        side_row(format!("bookmark-{id}"), None, &mark.label, Some(mark.page as usize), false, p).on_press(go_to(mark.place))
+            .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
+                tx.popup_menu(PopupMenu::new().item(PopupItem::new("remove", "Remove bookmark")), press, move |s: &mut App, picked, _| {
+                    if picked.is_some() {
+                        act(s, |r, lib, _| {
+                            if lib.db.delete_bookmark(id).is_ok() {
+                                r.bookmarks.retain(|b| b.id != id);
+                            }
+                        });
+                    }
+                });
+            })
+    }))
+}
+
+fn marked(r: &Reader, p: &Palette) -> El {
+    if r.highlights.is_empty() {
+        return col().w_full().child(empty_list("No highlights yet. Select some text to make one.", p));
+    }
+    col().key("marked").w_full().children(r.highlights.iter().map(|mark| {
+        let id = mark.id;
+        let mut cell = col().key(format!("mark-{id}")).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+            .child(text(&mark.text).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3));
+        if !mark.note.is_empty() {
+            cell = cell.child(text(&mark.note).font(face(12.0, 400.0, 17.0).italic()).color(p.label).w_full().wrap().max_lines(2));
+        }
+        cell.child(text(format!("{} · page {}", mark.label, mark.page)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).w_full().truncate())
+            .on_press(go_to(mark.start))
+            .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
+                let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).item(PopupItem::new("remove", "Remove highlight"));
+                tx.popup_menu(menu, press, move |s: &mut App, picked, _| act(s, |r, lib, _| match picked.as_deref() {
+                    Some("remove") => r.remove_highlight(lib, id),
+                    Some(_) => {
+                        if let Some(mark) = r.highlights.iter().find(|h| h.id == id) {
+                            r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new(mark.note.clone()) });
+                            let start = mark.start;
+                            r.go(start);
+                        }
+                    }
+                    None => {}
+                }));
+            })
+    }))
+}
+
+fn found(r: &Reader, p: &Palette) -> El {
+    let day = Palette::day();
+    let input = rune::text_input(&r.find, face(13.0, 400.0, 16.0)).key("find").label("Search in this book").placeholder("Search in this book", p.label).color(p.ink)
+        .grow(1.0).min_w(0.0).single_line().autofocus()
+        .on_edit(|s: &mut App| match &mut s.reader {
+            Some(r) => &mut r.find,
+            None => &mut s.search,
+        })
+        .on_submit(|s: &mut App, _| {
+            if let Some(r) = &mut s.reader {
+                r.search();
+            }
+        });
+    let field = row().h(32.0).mx(8.0).pl(34.0).pr(10.0).center_y().radius(RADIUS_CONTROL).box_shadow(theme::inner_edge(p.field_edge())).child(input).child(ui::search_icon(p.label).absolute(10.0, 8.0));
+    let _ = day;
+    let count = match (r.found.len(), r.find.text.trim().is_empty()) {
+        (_, true) => "Press Return to search.".to_string(),
+        (0, false) => "Nothing found.".to_string(),
+        (n, false) => crate::views::plural(n, "place", "places"),
+    };
+    col().key("found").w_full().gap(8.0).child(field).child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).px(8.0))
+        .children(r.found.iter().enumerate().map(|(i, hit)| {
+            col().key(format!("found-{i}")).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+                .child(text(&hit.snippet).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3))
+                .child(text(&hit.label).font(face(12.0, 400.0, 16.0)).color(p.label).w_full().truncate())
+                .on_press(go_to(hit.place))
+        }))
+}
+
+/// The panel the Aa button opens: paper, typeface, size, spacing, margins and layout.
+fn appearance(r: &Reader, p: &Palette) -> El {
+    let look = r.look;
+    let papers = [(Paper::White, "White", Palette::day()), (Paper::Paper, "Paper", Palette::paper()), (Paper::Dusk, "Dusk", Palette::dusk()), (Paper::Night, "Night", Palette::night())];
+    let swatches = row().gap(12.0).children(papers.into_iter().map(|(paper, name, tone)| {
+        let on = look.paper == paper;
+        let tile = row().w_full().h(44.0).center().radius(6.0).fill(tone.wall).child(text("Aa").font(face(17.0, 400.0, 20.0)).color(tone.ink));
+        let tile = if on { tile.box_shadow(theme::ring(2.0, p.panel)).box_shadow(theme::ring(4.0, p.ink)) } else { tile.box_shadow(theme::inner_edge(p.field_edge())) };
+        col().key(name).role("radio").checked(on).grow(1.0).gap(6.0).items_center()
+            .child(tile)
+            .child(text(name).font(face(12.0, 400.0, 16.0)).color(if on { p.ink } else { p.label }))
+            // A theme change applies at once, with no fade.
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                restyle(s, |r| r.look.paper = paper);
+            })
+    }));
+    let fonts = [(Font::Literata, "Literata"), (Font::Newsreader, "Newsreader"), (Font::Inter, "Inter"), (Font::Publisher, "Publisher’s")];
+    let faces = row().gap(4.0).children(fonts.into_iter().map(|(font, name)| {
+        let on = look.font == font;
+        let offered = font != Font::Publisher || r.has_publisher_font();
+        let tile = col().key(name).role("radio").checked(on).grow(1.0).h(56.0).gap(2.0).center().radius(6.0).hover_fill(p.plinth)
+            .child(text("Ag").font(family(face(20.0, 400.0, 24.0), r.family(font))).color(p.ink))
+            .child(text(name).font(face(12.0, 400.0, 16.0)).color(if on { p.ink } else { p.label }));
+        let tile = if on { tile.fill(p.plinth) } else { tile };
+        if offered { tile.on_press(move |s: &mut App| restyle(s, |r| r.look.font = font)) } else { tile.opacity(0.4).inert().help("This book has no typeface of its own") }
+    }));
+    let share = (look.size - SIZES.0) / (SIZES.1 - SIZES.0);
+    let track = row().key("size").role("slider").label("Type size").range_value(f64::from(look.size), f64::from(SIZES.0), f64::from(SIZES.1)).grow(1.0).h(24.0).center_y().focusable(true)
+        .child(el().w_frac(share * 0.9).h(2.0).fill(p.ink))
+        .child(el().size(14.0, 14.0).radius(7.0).fill(p.ink))
+        .child(el().grow(1.0).h(2.0).fill(p.segment))
+        .on_drag(|s: &mut App, drag: &mut Drag, _| {
+            let size = (SIZES.0 + (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0) * (SIZES.1 - SIZES.0)).round();
+            if s.reader.as_ref().is_some_and(|r| r.look.size != size) {
+                restyle(s, |r| r.look.size = size);
+            }
+        })
+        .on_step(|s: &mut App, steps, _| restyle(s, |r| r.look.size = (r.look.size + steps as f32).clamp(SIZES.0, SIZES.1)));
+    let size = row().h(24.0).gap(12.0).center_y()
+        .child(text("A").font(face(13.0, 400.0, 16.0)).color(p.label))
+        .child(track)
+        .child(text("A").font(face(21.0, 400.0, 24.0)).color(p.label))
+        .child(text(format!("{:.0} pt", look.size)).font(tabular(face(13.0, 400.0, 16.0))).color(p.ink).w(36.0).align(Align::End));
+    let steps = [Step::Less, Step::Normal, Step::More];
+    let step_at = |step: Step| steps.iter().position(|s| *s == step).unwrap_or(1);
+    let layouts = [Layout::Pages, Layout::Scroll, Layout::AutoScroll];
+    let switch = row().key("justify").role("switch").label("Justify and hyphenate").checked(look.justify).focusable(true).w(34.0).h(20.0).padding(2.0).radius(10.0)
+        .fill(if look.justify { p.ink } else { p.segment })
+        .child(el().size(16.0, 16.0).radius(8.0).fill(p.panel).ml(if look.justify { 14.0 } else { 0.0 }))
+        .on_press(|s: &mut App| restyle(s, |r| r.look.justify = !r.look.justify));
+    let setting = |name: &str, control: El| row().h(32.0).justify_between().center_y().child(text(name).font(face(13.0, 400.0, 16.0)).color(p.ink)).child(control);
+    let settings = col().gap(8.0)
+        .child(setting("Line spacing", choices("spacing", ["Tight", "Normal", "Loose"], step_at(look.spacing), p, move |r, i| r.look.spacing = steps[i])))
+        .child(setting("Margins", choices("margins", ["Narrow", "Normal", "Wide"], step_at(look.margins), p, move |r, i| r.look.margins = steps[i])))
+        .child(setting("Layout", choices("layout", ["Pages", "Scroll", "Auto-scroll"], layouts.iter().position(|l| *l == look.layout).unwrap_or(0), p, move |r, i| {
+            r.look.layout = layouts[i];
+            r.auto = layouts[i] == Layout::AutoScroll;
+        })))
+        .child(setting("Justify and hyphenate", switch));
+    let panel = col().key("appearance").pin(None, Some(60.0), Some(12.0), None).w(356.0).padding(20.0).gap(20.0).radius(10.0).fill(p.panel)
+        .child(swatches).child(faces).child(size).child(settings)
+        .on_escape(|s: &mut App, _| {
+            if let Some(r) = &mut s.reader {
+                r.appearance = false;
+            }
+        })
+        .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
+            let outside = at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h;
+            match s.reader.as_mut().filter(|_| outside && at.window_y > BAR_HEIGHT) {
+                Some(r) => r.appearance = false,
+                None => tx.live_only(),
+            }
+        });
+    let panel = if p.dark { panel.box_shadow(theme::panel_ring()) } else { theme::floating().into_iter().fold(panel.box_shadow(theme::ring(1.0, rune::oklcha(0.0, 0.0, 0.0, 0.07))), El::box_shadow) };
+    panel.transition(rune::Transition::scale(0.97).combined(rune::Transition::opacity()))
+        .transition_motion(rune::Curve::tween(0.15, rune::Easing::EASE_OUT), rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
+}
+
+/// Three choices in a track, in the reader's own colours.
+fn choices(key: &'static str, names: [&'static str; 3], chosen: usize, p: &Palette, pick: impl Fn(&mut Reader, usize) + Copy + 'static) -> El {
+    row().key(key).role("radiogroup").padding(2.0).radius(6.0).fill(p.track).children(names.into_iter().enumerate().map(|(i, name)| {
+        let on = i == chosen;
+        let item = row().key(name).role("radio").checked(on).focusable(true).h(28.0).px(10.0).center_y().radius(4.0)
+            .child(text(name).font(face(12.0, 500.0, 16.0)).color(if on { p.ink } else { p.label }))
+            .on_press(move |s: &mut App| restyle(s, |r| pick(r, i)));
+        if on { item.fill(p.segment) } else { item }
+    }))
+}
+
+/// A selection or a mark names its block by the keys on the way to it.
+pub fn block_in(path: &str) -> Option<(usize, usize)> {
+    path.rsplit('/').find_map(parse_key)
 }

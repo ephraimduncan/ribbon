@@ -15,7 +15,10 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         return Err("This book is locked with DRM, so Ribbon cannot open it.".into());
     }
     let mut text = file.content_as_string_lossy();
-    let kf8 = flow_end(&file).inspect(|end| text.truncate(floor_boundary(&text, *end))).is_some();
+    // In a KF8 file the style sheets follow the text in the same stream.
+    let flow = flow_end(&file).map(|end| floor_boundary(&text, end));
+    let styles = html::Styles::parse(flow.map_or("", |end| &text[end..]));
+    let kf8 = flow.inspect(|end| text.truncate(*end)).is_some();
     let exth = |position: u32| file.metadata.exth.get_record_position(position);
     let meta = Meta {
         title: file.title(),
@@ -34,22 +37,52 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let mut book = Book { meta, cover, ..Book::default() };
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for (from, to) in parts(&text, kf8) {
-        let parsed = html::blocks(&text[from..to]);
+        let mut parsed = html::blocks_with(&text[from..to], &styles, |name| name);
         if parsed.blocks.is_empty() {
             continue;
+        }
+        for block in &mut parsed.blocks {
+            block.image = block.image.take().and_then(|src| record(&src));
         }
         placed.extend(parsed.starts.iter().map(|s| (from + s, book.chapters.len())));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
     }
     if exact && !kf8 {
-        for (title, filepos) in toc_links(&text) {
-            let Some(at) = placed.partition_point(|(start, _)| *start <= filepos).checked_sub(1) else { continue };
+        // The chapter and block that hold a byte position of the text.
+        let find = |filepos: usize| {
+            let at = placed.partition_point(|(start, _)| *start <= filepos).checked_sub(1)?;
             let chapter = placed[at].1;
-            let first = placed.partition_point(|(_, c)| *c < chapter);
-            book.toc.push(TocEntry { title, chapter, block: at - first, depth: 0 });
+            Some((chapter, at - placed.partition_point(|(_, c)| *c < chapter)))
+        };
+        for link in book.chapters.iter_mut().flat_map(|c| &mut c.blocks).flat_map(|b| &mut b.links) {
+            link.to = link.href.strip_prefix("filepos:").and_then(|at| at.parse().ok()).and_then(find);
+        }
+        for (title, filepos) in toc_links(&text) {
+            if let Some((chapter, block)) = find(filepos) {
+                book.toc.push(TocEntry { title, chapter, block, depth: 0 });
+            }
         }
     }
     Ok(book)
+}
+
+/// The number of the picture record a source names, counted from 1: `recindex:00012` in an
+/// old file, `kindle:embed:000C` (in base 32) in a KF8 one.
+fn record(src: &str) -> Option<String> {
+    let number = match src.strip_prefix("kindle:embed:") {
+        Some(embed) => u32::from_str_radix(embed.split('?').next()?, 32).ok()?,
+        None => src.strip_prefix("recindex:")?.parse().ok()?,
+    };
+    Some(format!("recindex:{number}"))
+}
+
+/// A picture by its record number in the file.
+pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    let number: usize = name.strip_prefix("recindex:")?.parse().ok()?;
+    let book = Mobi::from_path(file).ok()?;
+    let first = book.metadata.mobi.first_image_index as usize;
+    let records = book.raw_records();
+    Some(records.records().get(first + number.checked_sub(1)?)?.content.to_vec())
 }
 
 /// Where the book's text ends in a KF8 file. Its style sheets follow in the same stream, and
@@ -127,6 +160,13 @@ mod tests {
         let kf8 = "<?xml?><html><body></body></html><p>one</p><html><body></body></html><p>two</p>";
         let cut: Vec<_> = parts(kf8, true).into_iter().map(|(a, b)| &kf8[a..b]).collect();
         assert_eq!(cut, ["<?xml?>", "<html><body></body></html><p>one</p>", "<html><body></body></html><p>two</p>"]);
+    }
+
+    #[test]
+    fn picture_sources_name_a_record() {
+        assert_eq!(record("recindex:00012").as_deref(), Some("recindex:12"));
+        assert_eq!(record("kindle:embed:000C?mime=image/jpg").as_deref(), Some("recindex:12"));
+        assert_eq!(record("images/cover.jpg"), None);
     }
 
     #[test]

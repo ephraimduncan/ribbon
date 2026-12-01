@@ -5,8 +5,8 @@ pub mod fb2;
 pub mod html;
 pub mod mobi;
 
-pub use html::{Block, Kind, Mark};
-use std::path::Path;
+pub use html::{Block, Kind, Link, Mark};
+use std::path::{Path, PathBuf};
 
 pub const EXTENSIONS: [&str; 4] = ["epub", "mobi", "azw3", "fb2"];
 
@@ -44,6 +44,10 @@ pub struct Book {
     pub toc: Vec<TocEntry>,
     /// The cover as the file stores it: JPEG, PNG, GIF or WebP bytes.
     pub cover: Option<Vec<u8>>,
+    /// The publisher's own typefaces, as TrueType or OpenType files.
+    pub fonts: Vec<Vec<u8>>,
+    /// The file the book was read from, which keeps its pictures.
+    pub file: PathBuf,
 }
 
 pub fn format_of(path: &Path) -> Option<&'static str> {
@@ -60,7 +64,18 @@ pub fn open(path: &Path) -> Result<Book, String> {
         _ => mobi::read(bytes),
     }?;
     book.finish(path);
+    book.file = path.to_path_buf();
     Ok(book)
+}
+
+/// A picture's bytes, read from the book's file when the page needs them. `name` is a
+/// picture block's `image`.
+pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
+    match format_of(file)? {
+        "epub" => epub::image(file, name),
+        "fb2" => fb2::image(file, name),
+        _ => mobi::image(file, name),
+    }
 }
 
 impl Book {
@@ -88,7 +103,7 @@ impl Book {
             let before = toc.len();
             for (block, b) in c.blocks.iter().enumerate() {
                 if let Kind::Heading(level) = b.kind
-                    && level <= 3
+                    && level <= 2
                 {
                     toc.push(TocEntry { title: b.text.replace('\n', " "), chapter, block, depth: 0 });
                 }

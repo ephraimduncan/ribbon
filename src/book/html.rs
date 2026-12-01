@@ -134,6 +134,8 @@ pub enum Kind {
     Quote,
     /// A break between scenes: a rule or an empty line in the source.
     Break,
+    /// A picture. The block's `image` says which; its text is the picture's description.
+    Image,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,11 +145,124 @@ pub struct Mark {
     pub bold: bool,
 }
 
+/// A link in a block's text. The file's format knows where an `href` leads; `to` is the
+/// chapter and block it found, and stays empty for a link that leaves the book.
 #[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub range: Range<usize>,
+    pub href: String,
+    pub to: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Block {
     pub kind: Kind,
     pub text: String,
     pub marks: Vec<Mark>,
+    pub links: Vec<Link>,
+    /// Set in the middle of the column, as a caption or a title page is.
+    pub center: bool,
+    /// Where the file keeps the picture: a path in an EPUB, a record in a Kindle file.
+    pub image: Option<String>,
+}
+
+impl Default for Kind {
+    fn default() -> Kind {
+        Kind::Para
+    }
+}
+
+/// What a style sheet says about an element, as far as a reader's own typography follows it:
+/// publishers mark headings, captions and emphasis with classes more often than with tags.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    pub italic: bool,
+    pub bold: bool,
+    pub center: bool,
+    /// Type size as a multiple of the surrounding text's.
+    pub size: f32,
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style { italic: false, bold: false, center: false, size: 1.0 }
+    }
+}
+
+impl Style {
+    fn with(self, inner: Style) -> Style {
+        Style { italic: self.italic || inner.italic, bold: self.bold || inner.bold, center: self.center || inner.center, size: self.size * inner.size }
+    }
+}
+
+/// The class rules of a book's style sheets, by `tag.class` or `.class`.
+#[derive(Default)]
+pub struct Styles {
+    rules: HashMap<String, Style>,
+}
+
+impl Styles {
+    pub fn parse(css: &str) -> Styles {
+        let mut rules: HashMap<String, Style> = HashMap::new();
+        let plain: String = css.split("/*").enumerate().map(|(i, part)| if i == 0 { part } else { part.split_once("*/").map_or("", |(_, after)| after) }).collect();
+        let mut rest = plain.as_str();
+        while let Some(open) = rest.find('{') {
+            let selectors = rest[..open].rsplit(['}', ';']).next().unwrap_or("").to_string();
+            rest = &rest[open + 1..];
+            // A media query holds rules of its own: read on into it.
+            if selectors.trim_start().starts_with('@') && !selectors.contains("font-face") && !selectors.contains("page") {
+                continue;
+            }
+            let close = rest.find('}').unwrap_or(rest.len());
+            let style = declared(&rest[..close]);
+            rest = rest.get(close + 1..).unwrap_or("");
+            for selector in selectors.split(',') {
+                // Only the element a rule ends on counts: `div.part p.first` styles `p.first`.
+                let last = selector.split(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~')).rfind(|s| !s.is_empty()).unwrap_or("");
+                let last = last.split(':').next().unwrap_or("");
+                if let Some((tag, class)) = last.split_once('.').filter(|(_, class)| !class.is_empty() && !class.contains(['.', '#', '['])) {
+                    let rule = rules.entry(format!("{}.{class}", tag.to_ascii_lowercase())).or_default();
+                    *rule = Style { size: if style.size == 1.0 { rule.size } else { style.size }, ..rule.with(style) };
+                }
+            }
+        }
+        Styles { rules }
+    }
+
+    fn of(&self, tag: &str, classes: &str) -> Style {
+        classes.split_whitespace().flat_map(|class| [format!(".{class}"), format!("{tag}.{class}")]).filter_map(|key| self.rules.get(&key)).fold(Style::default(), |all, rule| all.with(*rule))
+    }
+}
+
+/// The style a rule's declarations give.
+fn declared(body: &str) -> Style {
+    let mut style = Style::default();
+    for declaration in body.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else { continue };
+        let value = value.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "font-style" => style.italic = matches!(value.as_str(), "italic" | "oblique"),
+            "font-weight" => style.bold = matches!(value.as_str(), "bold" | "bolder") || value.parse::<f32>().is_ok_and(|w| w >= 600.0),
+            "text-align" => style.center = value == "center",
+            "font-size" => style.size = font_size(&value).unwrap_or(1.0),
+            _ => {}
+        }
+    }
+    style
+}
+
+fn font_size(value: &str) -> Option<f32> {
+    let number = |unit: &str, one: f32| value.strip_suffix(unit)?.trim().parse::<f32>().ok().map(|n| n / one);
+    let size = match value {
+        "xx-large" => Some(2.0),
+        "x-large" => Some(1.5),
+        "large" | "larger" => Some(1.2),
+        "small" => Some(0.89),
+        "smaller" => Some(0.83),
+        "x-small" | "xx-small" => Some(0.75),
+        _ => number("rem", 1.0).or_else(|| number("em", 1.0)).or_else(|| number("%", 100.0)).or_else(|| number("px", 16.0)).or_else(|| number("pt", 12.0)),
+    };
+    size.filter(|s| (0.3..6.0).contains(s))
 }
 
 #[derive(Default)]
@@ -162,8 +277,8 @@ pub struct Parsed {
 
 /// Turns markup into the blocks a reader lays out. `rename` maps a format's own tag names to
 /// HTML ones first (FictionBook's `emphasis` to `i`); return the name unchanged otherwise.
-pub fn blocks_with(src: &str, rename: impl Fn(&str) -> &str) -> Parsed {
-    let mut b = Builder::default();
+pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
+    let mut b = Builder { styles, out: Parsed::default(), text: String::new(), marks: Vec::new(), kind: None, start: 0, open: Vec::new(), quote: 0, skip: 0, in_title: false, waiting: Vec::new(), links: Vec::new(), href: None };
     for token in tokens(src) {
         match token {
             Token::Text(text) => b.text(text),
@@ -178,90 +293,127 @@ pub fn blocks_with(src: &str, rename: impl Fn(&str) -> &str) -> Parsed {
 }
 
 pub fn blocks(src: &str) -> Parsed {
-    blocks_with(src, |name| name)
+    blocks_with(src, &Styles::default(), |name| name)
 }
 
-#[derive(Default)]
-struct Builder {
+struct Builder<'a> {
+    styles: &'a Styles,
     out: Parsed,
     text: String,
     marks: Vec<Mark>,
     kind: Option<Kind>,
     start: usize,
-    italic: u32,
-    bold: u32,
+    /// The elements the text is inside, outermost first, each with what it adds to the style.
+    open: Vec<(String, Style)>,
     quote: u32,
     /// Depth inside elements whose text is not book text.
     skip: u32,
     in_title: bool,
     waiting: Vec<String>,
+    links: Vec<Link>,
+    /// The link being read: where it starts in the text, and its target.
+    href: Option<(usize, String)>,
 }
 
-impl Builder {
+fn is_block(name: &str) -> bool {
+    matches!(name, "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol" | "table" | "header" | "footer" | "aside" | "figure" | "figcaption" | "center" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+fn is_void(name: &str) -> bool {
+    matches!(name, "br" | "hr" | "img" | "image" | "meta" | "link" | "input" | "col" | "mbp:pagebreak")
+}
+
+impl Builder<'_> {
+    fn style(&self) -> Style {
+        self.open.iter().fold(Style::default(), |all, (_, style)| all.with(*style))
+    }
+
     fn tag(&mut self, name: &str, tag: &Tag) {
         if let Some(id) = tag.attr("id").or_else(|| if name == "a" { tag.attr("name") } else { None }) {
             self.waiting.push(id);
         }
-        let open = !tag.close;
+        if tag.close {
+            return self.close(name);
+        }
         match name {
-            "head" | "svg" | "math" | "guide" | "figcaption" => self.nest(open && !tag.empty, tag.close),
-            "title" => self.in_title = open,
-            "i" | "em" | "cite" | "dfn" | "var" => self.style(open, tag.empty, true),
-            "b" | "strong" => self.style(open, tag.empty, false),
+            "head" | "svg" | "math" | "guide" if !tag.empty => {
+                self.flush();
+                self.skip += 1;
+            }
+            "title" => self.in_title = true,
+            "a" => {
+                self.close_link();
+                let href = tag.attr("href").or_else(|| tag.attr("l:href")).or_else(|| tag.attr("xlink:href")).or_else(|| Some(format!("filepos:{}", tag.attr("filepos")?.trim())));
+                self.href = href.map(|href| (self.text.len(), href));
+            }
             "br" => self.push_raw('\n'),
             "hr" | "mbp:pagebreak" => {
                 self.flush();
                 if name == "hr" && self.skip == 0 {
-                    self.start = tag.at;
-                    self.kind = Some(Kind::Break);
-                    self.emit();
+                    self.place(tag.at, Block { kind: Kind::Break, ..Block::default() });
                 }
             }
-            "blockquote" => {
-                self.flush();
-                self.quote = if open { self.quote + 1 } else { self.quote.saturating_sub(1) };
-            }
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.flush();
-                if open {
-                    self.start = tag.at;
-                    self.kind = Some(Kind::Heading(name.as_bytes()[1] - b'0'));
-                }
-            }
-            "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol"
-            | "table" | "header" | "footer" | "aside" | "figure" | "center" => {
-                self.flush();
-                if open {
-                    self.start = tag.at;
+            "img" | "image" => {
+                let src = tag.attr("src").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("l:href")).or_else(|| tag.attr("href")).or_else(|| Some(format!("recindex:{}", tag.attr("recindex")?.trim())));
+                if let Some(src) = src {
+                    self.flush();
+                    self.place(tag.at, Block { kind: Kind::Image, text: tag.attr("alt").unwrap_or_default(), center: true, image: Some(src), ..Block::default() });
                 }
             }
             _ => {}
         }
-    }
-
-    fn nest(&mut self, open: bool, close: bool) {
-        self.flush();
-        if open {
-            self.skip += 1;
-        } else if close {
-            self.skip = self.skip.saturating_sub(1);
+        if is_block(name) {
+            self.flush();
+            self.start = tag.at;
+            match name.as_bytes() {
+                [b'h', level @ b'1'..=b'6'] => self.kind = Some(Kind::Heading(level - b'0')),
+                b"blockquote" => self.quote += 1,
+                // A paragraph ends where the next begins, closed or not.
+                b"p" if self.open.last().is_some_and(|(top, _)| top == "p") => drop(self.open.pop()),
+                _ => {}
+            }
+        }
+        if !tag.empty && !is_void(name) {
+            let own = match name {
+                "i" | "em" | "cite" | "dfn" | "var" => Style { italic: true, ..Style::default() },
+                "b" | "strong" => Style { bold: true, ..Style::default() },
+                "center" => Style { center: true, ..Style::default() },
+                _ => Style::default(),
+            };
+            let style = own.with(self.styles.of(name, &tag.attr("class").unwrap_or_default()));
+            self.close_mark();
+            self.open.push((name.to_string(), style));
+            self.open_mark();
         }
     }
 
-    fn style(&mut self, open: bool, empty: bool, italic: bool) {
-        if empty {
-            return;
+    fn close(&mut self, name: &str) {
+        match name {
+            "head" | "svg" | "math" | "guide" => {
+                self.flush();
+                self.skip = self.skip.saturating_sub(1);
+            }
+            "title" => self.in_title = false,
+            "a" => drop(self.close_link()),
+            "blockquote" => {
+                self.flush();
+                self.quote = self.quote.saturating_sub(1);
+            }
+            name if is_block(name) => self.flush(),
+            _ => {}
         }
-        self.close_mark();
-        let depth = if italic { &mut self.italic } else { &mut self.bold };
-        *depth = if open { *depth + 1 } else { depth.saturating_sub(1) };
-        self.open_mark();
+        if let Some(at) = self.open.iter().rposition(|(open, _)| open == name) {
+            self.close_mark();
+            self.open.truncate(at);
+            self.open_mark();
+        }
     }
 
     fn open_mark(&mut self) {
-        if self.italic > 0 || self.bold > 0 {
+        let style = self.style();
+        if style.italic || style.bold {
             let at = self.text.len();
-            self.marks.push(Mark { range: at..at, italic: self.italic > 0, bold: self.bold > 0 });
+            self.marks.push(Mark { range: at..at, italic: style.italic, bold: style.bold });
         }
     }
 
@@ -284,7 +436,8 @@ impl Builder {
         if self.skip > 0 {
             return;
         }
-        for c in html_escape::decode_html_entities(raw).chars() {
+        // Ribbon hyphenates for itself, so the book's own soft hyphens go.
+        for c in html_escape::decode_html_entities(raw).chars().filter(|c| *c != '\u{ad}') {
             if c.is_whitespace() && c != '\u{a0}' {
                 if !self.text.is_empty() && !self.text.ends_with([' ', '\n']) {
                     self.text.push(' ');
@@ -306,52 +459,63 @@ impl Builder {
         self.text.push(c);
     }
 
+    /// Ends the link being read and gives back its target, so a link that runs on into the
+    /// next block can start again there.
+    fn close_link(&mut self) -> Option<String> {
+        let (start, href) = self.href.take()?;
+        let end = self.text.trim_end().len();
+        if start < end {
+            self.links.push(Link { range: start..end, href: href.clone(), to: None });
+        }
+        Some(href)
+    }
+
     fn flush(&mut self) {
         self.close_mark();
+        let href = self.close_link();
         let end = self.text.trim_end().len();
         self.text.truncate(end);
         if self.text.is_empty() {
             self.kind = None;
             self.marks.clear();
+            self.links.clear();
         } else {
             self.emit();
         }
         self.open_mark();
+        self.href = href.map(|href| (0, href));
     }
 
     fn emit(&mut self) {
-        let end = self.text.len();
-        let marks = std::mem::take(&mut self.marks)
+        let text = std::mem::take(&mut self.text);
+        let end = text.len();
+        let marks: Vec<Mark> = std::mem::take(&mut self.marks)
             .into_iter()
             .map(|m| Mark { range: m.range.start..m.range.end.min(end), ..m })
             .filter(|m| m.range.start < m.range.end)
             .collect();
-        let kind = self.kind.take().unwrap_or(if self.quote > 0 { Kind::Quote } else { Kind::Para });
+        let style = self.style();
+        // A short line set larger or all in bold is a heading, whatever tag holds it.
+        let short = text.chars().count() <= 120;
+        let all_bold = marks.len() == 1 && marks[0].bold && marks[0].range == (0..end) && text.split_whitespace().count() <= 12 && !text.ends_with('.');
+        let styled = match style.size {
+            size if short && size >= 1.3 => Some(Kind::Heading(2)),
+            size if short && (size >= 1.1 || all_bold) => Some(Kind::Heading(3)),
+            _ => None,
+        };
+        let kind = self.kind.take().or(styled).unwrap_or(if self.quote > 0 { Kind::Quote } else { Kind::Para });
+        let links = std::mem::take(&mut self.links);
+        self.place(self.start, Block { kind, text, marks, links, center: style.center, image: None });
+    }
+
+    /// Adds a block, and points the ids read since the last one at it.
+    fn place(&mut self, at: usize, block: Block) {
         for id in self.waiting.drain(..) {
             self.out.anchors.entry(id).or_insert(self.out.blocks.len());
         }
-        self.out.starts.push(self.start);
-        self.out.blocks.push(Block { kind, text: std::mem::take(&mut self.text), marks });
+        self.out.starts.push(at);
+        self.out.blocks.push(block);
     }
-}
-
-/// The text inside the first `name` element, tags removed.
-pub fn inner_text(src: &str, name: &str) -> Option<String> {
-    let mut depth = 0;
-    let mut out = String::new();
-    for token in tokens(src) {
-        match token {
-            Token::Tag(tag) if tag.name == name => {
-                if tag.close {
-                    return Some(squash(&out));
-                }
-                depth += 1;
-            }
-            Token::Text(text) if depth > 0 => out.push_str(&html_escape::decode_html_entities(text)),
-            _ => {}
-        }
-    }
-    (depth > 0).then(|| squash(&out))
 }
 
 pub fn squash(text: &str) -> String {
@@ -380,6 +544,31 @@ mod tests {
     fn an_anchor_before_a_block_points_at_it() {
         let p = blocks("<p>one</p><a name=\"x\"></a><p>two</p>");
         assert_eq!(p.anchors["x"], 1);
+    }
+
+    #[test]
+    fn links_keep_their_target_and_their_place_in_the_text() {
+        let p = blocks("<p>See <a href=\"ch2.xhtml#top\">chapter <i>two</i></a>.</p><p><a filepos=0000123>Old</a></p>");
+        assert_eq!(p.blocks[0].links, vec![Link { range: 4..15, href: "ch2.xhtml#top".into(), to: None }]);
+        assert_eq!(p.blocks[1].links[0].href, "filepos:0000123");
+    }
+
+    #[test]
+    fn classes_from_the_style_sheet_make_headings_and_emphasis() {
+        let styles = Styles::parse(".bh { font-weight: bold; text-indent: 0 } .ct, p.big { font-size: 1.41667em; text-align: center } span.i { font-style: italic } @media print { .x { font-size: 3em } }");
+        let p = blocks_with("<p class=\"ct\">Geography</p><p class=\"bh\"><a href=\"toc.html#a\">The Rift Valley</a></p><p>The <span class=\"i\">third</span> zone.</p><p class=\"bh\">A long sentence set in bold type is still a sentence, and it ends with a full stop.</p>", &styles, |name| name);
+        assert_eq!((p.blocks[0].kind, p.blocks[0].center), (Kind::Heading(2), true));
+        assert_eq!(p.blocks[1].kind, Kind::Heading(3));
+        assert_eq!(p.blocks[1].links[0].range, 0..15);
+        assert_eq!(p.blocks[2].marks, vec![Mark { range: 4..9, italic: true, bold: false }]);
+        assert_eq!(p.blocks[3].kind, Kind::Para);
+    }
+
+    #[test]
+    fn pictures_are_blocks_of_their_own() {
+        let p = blocks("<p>Before <img src=\"../images/map.jpeg\" alt=\"A map\"/> after</p><svg><image xlink:href=\"cover.jpg\"/></svg>");
+        let seen: Vec<_> = p.blocks.iter().map(|b| (b.kind, b.text.as_str(), b.image.as_deref())).collect();
+        assert_eq!(seen, [(Kind::Para, "Before", None), (Kind::Image, "A map", Some("../images/map.jpeg")), (Kind::Para, "after", None), (Kind::Image, "", Some("cover.jpg"))]);
     }
 
     #[test]

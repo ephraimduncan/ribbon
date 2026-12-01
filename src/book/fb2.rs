@@ -12,8 +12,9 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     }
     let (meta, cover_id) = metadata(&source);
     let mut book = Book { meta, ..Book::default() };
+    let mut ids = std::collections::HashMap::new();
     for section in sections(&source) {
-        let parsed = html::blocks_with(&retitled(section), |name| match name {
+        let parsed = html::blocks_with(&retitled(section), &html::Styles::default(), |name| match name {
             "emphasis" => "i",
             "strong" => "b",
             "subtitle" => "h3",
@@ -22,10 +23,22 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             "empty-line" => "hr",
             name => name,
         });
+        if parsed.blocks.is_empty() {
+            continue;
+        }
+        ids.extend(parsed.anchors.into_iter().map(|(id, block)| (id, (book.chapters.len(), block))));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
+    }
+    for link in book.chapters.iter_mut().flat_map(|c| &mut c.blocks).flat_map(|b| &mut b.links) {
+        link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).copied();
     }
     book.cover = cover_id.and_then(|id| binary(&source, &id));
     Ok(book)
+}
+
+/// A picture by the id a block names it with, as `#id`.
+pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    binary(&decode(&std::fs::read(file).ok()?), name.strip_prefix('#')?)
 }
 
 /// FictionBook files from Russian libraries are often in windows-1251; the XML declaration says.

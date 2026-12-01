@@ -22,20 +22,38 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
     // Where each spine file landed: its chapter and the ids inside it.
     let mut placed: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
+    let mut files = Vec::new();
+    let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
+    let styles = html::Styles::parse(&css);
     for path in &package.spine {
         let Some(source) = text(&mut zip, path) else { continue };
-        let parsed = html::blocks(&source);
+        let parsed = html::blocks_with(&source, &styles, |name| name);
         placed.insert(path.clone(), (book.chapters.len(), parsed.anchors));
         if !parsed.blocks.is_empty() {
             book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
+            files.push(path);
+        }
+    }
+    let count = book.chapters.len();
+    // The chapter and block a path with a fragment names.
+    let find = |href: &str| {
+        let (path, fragment) = href.split_once('#').unwrap_or((href, ""));
+        let (chapter, anchors) = placed.get(path)?;
+        (*chapter < count).then(|| (*chapter, anchors.get(fragment).copied().unwrap_or(0)))
+    };
+    for (chapter, file) in book.chapters.iter_mut().zip(&files) {
+        for block in &mut chapter.blocks {
+            for link in block.links.iter_mut().filter(|l| !l.href.contains(':')) {
+                link.to = find(&join(file, &link.href));
+            }
+            block.image = block.image.take().map(|src| join(file, &src));
         }
     }
     let targets = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))).map(|(path, source)| toc_links(&source, path));
     for (title, href, depth) in targets.unwrap_or_default() {
-        let (path, fragment) = href.split_once('#').unwrap_or((&href, ""));
-        let Some((chapter, anchors)) = placed.get(path) else { continue };
-        let block = anchors.get(fragment).copied().unwrap_or(0);
-        book.toc.push(TocEntry { title, chapter: *chapter, block, depth });
+        if let Some((chapter, block)) = find(&href) {
+            book.toc.push(TocEntry { title, chapter, block, depth });
+        }
     }
     for entry in &book.toc {
         if let Some(chapter) = book.chapters.get_mut(entry.chapter).filter(|c| c.title.is_empty() && entry.block == 0) {
@@ -43,6 +61,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         }
     }
     book.cover = package.cover.as_deref().and_then(|path| bytes_of(&mut zip, path));
+    book.fonts = package.fonts.iter().filter_map(|path| bytes_of(&mut zip, path)).collect();
     Ok(book)
 }
 
@@ -52,6 +71,8 @@ struct Package {
     spine: Vec<String>,
     toc_path: Option<String>,
     cover: Option<String>,
+    fonts: Vec<String>,
+    styles: Vec<String>,
 }
 
 impl Package {
@@ -145,6 +166,8 @@ impl Package {
         p.toc_path = nav.or(ncx).map(|item| item.0.clone());
         let by_property = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "cover-image"));
         let by_meta = cover_id.and_then(|id| manifest.get(&id));
+        p.styles = manifest.values().filter(|item| item.1 == "text/css" || item.0.ends_with(".css")).map(|item| item.0.clone()).collect();
+        p.fonts = manifest.values().map(|item| &item.0).filter(|path| path.to_lowercase().ends_with(".ttf") || path.to_lowercase().ends_with(".otf")).cloned().collect();
         p.cover = by_property.or(by_meta).filter(|item| item.1.starts_with("image/")).map(|item| item.0.clone());
         p
     }
@@ -223,6 +246,15 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A picture by its path inside the EPUB at `file`.
+pub fn image(file: &std::path::Path, path: &str) -> Option<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(file).ok()?).ok()?;
+    let mut entry = zip.by_name(path).ok()?;
+    let mut out = Vec::new();
+    entry.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 fn bytes_of(zip: &mut Zip, path: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(path).ok()?;
     let mut out = Vec::new();
@@ -273,7 +305,7 @@ mod tests {
             ("META-INF/container.xml", CONTAINER),
             ("OEBPS/content.opf", opf),
             ("OEBPS/toc.ncx", ncx),
-            ("OEBPS/text/ch1.xhtml", "<html><body><p>Call me Ishmael.</p></body></html>"),
+            ("OEBPS/text/ch1.xhtml", "<html><body><p>Call me Ishmael. <a href='ch%202.xhtml#in'>Next</a> <a href='https://example.com'>Out</a></p></body></html>"),
             ("OEBPS/text/ch 2.xhtml", "<html><body><h2 id='start'>II</h2><p>One</p><p id='in'>Two</p></body></html>"),
         ]))
         .unwrap();
@@ -286,6 +318,8 @@ mod tests {
         assert_eq!(book.chapters.len(), 2);
         assert_eq!(book.chapters[0].title, "Loomings");
         assert_eq!(book.toc[2], TocEntry { title: "Inside".into(), chapter: 1, block: 2, depth: 1 });
+        assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((1, 2)));
+        assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
     }
 
     #[test]
