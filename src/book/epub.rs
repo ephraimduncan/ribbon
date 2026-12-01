@@ -1,0 +1,319 @@
+//! EPUB 2 and 3: a zip holding an OPF package, XHTML chapters and a table of contents.
+
+use super::html::{self, Token};
+use super::{Book, Chapter, Meta, TocEntry};
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
+
+type Zip<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
+
+pub fn read(bytes: &[u8]) -> Result<Book, String> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Not an EPUB file: {e}"))?;
+    let container = text(&mut zip, "META-INF/container.xml").ok_or("The EPUB has no container file.")?;
+    let opf_path = html::tokens(&container)
+        .find_map(|t| match t {
+            Token::Tag(tag) if tag.name == "rootfile" => tag.attr("full-path"),
+            _ => None,
+        })
+        .ok_or("The EPUB names no package file.")?;
+    let opf = text(&mut zip, &opf_path).ok_or("The EPUB's package file is missing.")?;
+    let package = Package::parse(&opf, &opf_path);
+
+    let mut book = Book { meta: package.meta.clone(), ..Book::default() };
+    // Where each spine file landed: its chapter and the ids inside it.
+    let mut placed: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
+    for path in &package.spine {
+        let Some(source) = text(&mut zip, path) else { continue };
+        let parsed = html::blocks(&source);
+        placed.insert(path.clone(), (book.chapters.len(), parsed.anchors));
+        if !parsed.blocks.is_empty() {
+            book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
+        }
+    }
+    let targets = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))).map(|(path, source)| toc_links(&source, path));
+    for (title, href, depth) in targets.unwrap_or_default() {
+        let (path, fragment) = href.split_once('#').unwrap_or((&href, ""));
+        let Some((chapter, anchors)) = placed.get(path) else { continue };
+        let block = anchors.get(fragment).copied().unwrap_or(0);
+        book.toc.push(TocEntry { title, chapter: *chapter, block, depth });
+    }
+    for entry in &book.toc {
+        if let Some(chapter) = book.chapters.get_mut(entry.chapter).filter(|c| c.title.is_empty() && entry.block == 0) {
+            chapter.title = entry.title.clone();
+        }
+    }
+    book.cover = package.cover.as_deref().and_then(|path| bytes_of(&mut zip, path));
+    Ok(book)
+}
+
+#[derive(Default)]
+struct Package {
+    meta: Meta,
+    spine: Vec<String>,
+    toc_path: Option<String>,
+    cover: Option<String>,
+}
+
+impl Package {
+    fn parse(opf: &str, opf_path: &str) -> Package {
+        let mut p = Package::default();
+        // id -> (path, media type, properties)
+        let mut manifest: HashMap<String, (String, String, String)> = HashMap::new();
+        let mut spine_ids = Vec::new();
+        let mut ncx_id = None;
+        let mut cover_id = None;
+        let mut field: Option<(String, Option<String>)> = None;
+        let mut creators: Vec<(String, String, String)> = Vec::new();
+        let mut roles: HashMap<String, String> = HashMap::new();
+        for token in html::tokens(opf) {
+            match token {
+                Token::Tag(tag) if tag.close => field = None,
+                Token::Tag(tag) => match tag.name.as_str() {
+                    "item" => {
+                        let href = tag.attr("href").unwrap_or_default();
+                        manifest.insert(tag.attr("id").unwrap_or_default(), (
+                            join(opf_path, &href),
+                            tag.attr("media-type").unwrap_or_default(),
+                            tag.attr("properties").unwrap_or_default(),
+                        ));
+                    }
+                    "itemref" => spine_ids.extend(tag.attr("idref")),
+                    "spine" => ncx_id = tag.attr("toc"),
+                    "meta" => {
+                        let content = tag.attr("content").unwrap_or_default();
+                        match tag.attr("name").as_deref() {
+                            Some("cover") => cover_id = Some(content),
+                            Some("calibre:series") => p.meta.series = content,
+                            Some("calibre:series_index") => p.meta.series_index = content.parse().unwrap_or(0.0),
+                            _ => {}
+                        }
+                        if let Some(property) = tag.attr("property") {
+                            field = Some((property, tag.attr("refines")));
+                        }
+                    }
+                    name if name.starts_with("dc:") => {
+                        let role = tag.attr("opf:role").or_else(|| tag.attr("role"));
+                        let id = tag.attr("id").map(|id| format!("#{id}"));
+                        if matches!(name, "dc:creator" | "dc:contributor") {
+                            creators.push((id.clone().unwrap_or_default(), role.clone().unwrap_or_default(), String::new()));
+                        }
+                        field = Some((name.to_string(), id));
+                    }
+                    _ => {}
+                },
+                Token::Text(raw) => {
+                    let Some((name, refines)) = &field else { continue };
+                    let value = html::squash(&html_escape::decode_html_entities(raw));
+                    if value.is_empty() {
+                        continue;
+                    }
+                    match name.as_str() {
+                        "dc:title" if p.meta.title.is_empty() => p.meta.title = value,
+                        "dc:creator" | "dc:contributor" => {
+                            if let Some(last) = creators.last_mut() {
+                                last.2 = value;
+                                if name == "dc:creator" && last.1.is_empty() {
+                                    last.1 = "aut".into();
+                                }
+                            }
+                        }
+                        "dc:description" => p.meta.description = html::squash(&html::blocks(&value).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
+                        "dc:date" if p.meta.published.is_empty() => p.meta.published = value.chars().take(4).collect(),
+                        "dc:language" => p.meta.language = value,
+                        "dc:subject" => p.meta.tags.push(value),
+                        "role" => {
+                            roles.insert(refines.clone().unwrap_or_default(), value);
+                        }
+                        "belongs-to-collection" => p.meta.series = value,
+                        "group-position" => p.meta.series_index = value.parse().unwrap_or(0.0),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (id, role, _) in &mut creators {
+            if let Some(refined) = roles.get(id.as_str()) {
+                *role = refined.clone();
+            }
+        }
+        let named = |role: &str| creators.iter().filter(|c| c.1 == role && !c.2.is_empty()).map(|c| c.2.clone()).collect::<Vec<_>>().join(", ");
+        p.meta.author = named("aut");
+        p.meta.translator = named("trl");
+        p.spine = spine_ids.iter().filter_map(|id| manifest.get(id)).filter(|item| item.1.contains("html") || item.1.is_empty()).map(|item| item.0.clone()).collect();
+        let nav = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "nav"));
+        let ncx = ncx_id.and_then(|id| manifest.get(&id)).or_else(|| manifest.values().find(|item| item.1 == "application/x-dtbncx+xml"));
+        p.toc_path = nav.or(ncx).map(|item| item.0.clone());
+        let by_property = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "cover-image"));
+        let by_meta = cover_id.and_then(|id| manifest.get(&id));
+        p.cover = by_property.or(by_meta).filter(|item| item.1.starts_with("image/")).map(|item| item.0.clone());
+        p
+    }
+}
+
+/// The entries of an NCX file or an EPUB 3 navigation document: title, target path with its
+/// fragment, and depth.
+fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
+    let mut out: Vec<(String, String, usize)> = Vec::new();
+    let ncx = path.ends_with(".ncx") || source.contains("<navMap");
+    let (mut depth, mut in_toc, mut label, mut href) = (0usize, ncx, None::<String>, None::<String>);
+    for token in html::tokens(source) {
+        match token {
+            Token::Tag(tag) => match (tag.name.as_str(), tag.close) {
+                ("navpoint", false) => depth += 1,
+                ("navpoint", true) => depth = depth.saturating_sub(1),
+                ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
+                ("content", false) if ncx => {
+                    if let (Some(title), Some(src)) = (label.take(), tag.attr("src")) {
+                        out.push((html::squash(&title), join(path, &src), depth.saturating_sub(1)));
+                    }
+                }
+                ("nav", false) => in_toc = tag.attr("epub:type").is_none_or(|t| t.contains("toc")),
+                ("nav", true) => in_toc = ncx,
+                ("ol", false) if !ncx => depth += 1,
+                ("ol", true) if !ncx => depth = depth.saturating_sub(1),
+                ("a", false) if !ncx && in_toc => {
+                    href = tag.attr("href");
+                    label = Some(String::new());
+                }
+                ("a", true) if !ncx => {
+                    if let (Some(title), Some(target)) = (label.take(), href.take()) {
+                        out.push((html::squash(&title), join(path, &target), depth.saturating_sub(1)));
+                    }
+                }
+                _ => {}
+            },
+            Token::Text(raw) => {
+                if let Some(label) = &mut label {
+                    label.push_str(&html_escape::decode_html_entities(raw));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `href` as a path from the zip's root, given the file that links to it.
+fn join(from: &str, href: &str) -> String {
+    let (href, fragment) = href.split_once('#').map_or((href, None), |(h, f)| (h, Some(f)));
+    let href = percent_decode(href);
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for part in href.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let path = parts.join("/");
+    fragment.map_or(path.clone(), |f| format!("{path}#{f}"))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        out.push(hex.unwrap_or(bytes[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn bytes_of(zip: &mut Zip, path: &str) -> Option<Vec<u8>> {
+    let mut file = zip.by_name(path).ok()?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn text(zip: &mut Zip, path: &str) -> Option<String> {
+    let bytes = bytes_of(zip, path)?;
+    let (decoded, _, _) = encoding_rs::UTF_8.decode(&bytes);
+    Some(decoded.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn epub(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for (name, body) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        out.into_inner()
+    }
+
+    const CONTAINER: &str = r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+
+    #[test]
+    fn reads_metadata_spine_and_ncx() {
+        let opf = r#"<package><metadata>
+            <dc:title>Moby-Dick</dc:title><dc:creator opf:role="aut">Herman Melville</dc:creator>
+            <dc:contributor opf:role="trl">A. Translator</dc:contributor>
+            <dc:subject>sea</dc:subject><dc:subject>classics</dc:subject><dc:date>1851-10-18</dc:date>
+            <meta name="calibre:series" content="Whales"/><meta name="calibre:series_index" content="2"/>
+            </metadata><manifest>
+            <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="text/ch%202.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+            </manifest><spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#;
+        let ncx = r#"<ncx><navMap><navPoint><navLabel><text>Loomings</text></navLabel><content src="text/ch1.xhtml"/></navPoint>
+            <navPoint><navLabel><text>The Carpet-Bag</text></navLabel><content src="text/ch%202.xhtml#start"/>
+            <navPoint><navLabel><text>Inside</text></navLabel><content src="text/ch%202.xhtml#in"/></navPoint></navPoint></navMap></ncx>"#;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/toc.ncx", ncx),
+            ("OEBPS/text/ch1.xhtml", "<html><body><p>Call me Ishmael.</p></body></html>"),
+            ("OEBPS/text/ch 2.xhtml", "<html><body><h2 id='start'>II</h2><p>One</p><p id='in'>Two</p></body></html>"),
+        ]))
+        .unwrap();
+        assert_eq!(book.meta.title, "Moby-Dick");
+        assert_eq!(book.meta.author, "Herman Melville");
+        assert_eq!(book.meta.translator, "A. Translator");
+        assert_eq!(book.meta.tags, ["sea", "classics"]);
+        assert_eq!(book.meta.published, "1851");
+        assert_eq!((book.meta.series.as_str(), book.meta.series_index), ("Whales", 2.0));
+        assert_eq!(book.chapters.len(), 2);
+        assert_eq!(book.chapters[0].title, "Loomings");
+        assert_eq!(book.toc[2], TocEntry { title: "Inside".into(), chapter: 1, block: 2, depth: 1 });
+    }
+
+    #[test]
+    fn reads_an_epub3_nav_and_refined_roles() {
+        let opf = r##"<package><metadata>
+            <dc:title>T</dc:title><dc:creator id="a">Leo Tolstoy</dc:creator><meta refines="#a" property="role">aut</meta>
+            <dc:contributor id="t">Constance Garnett</dc:contributor><meta refines="#t" property="role">trl</meta>
+            <meta property="belongs-to-collection" id="s">Epic Cycle</meta><meta refines="#s" property="group-position">2</meta>
+            </metadata><manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="c1" href="one.xhtml" media-type="application/xhtml+xml"/>
+            <item id="img" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+            </manifest><spine><itemref idref="c1"/></spine></package>"##;
+        let nav = r#"<html><body><nav epub:type="toc"><ol><li><a href="one.xhtml">Part One</a><ol><li><a href="one.xhtml#b">Second</a></li></ol></li></ol></nav>
+            <nav epub:type="landmarks"><ol><li><a href="one.xhtml">Start</a></li></ol></nav></body></html>"#;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/nav.xhtml", nav),
+            ("OEBPS/one.xhtml", "<p>a</p><p id='b'>b</p>"),
+            ("OEBPS/cover.jpg", "jpeg bytes"),
+        ]))
+        .unwrap();
+        assert_eq!(book.meta.author, "Leo Tolstoy");
+        assert_eq!(book.meta.translator, "Constance Garnett");
+        assert_eq!((book.meta.series.as_str(), book.meta.series_index), ("Epic Cycle", 2.0));
+        assert_eq!(book.toc.len(), 2);
+        assert_eq!(book.toc[1], TocEntry { title: "Second".into(), chapter: 0, block: 1, depth: 1 });
+        assert_eq!(book.cover.as_deref(), Some(b"jpeg bytes".as_slice()));
+    }
+}

@@ -1,0 +1,353 @@
+//! `library.db`: everything Ribbon knows about the books that the files themselves do not hold.
+
+use crate::book::Meta;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub type BookId = i64;
+type Result<T> = rusqlite::Result<T>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    None,
+    Reading,
+    Want,
+    Finished,
+}
+
+impl Status {
+    fn from_db(n: i64) -> Status {
+        [Status::None, Status::Reading, Status::Want, Status::Finished].get(n as usize).copied().unwrap_or_default()
+    }
+}
+
+/// A point in a book that stays put when the font or the window changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place {
+    pub chapter: usize,
+    pub block: usize,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BookRow {
+    pub id: BookId,
+    /// Relative to the library folder; its parent folder, if any, is the shelf.
+    pub path: String,
+    pub title: String,
+    pub author: String,
+    pub series: String,
+    pub series_index: f64,
+    pub tags: Vec<String>,
+    pub rating: u8,
+    pub format: String,
+    pub description: String,
+    pub published: String,
+    pub translator: String,
+    pub added: i64,
+    /// Seconds since 1970 of the last time the book was read; 0 when never.
+    pub opened: i64,
+    pub status: Status,
+    pub progress: f64,
+    pub place: Place,
+    /// What the reader last showed, kept so the library can say it without opening the file.
+    pub reading: Reading,
+    pub size: u64,
+    pub has_cover: bool,
+    pub custom: BTreeMap<i64, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reading {
+    pub label: String,
+    pub excerpt: String,
+    pub page: u32,
+    pub pages: u32,
+    pub minutes_left: u32,
+}
+
+impl BookRow {
+    pub fn shelf(&self) -> &str {
+        self.path.rsplit_once('/').map_or("", |(shelf, _)| shelf)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Highlight {
+    pub id: i64,
+    pub book: BookId,
+    pub start: Place,
+    /// In the same chapter as `start`.
+    pub end: Place,
+    pub text: String,
+    pub note: String,
+    pub created: i64,
+    pub label: String,
+    pub page: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Bookmark {
+    pub id: i64,
+    pub book: BookId,
+    pub place: Place,
+    pub label: String,
+    pub page: u32,
+    pub created: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Named {
+    pub id: i64,
+    pub name: String,
+    /// A saved search's query; empty for a column.
+    pub query: String,
+}
+
+pub struct Db {
+    conn: Connection,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS books (
+    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
+    series TEXT NOT NULL DEFAULT '', series_index REAL NOT NULL DEFAULT 0, rating INTEGER NOT NULL DEFAULT 0,
+    format TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', published TEXT NOT NULL DEFAULT '',
+    translator TEXT NOT NULL DEFAULT '', added INTEGER NOT NULL, opened INTEGER NOT NULL DEFAULT 0,
+    status INTEGER NOT NULL DEFAULT 0, progress REAL NOT NULL DEFAULT 0,
+    chapter INTEGER NOT NULL DEFAULT 0, block INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL DEFAULT '', excerpt TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0,
+    pages INTEGER NOT NULL DEFAULT 0, minutes_left INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,
+    cover BLOB);
+CREATE TABLE IF NOT EXISTS tags (book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, tag TEXT NOT NULL, PRIMARY KEY (book, tag));
+CREATE TABLE IF NOT EXISTS columns (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS cells (book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    col INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE, value TEXT NOT NULL, PRIMARY KEY (book, col));
+CREATE TABLE IF NOT EXISTS highlights (
+    id INTEGER PRIMARY KEY, book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, chapter INTEGER NOT NULL,
+    start_block INTEGER NOT NULL, start_offset INTEGER NOT NULL, end_block INTEGER NOT NULL, end_offset INTEGER NOT NULL,
+    text TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY, book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, chapter INTEGER NOT NULL,
+    block INTEGER NOT NULL, offset INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, query TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Db> {
+        Db::prepare(Connection::open(path)?)
+    }
+
+    pub fn memory() -> Result<Db> {
+        Db::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(conn: Connection) -> Result<Db> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Db { conn })
+    }
+
+    pub fn books(&self) -> Result<Vec<BookRow>> {
+        let mut books = self
+            .conn
+            .prepare("SELECT id, path, title, author, series, series_index, rating, format, description, published, translator, added, opened, status, progress, chapter, block, offset, label, excerpt, page, pages, minutes_left, size, cover IS NOT NULL FROM books ORDER BY title COLLATE NOCASE")?
+            .query_map([], book_row)?
+            .collect::<Result<Vec<_>>>()?;
+        let mut tags = self.conn.prepare("SELECT book, tag FROM tags ORDER BY rowid")?;
+        let mut cells = self.conn.prepare("SELECT book, col, value FROM cells")?;
+        let by_id: BTreeMap<BookId, usize> = books.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        for row in tags.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (book, tag) = row?;
+            books[by_id[&book]].tags.push(tag);
+        }
+        for row in cells.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
+            let (book, column, value) = row?;
+            books[by_id[&book]].custom.insert(column, value);
+        }
+        Ok(books)
+    }
+
+    pub fn add_book(&self, path: &str, format: &str, meta: &Meta, size: u64, cover: Option<&[u8]>, now: i64) -> Result<BookId> {
+        self.conn.execute(
+            "INSERT INTO books (path, title, author, series, series_index, format, description, published, translator, added, size, cover) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![path, meta.title, meta.author, meta.series, meta.series_index, format, meta.description, meta.published, meta.translator, now, size as i64, cover],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.set_tags(id, &meta.tags)?;
+        Ok(id)
+    }
+
+    pub fn set_meta(&self, id: BookId, meta: &Meta) -> Result<()> {
+        self.conn.execute(
+            "UPDATE books SET title = ?2, author = ?3, series = ?4, series_index = ?5, description = ?6, published = ?7, translator = ?8 WHERE id = ?1",
+            params![id, meta.title, meta.author, meta.series, meta.series_index, meta.description, meta.published, meta.translator],
+        )?;
+        self.set_tags(id, &meta.tags)
+    }
+
+    pub fn set_tags(&self, id: BookId, tags: &[String]) -> Result<()> {
+        self.conn.execute("DELETE FROM tags WHERE book = ?1", [id])?;
+        for tag in tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            self.conn.execute("INSERT OR IGNORE INTO tags (book, tag) VALUES (?1, ?2)", params![id, tag])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_rating(&self, id: BookId, rating: u8) -> Result<()> {
+        self.conn.execute("UPDATE books SET rating = ?2 WHERE id = ?1", params![id, rating.min(5)]).map(drop)
+    }
+
+    pub fn set_status(&self, id: BookId, status: Status) -> Result<()> {
+        self.conn.execute("UPDATE books SET status = ?2 WHERE id = ?1", params![id, status as i64]).map(drop)
+    }
+
+    pub fn set_path(&self, id: BookId, path: &str) -> Result<()> {
+        self.conn.execute("UPDATE books SET path = ?2 WHERE id = ?1", params![id, path]).map(drop)
+    }
+
+    pub fn set_cover(&self, id: BookId, cover: &[u8]) -> Result<()> {
+        self.conn.execute("UPDATE books SET cover = ?2 WHERE id = ?1", params![id, cover]).map(drop)
+    }
+
+    pub fn cover(&self, id: BookId) -> Result<Option<Vec<u8>>> {
+        Ok(self.conn.query_row("SELECT cover FROM books WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    pub fn delete_book(&self, id: BookId) -> Result<()> {
+        self.conn.execute("DELETE FROM books WHERE id = ?1", [id]).map(drop)
+    }
+
+    /// Records where the reader is. A book that has been opened is being read until it ends.
+    pub fn save_place(&self, id: BookId, place: Place, progress: f64, reading: &Reading, now: i64) -> Result<()> {
+        let status = if progress >= 0.999 { Status::Finished } else { Status::Reading };
+        self.conn
+            .execute(
+                "UPDATE books SET chapter = ?2, block = ?3, offset = ?4, progress = ?5, label = ?6, excerpt = ?7, page = ?8, pages = ?9, minutes_left = ?10, opened = ?11, status = ?12 WHERE id = ?1",
+                params![id, place.chapter as i64, place.block as i64, place.offset as i64, progress, reading.label, reading.excerpt, reading.page, reading.pages, reading.minutes_left, now, status as i64],
+            )
+            .map(drop)
+    }
+
+    pub fn highlights(&self, book: Option<BookId>) -> Result<Vec<Highlight>> {
+        self.conn
+            .prepare("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page FROM highlights WHERE ?1 IS NULL OR book = ?1 ORDER BY book, chapter, start_block, start_offset")?
+            .query_map([book], |r| {
+                let chapter = r.get::<_, i64>(2)? as usize;
+                let place = |block: usize, offset: usize| Ok::<_, rusqlite::Error>(Place { chapter, block: r.get::<_, i64>(block)? as usize, offset: r.get::<_, i64>(offset)? as usize });
+                Ok(Highlight { id: r.get(0)?, book: r.get(1)?, start: place(3, 4)?, end: place(5, 6)?, text: r.get(7)?, note: r.get(8)?, created: r.get(9)?, label: r.get(10)?, page: r.get(11)? })
+            })?
+            .collect()
+    }
+
+    pub fn add_highlight(&self, h: &Highlight) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO highlights (book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![h.book, h.start.chapter as i64, h.start.block as i64, h.start.offset as i64, h.end.block as i64, h.end.offset as i64, h.text, h.note, h.created, h.label, h.page],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn set_note(&self, id: i64, note: &str) -> Result<()> {
+        self.conn.execute("UPDATE highlights SET note = ?2 WHERE id = ?1", params![id, note]).map(drop)
+    }
+
+    pub fn delete_highlight(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM highlights WHERE id = ?1", [id]).map(drop)
+    }
+
+    pub fn bookmarks(&self, book: BookId) -> Result<Vec<Bookmark>> {
+        self.conn
+            .prepare("SELECT id, book, chapter, block, offset, label, page, created FROM bookmarks WHERE book = ?1 ORDER BY chapter, block, offset")?
+            .query_map([book], |r| {
+                let place = Place { chapter: r.get::<_, i64>(2)? as usize, block: r.get::<_, i64>(3)? as usize, offset: r.get::<_, i64>(4)? as usize };
+                Ok(Bookmark { id: r.get(0)?, book: r.get(1)?, place, label: r.get(5)?, page: r.get(6)?, created: r.get(7)? })
+            })?
+            .collect()
+    }
+
+    pub fn add_bookmark(&self, b: &Bookmark) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO bookmarks (book, chapter, block, offset, label, page, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![b.book, b.place.chapter as i64, b.place.block as i64, b.place.offset as i64, b.label, b.page, b.created],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_bookmark(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM bookmarks WHERE id = ?1", [id]).map(drop)
+    }
+
+    pub fn searches(&self) -> Result<Vec<Named>> {
+        self.named("SELECT id, name, query FROM searches ORDER BY id")
+    }
+
+    pub fn save_search(&self, name: &str, query: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO searches (name, query) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET query = ?2", params![name, query]).map(drop)
+    }
+
+    pub fn delete_search(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM searches WHERE id = ?1", [id]).map(drop)
+    }
+
+    pub fn columns(&self) -> Result<Vec<Named>> {
+        self.named("SELECT id, name, '' FROM columns ORDER BY id")
+    }
+
+    pub fn add_column(&self, name: &str) -> Result<i64> {
+        self.conn.execute("INSERT OR IGNORE INTO columns (name) VALUES (?1)", [name])?;
+        self.conn.query_row("SELECT id FROM columns WHERE name = ?1", [name], |r| r.get(0))
+    }
+
+    pub fn delete_column(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM columns WHERE id = ?1", [id]).map(drop)
+    }
+
+    pub fn set_cell(&self, book: BookId, column: i64, value: &str) -> Result<()> {
+        if value.trim().is_empty() {
+            return self.conn.execute("DELETE FROM cells WHERE book = ?1 AND col = ?2", params![book, column]).map(drop);
+        }
+        self.conn.execute("INSERT INTO cells (book, col, value) VALUES (?1, ?2, ?3) ON CONFLICT(book, col) DO UPDATE SET value = ?3", params![book, column, value.trim()]).map(drop)
+    }
+
+    fn named(&self, sql: &str) -> Result<Vec<Named>> {
+        self.conn.prepare(sql)?.query_map([], |r| Ok(Named { id: r.get(0)?, name: r.get(1)?, query: r.get(2)? }))?.collect()
+    }
+
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![key, value]).map(drop)
+    }
+}
+
+fn book_row(r: &Row) -> Result<BookRow> {
+    Ok(BookRow {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        title: r.get(2)?,
+        author: r.get(3)?,
+        series: r.get(4)?,
+        series_index: r.get(5)?,
+        rating: r.get(6)?,
+        format: r.get(7)?,
+        description: r.get(8)?,
+        published: r.get(9)?,
+        translator: r.get(10)?,
+        added: r.get(11)?,
+        opened: r.get(12)?,
+        status: Status::from_db(r.get(13)?),
+        progress: r.get(14)?,
+        place: Place { chapter: r.get::<_, i64>(15)? as usize, block: r.get::<_, i64>(16)? as usize, offset: r.get::<_, i64>(17)? as usize },
+        reading: Reading { label: r.get(18)?, excerpt: r.get(19)?, page: r.get(20)?, pages: r.get(21)?, minutes_left: r.get(22)? },
+        size: r.get::<_, i64>(23)? as u64,
+        has_cover: r.get(24)?,
+        tags: Vec::new(),
+        custom: BTreeMap::new(),
+    })
+}
