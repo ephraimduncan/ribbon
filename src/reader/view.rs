@@ -216,7 +216,7 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
         }
     }
     let mut leaf = selectable(el().key(format!("{prefix}page")).w(spread.column).h(spread.height).child(frame));
-    if let Some(float) = floating(r, p, chapter, |block, offset| {
+    if let Some(float) = floating(r, chapter, |block, offset| {
         let y = column.tops.get(block)? + column.blocks.get(block)?.line_top(offset, r.look.line()) - top;
         (0.0..spread.height).contains(&y).then_some(y)
     }) {
@@ -243,7 +243,7 @@ fn selectable(e: El) -> El {
 }
 
 /// The selection menu or the note field, under the line where the selection ends.
-fn floating(r: &Reader, p: &Palette, chapter: usize, line_top: impl Fn(usize, usize) -> Option<f32>) -> Option<El> {
+fn floating(r: &Reader, chapter: usize, line_top: impl Fn(usize, usize) -> Option<f32>) -> Option<El> {
     let line = r.look.line();
     let width = r.spread().column;
     if let Some(draft) = &r.note {
@@ -482,7 +482,7 @@ fn scroll_row(s: &App, i: usize) -> El {
             cell = cell.child(note);
         }
     }
-    if let Some(float) = floating(r, &p, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
+    if let Some(float) = floating(r, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
         cell = cell.child(float);
     }
     // A new chapter starts after some air, except at the top of the book.
