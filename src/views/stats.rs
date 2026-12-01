@@ -154,6 +154,7 @@ fn chart<'a>(reading: impl IntoIterator<Item = &'a Read>, today: i32, pointed: O
     let days_read = seconds.iter().filter(|read| **read > 0).count().max(1) as i64;
     let said = match pointed.and_then(|day| Some((day, *seconds.get(usize::try_from(day - day_of(0)).ok()?)?))) {
         Some((day, read)) => text(format!("{} · {}", weekday(day), span(read))).color(p.ink),
+        None if total == 0 => text("No reading counted yet").color(p.label),
         None => text(format!("{} · {} on a day of reading", span(total), span(total / days_read))).color(p.label),
     };
     col().gap(12.0)
@@ -248,11 +249,15 @@ pub fn sheet(s: &App, id: BookId) -> El {
         .child(figure("First read", days(read.days.first()), &p))
         .child(figure("Last read", days(read.days.last()), &p))
         .child(figure("Time left at your speed", dash(left), &p));
-    let buttons = row().gap(12.0).justify_end()
-        .child(ui::button("close-stats", "Close", s).on_press(|s: &mut App| s.sheet = None))
-        .child(ui::primary("open-book", "Open").default_button().on_press(move |s: &mut App| {
+    let close = ui::button("close-stats", "Close", s).on_press(|s: &mut App| s.sheet = None);
+    // Over the reader, the book is open already.
+    let buttons = if s.reader.is_some() {
+        row().justify_end().child(close.default_button())
+    } else {
+        row().gap(12.0).justify_end().child(close).child(ui::primary("open-book", "Open").default_button().on_press(move |s: &mut App| {
             s.sheet = None;
             actions::open(s, id);
-        }));
+        }))
+    };
     ui::sheet("book-stats", 560.0, col().gap(28.0).child(about).child(figures).child(chart(reading, today, s.pointed, &p)).child(buttons))
 }

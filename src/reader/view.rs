@@ -6,7 +6,7 @@ use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, R
 use crate::book::html::Align as Side;
 use crate::library::Library;
 use crate::library::db::{Highlight, Place, Stroke, Tint};
-use crate::state::{App, Screen};
+use crate::state::{App, Screen, Sheet};
 use crate::theme::{self, Palette, RADIUS_CONTROL, face, family, old_style, tabular, tracked};
 use crate::ui;
 use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
@@ -126,6 +126,12 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         }))
         .child(ui::word("tool-search", "Search", r.panel == Some(Panel::Search), p).on_press(toggle(Panel::Search)))
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
+        .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
+            // The time up to this moment counts, so the page is saved before the sheet reads the figures.
+            act(s, |r, lib, now| r.save(lib, now));
+            s.refresh();
+            s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
+        }))
         .child(ui::word("tool-look", "Aa", r.appearance, p).on_press(|s: &mut App| {
             if let Some(r) = &mut s.reader {
                 r.appearance = !r.appearance;
