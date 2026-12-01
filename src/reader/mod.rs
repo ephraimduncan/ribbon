@@ -158,7 +158,6 @@ pub struct Spread {
 pub const HEAD: f32 = 72.0;
 pub const BODY_TOP: f32 = 40.0;
 pub const FOOT: f32 = 90.0;
-pub const PROGRESS: f32 = 2.0;
 pub const PAGE_GAP: f32 = 96.0;
 pub const SIDE: f32 = 320.0;
 /// Where the scroll layout's first line sits under the toolbar's band.
@@ -181,6 +180,8 @@ pub struct Reader {
     pub note: Option<NoteDraft>,
     /// The highlight that was pressed, whose menu shows.
     pub marked: Option<i64>,
+    /// The last of the book is on screen in the scroll layout, where no more can scroll up.
+    pub ended: bool,
     /// The picture opened to fill the window, by its name in the book's file.
     pub zoomed: Option<String>,
     /// Highlights made in this sitting, newest last, for ⌘Z.
@@ -261,6 +262,7 @@ impl Reader {
             picked: None,
             note: None,
             marked: None,
+            ended: false,
             zoomed: None,
             undo: Vec::new(),
             find: TextEdit::new(""),
@@ -298,7 +300,7 @@ impl Reader {
         let (width, height) = self.window.get();
         let room = width - if self.panel.is_some() { SIDE } else { 0.0 };
         let line = self.look.line();
-        let lines = ((height - HEAD - BODY_TOP - FOOT - PROGRESS) / line).floor().max(4.0);
+        let lines = ((height - HEAD - BODY_TOP - FOOT) / line).floor().max(4.0);
         let margin = (room * self.look.margin()).round().max(32.0);
         // Two pages side by side need room for two columns a person can read.
         let two = self.look.pages() && (room - 2.0 * margin - PAGE_GAP) / 2.0 >= 380.0;
@@ -309,7 +311,7 @@ impl Reader {
 
     fn ty(&self) -> Type {
         let spread = self.spread();
-        let (page, tallest) = if self.look.pages() { (spread.height, spread.height) } else { (0.0, (self.window.get().1 - BAR_HEIGHT - PROGRESS - 2.0 * self.look.line()).max(200.0)) };
+        let (page, tallest) = if self.look.pages() { (spread.height, spread.height) } else { (0.0, (self.window.get().1 - BAR_HEIGHT - 2.0 * self.look.line()).max(200.0)) };
         Type { family: self.family(self.look.font), size: self.look.size, line: self.look.line(), column: spread.column, justify: self.look.justify, page, tallest }
     }
 
@@ -376,6 +378,9 @@ impl Reader {
     /// What the foot of the scroll layout says: how far through the book the reader is, and how
     /// long the rest of the chapter takes at 250 words a minute.
     pub fn standing(&self) -> (String, String) {
+        if self.through() >= 1.0 {
+            return ("100% of the book".into(), "the end of the book".into());
+        }
         let chapter = &self.book.chapters[self.place.chapter];
         let words: usize = chapter.blocks.iter().skip(self.place.block).map(|b| b.text.split_whitespace().count()).sum();
         let left = match words / 250 {
@@ -383,7 +388,13 @@ impl Reader {
             1 => "about 1 minute left in the chapter".to_string(),
             minutes => format!("about {minutes} minutes left in the chapter"),
         };
-        (format!("{:.0}% of the book", self.progress(self.place) * 100.0), left)
+        (format!("{:.0}% of the book", self.through() * 100.0), left)
+    }
+
+    /// How far through the book the reader is, from 0 to 1. A scroll counts from the top of
+    /// the window, so the end of the book is where its last block shows.
+    pub fn through(&self) -> f64 {
+        if self.ended && !self.look.pages() { 1.0 } else { self.progress(self.place) }
     }
 
     /// Lays out chapters not seen yet, for a few milliseconds. True while there are more.
@@ -499,7 +510,7 @@ impl Reader {
 
     /// What the library shows for the book: the chapter, the page, the time left and a line of the text.
     pub fn reading(&self) -> (f64, Reading) {
-        let progress = self.progress(self.place);
+        let progress = self.through();
         let (_, pages) = self.page_counts(0);
         let chapter = &self.book.chapters[self.place.chapter];
         let block = chapter.blocks.iter().skip(self.place.block).find(|b| b.kind == Kind::Para || b.kind == Kind::Quote);
@@ -528,7 +539,7 @@ impl Reader {
 
     /// Adds the time since the reader last moved through the book, and the words passed in
     /// it, to the day's reading. A long pause is not reading, and a jump is not words read.
-    fn log(&self, lib: &Library, progress: f64, now: i64) {
+    pub fn log(&self, lib: &Library, progress: f64, now: i64) {
         const IDLE: i64 = 300;
         const FASTEST_WORDS_A_SECOND: f64 = 15.0;
         let (then, from) = self.moved.replace((now, progress));

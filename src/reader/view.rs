@@ -155,7 +155,7 @@ fn paged(r: &Reader, p: &Palette) -> El {
     let chapter = r.place.chapter;
     let column = r.column(chapter);
     let first = r.local_page(r.place);
-    let (before, total) = r.page_counts(chapter);
+    let (before, _) = r.page_counts(chapter);
     let two = spread.pages == 2;
     let name = r.toc_at(r.place).map(|i| numbered(&r.book.toc[i].title)).map(|(_, name)| name).unwrap_or_default();
     let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() { 0.0 } else { 1.0 })
@@ -169,13 +169,11 @@ fn paged(r: &Reader, p: &Palette) -> El {
         numbers = numbers.child(text(if shown { (before + first + 2).to_string() } else { String::new() }).font(old_style(face(13.0, 400.0, 16.0))).color(p.label).w(spread.column).align(Align::End));
         pages = pages.child(page(r, p, &column, chapter, first + 1, "right-"));
     }
-    let done = (before + first + 1) as f32 / total.max(1) as f32;
-    let progress = row().key("progress").w_full().h(2.0).fill(p.hairline).child(el().w_frac(done.clamp(0.0, 1.0)).h(2.0).fill(theme::ribbon()));
     let edge = |key: &'static str, forward: bool| {
         let strip = el().key(key).role("button").label(if forward { "Next page" } else { "Previous page" }).w(spread.margin).h(spread.height).on_press(move |s: &mut App| turn(s, forward));
         if forward { strip.pin(None, Some(HEAD + BODY_TOP), Some(0.0), None) } else { strip.absolute(0.0, HEAD + BODY_TOP) }
     };
-    let mut sheet = col().key("spread").grow(1.0).min_w(0.0).h_full().child(heads).child(pages.offset(r.swipe, 0.0)).child(numbers).child(progress)
+    let mut sheet = col().key("spread").grow(1.0).min_w(0.0).h_full().child(heads).child(pages.offset(r.swipe, 0.0)).child(numbers)
         .child(edge("previous", false))
         .child(edge("next", true))
         .on_wheel(|s: &mut App, wheel, _| swipe(s, wheel.dx, wheel.dy, wheel.phase));
@@ -535,18 +533,30 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             Cow::Owned(block_key("", chapter, block))
         }, scroll_row)
         .on_visible_rows(|s: &mut App, visible| {
-            let Some(r) = &mut s.reader else { return false };
+            let now = s.time();
+            let (Some(lib), Some(r)) = (&s.lib, &mut s.reader) else { return false };
+            let before = (r.place.chapter, r.standing());
+            let ended = visible.end >= r.rows();
+            if ended != r.ended {
+                r.ended = ended;
+                // The end of the book is kept at once: the book is finished.
+                r.save(lib, now);
+            }
             // A block the reader was sent to stays the place while it is in view, though the
             // end of the block before it shows above.
-            if visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
-                return false;
+            if !visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
+                let (chapter, block) = r.block_of(visible.start);
+                r.place = Place { chapter, block, offset: 0 };
+                // Each move through the scroll counts as reading. The place is kept when the book closes.
+                r.log(lib, r.through(), now);
             }
-            let (chapter, block) = r.block_of(visible.start);
-            let before = (r.place.chapter, r.standing());
-            r.place = Place { chapter, block, offset: 0 };
-            before != (chapter, r.standing())
+            before != (r.place.chapter, r.standing())
         });
-    let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).pb(120.0).child(rows).scroll(ScrollSpec::default())
+    // Under the last line of the book are a short rule and room, so that the end can come up
+    // from the foot of the window.
+    let line = r.look.line();
+    let end = col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).items_center().child(el().w(40.0).h(1.0).fill(p.leader));
+    let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).child(rows).child(end).scroll(ScrollSpec::default())
         .on_scroll_offset(move |at: ScrollPos| offset.set(at.offset[1]))
         .on_wheel(|s: &mut App, _, tx: &mut Tx| {
             match s.reader.as_mut().filter(|r| r.auto) {
@@ -555,9 +565,6 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             }
             false
         });
-    let (_, reading) = r.reading();
-    let done = if reading.pages == 0 { 0.0 } else { reading.page as f32 / reading.pages as f32 };
-    let progress = row().key("progress").w_full().h(2.0).fill(p.hairline).child(el().w_frac(done.clamp(0.0, 1.0)).h(2.0).fill(theme::ribbon()));
     let mut body = row().grow(1.0).min_h(0.0);
     if r.panel.is_some() {
         body = body.child(side_panel(r, p));
@@ -569,7 +576,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
     let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.spread().margin).pr(r.spread().margin).justify_between().center_y()
         .child(running_head(through, p))
         .child(running_head(left, p));
-    col().w_full().h_full().child(head).child(body.child(sheet)).child(progress)
+    col().w_full().h_full().child(head).child(body.child(sheet))
 }
 
 /// A row of the scroll layout: one block, centred, with its notes in the margin.
