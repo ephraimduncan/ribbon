@@ -177,6 +177,8 @@ pub struct Reader {
     pub bookmarks: Vec<Bookmark>,
     pub picked: Option<Picked>,
     pub note: Option<NoteDraft>,
+    /// The picture opened to fill the window, by its name in the book's file.
+    pub zoomed: Option<String>,
     /// Highlights made in this sitting, newest last, for ⌘Z.
     pub undo: Vec<i64>,
     pub find: TextEdit,
@@ -243,6 +245,7 @@ impl Reader {
             appearance: false,
             picked: None,
             note: None,
+            zoomed: None,
             undo: Vec::new(),
             find: TextEdit::new(""),
             found: Vec::new(),
@@ -307,7 +310,7 @@ impl Reader {
     }
 
     /// A picture's width and height in pixels, read from the head of its file.
-    fn picture_size(&self, name: &str) -> Option<(f32, f32)> {
+    pub fn picture_size(&self, name: &str) -> Option<(f32, f32)> {
         if let Some(known) = self.pictures.borrow().sizes.get(name) {
             return *known;
         }
@@ -321,22 +324,23 @@ impl Reader {
     /// A picture to draw `width` points wide. It is empty at first and fills in when a worker
     /// thread has read and decoded it, so a page of pictures never holds up the text.
     pub fn picture(&self, name: &str, width: f32) -> Pixels {
+        // Twice the drawn width is enough for a sharp picture on a dense display.
+        let limit = (width * 2.0) as u32;
+        let kept_as = format!("{name}@{limit}");
         let mut pictures = self.pictures.borrow_mut();
-        if let Some(at) = pictures.shown.iter().position(|(shown, _)| shown == name) {
+        if let Some(at) = pictures.shown.iter().position(|(shown, _)| *shown == kept_as) {
             let kept = pictures.shown.remove(at);
             pictures.shown.push(kept);
             return pictures.shown[pictures.shown.len() - 1].1.clone();
         }
         let pixels = Pixels::new();
-        pictures.shown.push((name.to_string(), pixels.clone()));
+        pictures.shown.push((kept_as, pixels.clone()));
         if pictures.shown.len() > PICTURES_KEPT {
             pictures.shown.remove(0);
         }
         let (file, name, target, waker) = (self.book.file.clone(), name.to_string(), pixels.clone(), self.waker.clone());
         let load = move || {
             let Some(decoded) = crate::book::image(&file, &name).and_then(|bytes| image::load_from_memory(&bytes).ok()) else { return };
-            // Twice the drawn width is enough for a sharp picture on a dense display.
-            let limit = (width * 2.0) as u32;
             let decoded = if decoded.width() > limit { decoded.resize(limit, u32::MAX, image::imageops::FilterType::Triangle) } else { decoded };
             let rgba = decoded.to_rgba8();
             target.set(rgba.width(), rgba.height(), rgba.into_raw());
@@ -664,7 +668,7 @@ impl Reader {
         }
         if self.look.layout == Layout::Scroll || self.look.layout == Layout::AutoScroll {
             if let Some(place) = self.jump.take() {
-                tx.scroll_key_to(view::block_key("", place.chapter, place.block), SCROLL_TOP + BAR_HEIGHT);
+                tx.scroll_key_to(view::block_key("", place.chapter, place.block), SCROLL_TOP);
             }
             if self.auto && self.look.layout == Layout::AutoScroll {
                 self.scroll.set(self.scroll.get() + AUTO_SPEED * step as f32);

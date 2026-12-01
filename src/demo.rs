@@ -1,9 +1,11 @@
 //! The library the design boards show, built in a scratch folder so each screen can be
 //! rendered headless and checked against its board.
 
-use crate::book::Meta;
+use crate::book::{Book, Chapter, Meta, TocEntry, html};
+use crate::fetch::Match;
 use crate::library::Library;
-use crate::library::db::{Highlight, Place, Reading, Status};
+use crate::library::db::{Bookmark, Highlight, Place, Reading, Status};
+use crate::reader::{Bar, Layout, Panel, Paper, Picked, Reader, Step};
 use crate::state::{App, Nav, Screen};
 use std::path::PathBuf;
 
@@ -129,27 +131,57 @@ pub fn highlights(s: &mut App) {
     s.nav = Nav::Highlights;
 }
 
-const LOOMINGS: &str = "<h2>Chapter 1<br/>Loomings.</h2>
-<p>Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world. It is a way I have of driving off the spleen and regulating the circulation. Whenever I find myself growing grim about the mouth; whenever it is a damp, drizzly November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing up the rear of every funeral I meet; and especially whenever my hypos get such an upper hand of me, that it requires a strong moral principle to prevent me from deliberately stepping into the street, and methodically knocking people’s hats off—then, I account it high time to get to sea as soon as I can. This is my substitute for pistol and ball. With a philosophical flourish Cato throws himself upon his sword; I quietly take to the ship. There is nothing surprising in this. If they but knew it, almost all men in their degree, some time or other, cherish very nearly the same feelings towards the ocean with me.</p>
-<p>There now is your insular city of the Manhattoes, belted round by wharves as Indian isles by coral reefs—commerce surrounds it with her surf. Right and left, the streets take you waterward. Its extreme downtown is the battery, where that noble mole is washed by waves, and cooled by breezes, which a few hours previous were out of sight of land. Look at the crowds of water-gazers there.</p>
-<p>Circumambulate the city of a dreamy Sabbath afternoon. Go from Corlears Hook to Coenties Slip, and from thence, by Whitehall, northward. What do you see?—Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries. Some leaning against the spiles; some seated upon the pier-heads; some looking over the bulwarks of ships from China; some high aloft in the rigging, as if striving to get a still better seaward peep. But these are all landsmen; of week days pent up in lath and plaster—tied to counters, nailed to benches, clinched to desks. How then is this? Are the green fields gone? What do they here?</p>
-<p>But look! here come more crowds, pacing straight for the water, and seemingly bound for a dive. Strange! Nothing will content them but the extremest limit of the land; loitering under the shady lee of yonder warehouses will not suffice. No. They must get just as nigh the water as they possibly can without falling in. And there they stand—miles of them—leagues. Inlanders all, they come from lanes and alleys, streets and avenues—north, east, south, and west. Yet here they all unite.</p>
-<p>Once more. Say you are in the country; in some high land of lakes. Take almost any path you please, and ten to one it carries you down in a dale, and leaves you there by a pool in the stream. There is magic in it. Let the most absent-minded of men be plunged in his deepest reveries—stand that man on his legs, set his feet a-going, and he will infallibly lead you to water, if water there be in all that region.</p>";
+/// The front matter and the first chapters of Moby-Dick, each file after a comment that names it.
+const MOBY: &str = include_str!("../fixtures/moby-dick.html");
 
-/// Moby-Dick open in the reader.
-pub fn reader(s: &mut App) {
-    covers(s);
-    let Some(row) = s.data.books.iter().find(|b| b.title == "Moby-Dick").cloned() else { return };
-    let mut book = crate::book::Book { meta: Meta { title: row.title.clone(), author: row.author.clone(), ..Meta::default() }, ..Default::default() };
-    book.chapters.push(crate::book::Chapter { title: "Loomings".into(), blocks: crate::book::html::blocks(LOOMINGS).blocks });
-    book.toc.push(crate::book::TocEntry { title: "Chapter 1: Loomings".into(), chapter: 0, block: 0, depth: 0 });
-    if let Some(lib) = &s.lib {
-        let mut reader = crate::reader::Reader::new(lib, row, book, Place::default(), None);
-        reader.look.layout = crate::reader::Layout::Pages;
-        reader.retype();
-        s.reader = Some(reader);
-        s.screen = Screen::Reader;
+fn moby(title: &str, author: &str) -> Book {
+    let mut book = Book { meta: Meta { title: title.into(), author: author.into(), language: "en".into(), ..Meta::default() }, ..Book::default() };
+    for part in MOBY.split("\n<!-- ").skip(1) {
+        let Some((name, markup)) = part.split_once(" -->") else { continue };
+        let mut blocks = html::blocks(markup).blocks;
+        let Some(head) = blocks.first_mut() else { continue };
+        // The boards number the chapters in figures and end each title with a full stop.
+        let named = head.text.split_once('\n').map(|(_, name)| name.to_string());
+        let entry = match (name.strip_prefix("chapter-"), named) {
+            (Some(number), Some(name)) => {
+                head.text = format!("Chapter {number}\n{name}.");
+                format!("Chapter {number}: {name}")
+            }
+            _ => head.text.lines().next().unwrap_or_default().to_string(),
+        };
+        book.toc.push(TocEntry { title: entry, chapter: book.chapters.len(), block: 0, depth: 0 });
+        book.chapters.push(Chapter { title: String::new(), blocks });
     }
+    book
+}
+
+/// Moby-Dick open at "Loomings", in the layout a board shows.
+fn read(s: &mut App, layout: Layout) -> Option<&mut Reader> {
+    covers(s);
+    let row = s.data.books.iter().find(|b| b.title == "Moby-Dick").cloned()?;
+    let book = moby(&row.title, &row.author);
+    let chapter = book.toc.iter().position(|t| t.title.ends_with("Loomings"))?;
+    let mut reader = Reader::new(s.lib.as_ref()?, row, book, Place { chapter, block: 0, offset: 0 }, None);
+    reader.look.layout = layout;
+    reader.retype();
+    s.screen = Screen::Reader;
+    s.reader = Some(reader);
+    s.reader.as_mut()
+}
+
+/// The place of a phrase in the open chapter, and the place just after it.
+fn find(r: &Reader, phrase: &str) -> Option<(Place, Place)> {
+    let chapter = r.place.chapter;
+    r.book.chapters[chapter].blocks.iter().enumerate().find_map(|(block, b)| {
+        let offset = b.text.find(phrase)?;
+        Some((Place { chapter, block, offset }, Place { chapter, block, offset: offset + phrase.len() }))
+    })
+}
+
+pub fn reader(s: &mut App) {
+    let now = NOW;
+    let Some(r) = read(s, Layout::Pages) else { return };
+    r.bookmarks.push(Bookmark { place: r.place, label: "Chapter 1, Loomings".into(), created: now, ..Bookmark::default() });
 }
 
 /// A book file of your own, open in the reader: `RIBBON_BOOK` names the file, `RIBBON_AT` a
@@ -169,9 +201,9 @@ pub fn book(s: &mut App) {
     let entry = parsed.toc.iter().find(|t| !at.is_empty() && t.title.contains(&at));
     let place = entry.map_or(Place::default(), |t| Place { chapter: t.chapter, block: t.block, offset: 0 });
     eprintln!("{}: {} chapters, {} contents entries, {} words, opens at {place:?}", row.title, parsed.chapters.len(), parsed.toc.len(), parsed.words());
-    let mut reader = crate::reader::Reader::new(lib, row, parsed, place, None);
+    let mut reader = Reader::new(lib, row, parsed, place, None);
     if std::env::var("RIBBON_LAYOUT").is_ok_and(|l| l == "pages") {
-        reader.look.layout = crate::reader::Layout::Pages;
+        reader.look.layout = Layout::Pages;
         reader.retype();
     }
     s.reader = Some(reader);
@@ -179,20 +211,53 @@ pub fn book(s: &mut App) {
 }
 
 pub fn reader_scroll(s: &mut App) {
-    reader(s);
-    if let Some(r) = &mut s.reader {
-        r.look.layout = crate::reader::Layout::Scroll;
-        r.panel = Some(crate::reader::Panel::Contents);
-        r.retype();
+    let Some(r) = read(s, Layout::Scroll) else { return };
+    // The board's column is half the room beside the panel: the wide margins.
+    r.look.margins = Step::More;
+    r.panel = Some(Panel::Contents);
+    r.bar = Bar::Shown;
+    r.retype();
+    if let Some((start, end)) = find(r, "Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries.") {
+        r.highlights.push(Highlight { id: 1, start, end, note: "Everyone ends up at the water. Compare the pulpit in chapter 8.".into(), created: NOW - 2 * DAY, ..Highlight::default() });
+        r.go(Place { block: start.block - 1, offset: 0, ..start });
+    }
+    let chosen = "They must get just as nigh the water as they possibly can without falling in.";
+    if let Some((start, end)) = find(r, chosen) {
+        r.picked = Some(Picked { start, end, text: chosen.into() });
     }
 }
 
 pub fn reader_night(s: &mut App) {
-    reader(s);
-    if let Some(r) = &mut s.reader {
-        r.look.paper = crate::reader::Paper::Night;
-        r.appearance = true;
+    let Some(r) = read(s, Layout::Pages) else { return };
+    r.look.paper = Paper::Night;
+    r.appearance = true;
+    r.bar = Bar::Shown;
+}
+
+/// The three books with no metadata, looked up: two answered and one still searching.
+pub fn fetch(s: &mut App) {
+    table(s);
+    let books: Vec<_> = s.data.books.iter().filter(|b| s.selected.contains(&b.id)).cloned().collect();
+    let mut fetch = crate::fetch::Fetch::start(books, None, true);
+    let covers = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/covers"));
+    let anna = Match {
+        source: crate::fetch::OPEN_LIBRARY,
+        title: "Anna Karenina".into(),
+        author: "Leo Tolstoy".into(),
+        translator: "Constance Garnett".into(),
+        published: "1878".into(),
+        tags: vec!["Russia".into(), "classics".into()],
+        description: "Anna Karenina, a married woman in St. Petersburg society, falls in love with Count Vronsky. Beside it runs the story of Levin, a landowner looking for a way to live.".into(),
+        cover: std::fs::read(covers.join("karenina.jpg")).ok(),
+        ..Match::default()
+    };
+    let second = Match { source: crate::fetch::GOOGLE_BOOKS, published: "1877".into(), cover: None, ..anna.clone() };
+    let crime = Match { source: crate::fetch::OPEN_LIBRARY, title: "Crime and Punishment".into(), author: "Fyodor Dostoevsky".into(), cover: std::fs::read(covers.join("crime.jpg")).ok(), ..Match::default() };
+    for (job, found) in fetch.jobs.iter_mut().zip([vec![anna, second], vec![crime]]) {
+        job.found(found);
     }
+    s.fetch = Some(fetch);
+    s.screen = Screen::Fetch;
 }
 
 pub fn states(s: &mut App) {

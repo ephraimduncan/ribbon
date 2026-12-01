@@ -148,7 +148,7 @@ fn free_path(folder: &Path, stem: &str, ext: &str) -> PathBuf {
 const COVER_HEIGHT: u32 = 720;
 
 /// A cover small enough to keep in the database, as JPEG.
-fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     let image = image::load_from_memory(bytes).ok()?;
     let small = if image.height() > COVER_HEIGHT { image.resize(COVER_HEIGHT * 2, COVER_HEIGHT, image::imageops::FilterType::Lanczos3) } else { image };
     let mut out = io::Cursor::new(Vec::new());

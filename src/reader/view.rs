@@ -8,7 +8,7 @@ use crate::library::db::Place;
 use crate::state::{App, Screen};
 use crate::theme::{self, Palette, RADIUS_CONTROL, face, family, old_style, tabular, tracked};
 use crate::ui;
-use rune::{Align, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
 
 pub fn block_key(prefix: &str, chapter: usize, block: usize) -> String {
@@ -76,7 +76,33 @@ pub fn view(s: &App, _: &mut Cx<App>) -> El {
     if r.appearance {
         window = window.child(appearance(r, &p));
     }
+    if let Some(name) = &r.zoomed {
+        window = window.child(zoomed(r, &p, name));
+    }
     window
+}
+
+/// A picture as large as the window lets it be, up to twice its own size. A press anywhere
+/// puts it back.
+fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
+    let (window_w, window_h) = r.window.get();
+    let (w, h) = r.picture_size(name).unwrap_or((1.0, 1.0));
+    let scale = ((window_w - 48.0) / w).min((window_h - 48.0) / h).min(2.0);
+    let (w, h) = ((w * scale).round(), (h * scale).round());
+    let picture = el().size(w, h).pixels_fit(&r.picture(name, w), SurfaceFit::Fill);
+    row().key("zoomed").role("button").label("Close the picture").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(p.wall.alpha(0.97))
+        .child(picture)
+        .transition(rune::Transition::opacity())
+        .transition_motion(rune::Curve::tween(0.15, rune::Easing::EASE_OUT), rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
+        .on_wheel(|_: &mut App, _, tx: &mut Tx| {
+            tx.live_only();
+            true
+        })
+        .on_press(|s: &mut App| {
+            if let Some(r) = &mut s.reader {
+                r.zoomed = None;
+            }
+        })
 }
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
@@ -299,7 +325,14 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
     match &laid.shape {
         Shape::Gap => el().w(width).h(laid.height),
         Shape::Picture { name, width: w, height: h } => {
-            let picture = el().size(*w, *h).fill(p.plinth).pixels_fit(&r.picture(name, *w), SurfaceFit::Fill);
+            let opened = name.clone();
+            let picture = el().role("button").label("Open the picture").size(*w, *h).fill(p.plinth).pixels_fit(&r.picture(name, *w), SurfaceFit::Fill)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut App| {
+                    if let Some(r) = &mut s.reader {
+                        r.zoomed = Some(opened.clone());
+                    }
+                });
             row().key(key).w(width).h(laid.height).pb(ty.line).center().child(picture)
         }
         Shape::Opening { label, title } => {
@@ -387,6 +420,11 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
         }, scroll_row)
         .on_visible_rows(|s: &mut App, visible| {
             let Some(r) = &mut s.reader else { return false };
+            // A block the reader was sent to stays the place while it is in view, though the
+            // end of the block before it shows above.
+            if visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
+                return false;
+            }
             let (chapter, block) = r.block_of(visible.start);
             let before = (r.place.chapter, r.standing());
             r.place = Place { chapter, block, offset: 0 };
@@ -486,7 +524,7 @@ fn side_row(key: String, number: Option<u32>, name: &str, page: Option<usize>, h
     let figures = tabular(face(12.0, 400.0, 16.0));
     let mut line = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
         .child(text(number.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label).w(18.0))
-        .child(ui::label(name, p).shrink().truncate())
+        .child(ui::label(name.replace('\n', " "), p).shrink().truncate())
         .child(ui::leader(p))
         .child(text(page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label));
     if here {
@@ -594,7 +632,9 @@ fn found(r: &Reader, p: &Palette) -> El {
 /// The panel the Aa button opens: paper, typeface, size, spacing, margins and layout.
 fn appearance(r: &Reader, p: &Palette) -> El {
     let look = r.look;
-    let papers = [(Paper::White, "White", Palette::day()), (Paper::Paper, "Paper", Palette::paper()), (Paper::Dusk, "Dusk", Palette::dusk()), (Paper::Night, "Night", Palette::night())];
+    // The night swatch's letters are a shade lighter than the night page's own ink.
+    let night = Palette { ink: theme::rgb(0xE8E8E8), ..Palette::night() };
+    let papers = [(Paper::White, "White", Palette::day()), (Paper::Paper, "Paper", Palette::paper()), (Paper::Dusk, "Dusk", Palette::dusk()), (Paper::Night, "Night", night)];
     let swatches = row().gap(12.0).children(papers.into_iter().map(|(paper, name, tone)| {
         let on = look.paper == paper;
         let tile = row().w_full().h(44.0).center().radius(6.0).fill(tone.wall).child(text("Aa").font(face(17.0, 400.0, 20.0)).color(tone.ink));
@@ -620,7 +660,8 @@ fn appearance(r: &Reader, p: &Palette) -> El {
     }));
     let share = (look.size - SIZES.0) / (SIZES.1 - SIZES.0);
     let track = row().key("size").role("slider").label("Type size").range_value(f64::from(look.size), f64::from(SIZES.0), f64::from(SIZES.1)).grow(1.0).h(24.0).center_y().focusable(true)
-        .child(el().w_frac(share * 0.9).h(2.0).fill(p.ink))
+        // The knob is 14 wide, so the filled part stops short of the end to keep it on the track.
+        .child(el().w_frac((share * 0.98).min(0.935)).h(2.0).fill(p.ink))
         .child(el().size(14.0, 14.0).radius(7.0).fill(p.ink))
         .child(el().grow(1.0).h(2.0).fill(p.segment))
         .on_drag(|s: &mut App, drag: &mut Drag, _| {
@@ -640,7 +681,7 @@ fn appearance(r: &Reader, p: &Palette) -> El {
     let layouts = [Layout::Pages, Layout::Scroll, Layout::AutoScroll];
     let switch = row().key("justify").role("switch").label("Justify and hyphenate").checked(look.justify).focusable(true).w(34.0).h(20.0).padding(2.0).radius(10.0)
         .fill(if look.justify { p.ink } else { p.segment })
-        .child(el().size(16.0, 16.0).radius(8.0).fill(p.panel).ml(if look.justify { 14.0 } else { 0.0 }))
+        .child(el().size(16.0, 16.0).radius(8.0).fill(p.wall).ml(if look.justify { 14.0 } else { 0.0 }))
         .on_press(|s: &mut App| restyle(s, |r| r.look.justify = !r.look.justify));
     let setting = |name: &str, control: El| row().h(32.0).justify_between().center_y().child(text(name).font(face(13.0, 400.0, 16.0)).color(p.ink)).child(control);
     let settings = col().gap(8.0)

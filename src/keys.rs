@@ -41,6 +41,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let paged = r.look.pages();
     match &event.key {
+        Key::Escape if r.zoomed.take().is_some() => {}
         Key::Escape if r.note.take().is_some() || r.picked.take().is_some() => tx.clear_text_selection(),
         Key::Escape if r.appearance => r.appearance = false,
         Key::Escape if r.panel.is_some() => {

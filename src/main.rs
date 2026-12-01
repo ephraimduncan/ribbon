@@ -30,6 +30,7 @@ fn main() {
             ("book", demo::book),
             ("reader-scroll", demo::reader_scroll),
             ("reader-night", demo::reader_night),
+            ("fetch", demo::fetch),
             ("states", demo::states),
         ],
         fonts: &[

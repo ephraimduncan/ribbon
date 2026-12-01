@@ -257,10 +257,6 @@ pub fn fetch(s: &mut App, ids: Vec<BookId>) {
     if books.is_empty() {
         return;
     }
-    if !cfg!(feature = "fetch-screen") {
-        s.notice = Some("Fetch metadata is not built yet.".into());
-        return;
-    }
     s.fetch = Some(Fetch::start(books, s.waker.clone(), s.demo));
     s.screen = Screen::Fetch;
 }

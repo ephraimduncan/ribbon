@@ -251,6 +251,13 @@ fn declared(body: &str) -> Style {
     style
 }
 
+/// The size an HTML 3 font step stands for, 1 to 7 or relative to 3, as browsers draw them.
+fn font_step(value: &str) -> Option<f32> {
+    let step: i32 = value.trim().parse().ok()?;
+    let step = if value.trim().starts_with(['+', '-']) { 3 + step } else { step };
+    Some([0.63, 0.82, 1.0, 1.13, 1.5, 2.0, 3.0][(step.clamp(1, 7) - 1) as usize])
+}
+
 fn font_size(value: &str) -> Option<f32> {
     let number = |unit: &str, one: f32| value.strip_suffix(unit)?.trim().parse::<f32>().ok().map(|n| n / one);
     let size = match value {
@@ -278,7 +285,7 @@ pub struct Parsed {
 /// Turns markup into the blocks a reader lays out. `rename` maps a format's own tag names to
 /// HTML ones first (FictionBook's `emphasis` to `i`); return the name unchanged otherwise.
 pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
-    let mut b = Builder { styles, out: Parsed::default(), text: String::new(), marks: Vec::new(), kind: None, start: 0, open: Vec::new(), quote: 0, skip: 0, in_title: false, waiting: Vec::new(), links: Vec::new(), href: None };
+    let mut b = Builder { styles, out: Parsed::default(), text: String::new(), marks: Vec::new(), kind: None, start: 0, smallest: f32::INFINITY, open: Vec::new(), quote: 0, skip: 0, in_title: false, grouped: false, waiting: Vec::new(), links: Vec::new(), href: None };
     for token in tokens(src) {
         match token {
             Token::Text(text) => b.text(text),
@@ -303,12 +310,16 @@ struct Builder<'a> {
     marks: Vec<Mark>,
     kind: Option<Kind>,
     start: usize,
+    /// The smallest type size any of the block's text is set in.
+    smallest: f32,
     /// The elements the text is inside, outermost first, each with what it adds to the style.
     open: Vec<(String, Style)>,
     quote: u32,
     /// Depth inside elements whose text is not book text.
     skip: u32,
     in_title: bool,
+    /// Inside an `hgroup`, whose parts are the lines of one heading.
+    grouped: bool,
     waiting: Vec<String>,
     links: Vec<Link>,
     /// The link being read: where it starts in the text, and its target.
@@ -362,7 +373,12 @@ impl Builder<'_> {
             }
             _ => {}
         }
-        if is_block(name) {
+        if name == "hgroup" {
+            self.flush();
+            (self.kind, self.grouped, self.start) = (Some(Kind::Heading(2)), true, tag.at);
+        } else if self.grouped && is_block(name) {
+            self.push_raw('\n');
+        } else if is_block(name) {
             self.flush();
             self.start = tag.at;
             match name.as_bytes() {
@@ -378,7 +394,9 @@ impl Builder<'_> {
                 "i" | "em" | "cite" | "dfn" | "var" => Style { italic: true, ..Style::default() },
                 "b" | "strong" => Style { bold: true, ..Style::default() },
                 "center" => Style { center: true, ..Style::default() },
-                _ => Style::default(),
+                // Old Mobipocket files size their headings with `<font size="5">`.
+                "font" => Style { size: tag.attr("size").and_then(|size| font_step(&size)).unwrap_or(1.0), ..Style::default() },
+                _ => Style { center: tag.attr("align").is_some_and(|a| a.eq_ignore_ascii_case("center")), ..Style::default() },
             };
             let style = own.with(self.styles.of(name, &tag.attr("class").unwrap_or_default()));
             self.close_mark();
@@ -399,7 +417,11 @@ impl Builder<'_> {
                 self.flush();
                 self.quote = self.quote.saturating_sub(1);
             }
-            name if is_block(name) => self.flush(),
+            "hgroup" => {
+                self.flush();
+                self.grouped = false;
+            }
+            name if is_block(name) && !self.grouped => self.flush(),
             _ => {}
         }
         if let Some(at) = self.open.iter().rposition(|(open, _)| open == name) {
@@ -435,6 +457,9 @@ impl Builder<'_> {
         }
         if self.skip > 0 {
             return;
+        }
+        if !raw.trim().is_empty() {
+            self.smallest = self.smallest.min(self.style().size);
         }
         // Ribbon hyphenates for itself, so the book's own soft hyphens go.
         for c in html_escape::decode_html_entities(raw).chars().filter(|c| *c != '\u{ad}') {
@@ -477,6 +502,7 @@ impl Builder<'_> {
         self.text.truncate(end);
         if self.text.is_empty() {
             self.kind = None;
+            self.smallest = f32::INFINITY;
             self.marks.clear();
             self.links.clear();
         } else {
@@ -498,7 +524,7 @@ impl Builder<'_> {
         // A short line set larger or all in bold is a heading, whatever tag holds it.
         let short = text.chars().count() <= 120;
         let all_bold = marks.len() == 1 && marks[0].bold && marks[0].range == (0..end) && text.split_whitespace().count() <= 12 && !text.ends_with('.');
-        let styled = match style.size {
+        let styled = match std::mem::replace(&mut self.smallest, f32::INFINITY) {
             size if short && size >= 1.3 => Some(Kind::Heading(2)),
             size if short && (size >= 1.1 || all_bold) => Some(Kind::Heading(3)),
             _ => None,
@@ -562,6 +588,20 @@ mod tests {
         assert_eq!(p.blocks[1].links[0].range, 0..15);
         assert_eq!(p.blocks[2].marks, vec![Mark { range: 4..9, italic: true, bold: false }]);
         assert_eq!(p.blocks[3].kind, Kind::Para);
+    }
+
+    #[test]
+    fn old_markup_sizes_and_centres_with_attributes() {
+        let p = blocks("<p align=\"center\"><font size=\"5\">II</font></p><p align=\"justify\">One evening.</p>");
+        assert_eq!((p.blocks[0].kind, p.blocks[0].center), (Kind::Heading(2), true));
+        assert_eq!((p.blocks[1].kind, p.blocks[1].center), (Kind::Para, false));
+    }
+
+    #[test]
+    fn a_heading_group_is_one_heading_in_lines() {
+        let p = blocks("<hgroup><h2>I</h2><p>Loomings</p></hgroup><p>Call me Ishmael.</p>");
+        assert_eq!((p.blocks[0].kind, p.blocks[0].text.as_str()), (Kind::Heading(2), "I\nLoomings"));
+        assert_eq!(p.blocks[1].kind, Kind::Para);
     }
 
     #[test]

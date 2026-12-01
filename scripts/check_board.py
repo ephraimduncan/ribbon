@@ -71,6 +71,30 @@ def squash(text):
     return re.sub(r"\s+", " ", (text or "").replace("\u00a0", " ")).strip().lower()
 
 
+def letters(text):
+    """A paragraph by its letters alone: Ribbon adds hyphens where it breaks a word."""
+    return re.sub(r"[\W_]+", "", text or "").lower()
+
+
+def same_text(shown, said):
+    if squash(shown) == squash(said):
+        return True
+    a, b = letters(shown), letters(said)
+    # A page shows a paragraph that it cuts whole and clips it; the board holds the visible part.
+    return len(b) > 60 and (a == b or a.startswith(b))
+
+
+def hidden(board):
+    """Ids of nodes the board draws at no opacity, with everything inside them."""
+    out = {n["id"] for n in board["nodes"] if str(n["style"].get("opacity", "1")) == "0"}
+    grew = True
+    while grew:
+        more = {n["id"] for n in board["nodes"] if n.get("parent") in out} - out
+        out |= more
+        grew = bool(more)
+    return out
+
+
 def main():
     board_id, tree_path = sys.argv[1], sys.argv[2]
     renames = dict(pair.split("=") for pair in sys.argv[3:])
@@ -80,13 +104,16 @@ def main():
     texts = [e for e in shown if e.get("text")]
     wrong, missing, checked = [], [], 0
 
+    unseen = hidden(board)
     for node in board["nodes"]:
+        if node["id"] in unseen:
+            continue
         style, rect = node["style"], node["rect"]
         if node["kind"] == "Text":
             said = node["text"] or ""
             for old, new in renames.items():
                 said = said.replace(old, new)
-            same = [e for e in texts if squash(e["text"]) == squash(said)]
+            same = [e for e in texts if same_text(e["text"], said)]
             # An empty field says its placeholder through its label.
             same = same or [e for e in shown if e.get("role") == "textbox" and not e.get("text") and squash(e.get("label")) == squash(said)]
             if not same:

@@ -105,7 +105,7 @@ impl Book {
                 if let Kind::Heading(level) = b.kind
                     && level <= 2
                 {
-                    toc.push(TocEntry { title: b.text.replace('\n', " "), chapter, block, depth: 0 });
+                    toc.push(TocEntry { title: b.text.replace('\n', ": "), chapter, block, depth: 0 });
                 }
             }
             if toc.len() == before && !c.title.is_empty() {
