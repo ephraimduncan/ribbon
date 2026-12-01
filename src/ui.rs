@@ -160,12 +160,16 @@ pub fn marked_bar_item(key: &'static str, mark: Option<El>, title: &str) -> El {
 /// A sheet over the window for a question that needs an answer.
 pub fn sheet(key: &'static str, width: f32, body: El) -> El {
     let p = Palette::day();
-    let card = theme::floating().into_iter().fold(col().key(key).w(width).padding(24.0).gap(20.0).radius(10.0).fill(p.wall), El::box_shadow)
+    dialog(col().key(key).w(width).padding(24.0).gap(20.0).radius(10.0).fill(p.wall).child(body), |s: &mut App| s.sheet = None)
+}
+
+/// A card in the middle of the dimmed window. A press outside it dismisses it.
+pub fn dialog(card: El, dismiss: fn(&mut App)) -> El {
+    let card = theme::floating().into_iter().fold(card, El::box_shadow)
         .transition(Transition::scale(0.97).combined(Transition::opacity()))
         .transition_motion(Curve::tween(0.15, Easing::EASE_OUT), Curve::tween(0.12, Easing::EASE_OUT))
-        .modal(true, |s: &mut App| s.sheet = None)
-        .child(body);
-    row().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(rune::oklcha(0.0, 0.0, 0.0, 0.18)).child(card)
+        .modal(true, dismiss);
+    col().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(24.0).center().fill(rune::oklcha(0.0, 0.0, 0.0, 0.18)).child(card)
 }
 
 /// One line of a dialog: an italic name, then its field.

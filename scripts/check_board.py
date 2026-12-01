@@ -9,8 +9,9 @@ and corner radius.
 
     scripts/check_board.py 08 target/screens/first-run.json Quire=Ribbon
 
-A pair like Quire=Ribbon replaces a word in the board's text before it is compared, and
-only=ID checks one node of the board and what is inside it.
+A pair like Quire=Ribbon replaces a word in the board's text before it is compared.
+only=ID checks one node of the board and what is inside it. inside=KEY takes the element
+with that key as the frame of the board, for a board that the app shows as a dialog.
 """
 import json
 import math
@@ -114,8 +115,15 @@ def main():
     renames = dict(pair.split("=") for pair in sys.argv[3:])
     # "only=ID" checks one part of a board: the node with that id and what is inside it.
     only = renames.pop("only", None)
+    # "inside=KEY" is for a board that the app shows as a dialog: the element with that key is
+    # the frame of the board.
+    frame = renames.pop("inside", None)
     board = json.loads((Path(__file__).parent.parent / "design" / "boards.json").read_text())[board_id]
     tree = json.loads(Path(tree_path).read_text())
+    if frame:
+        left, top = next(e["rect"][:2] for e in tree["elements"] if e.get("key") == frame)
+        for e in tree["elements"]:
+            e["rect"] = [e["rect"][0] - left, e["rect"][1] - top, *e["rect"][2:]]
     shown = [e for e in tree["elements"] if e.get("opacity", 1) > 0.01]
     texts = [e for e in shown if e.get("text")]
     wrong, missing, checked = [], [], 0

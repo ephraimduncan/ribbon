@@ -9,10 +9,12 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.sheet.is_some() {
         return false;
     }
+    if s.fetch.is_some() {
+        return crate::fetch::on_key(s, event);
+    }
     match s.screen {
         Screen::Reader => reader(s, event, tx),
         Screen::Library => library(s, event, tx),
-        Screen::Fetch => crate::fetch::on_key(s, event),
         Screen::FirstRun | Screen::States => false,
     }
 }
@@ -21,7 +23,7 @@ fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let chosen: Vec<i64> = s.selected.iter().copied().collect();
     match &event.key {
         Key::Command('f') => tx.focus("search-input", false),
-        Key::Command('a') if s.table && s.nav != Nav::Highlights => s.selected = s.shown().iter().map(|b| b.id).collect(),
+        Key::Command('a') if s.nav != Nav::Highlights => s.selected = s.shown().iter().map(|b| b.id).collect(),
         Key::Escape if !s.selected.is_empty() => s.selected.clear(),
         Key::Enter if chosen.len() == 1 => actions::open(s, chosen[0]),
         Key::Backspace | Key::Delete if !chosen.is_empty() => actions::ask_remove(s, chosen),

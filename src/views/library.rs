@@ -36,7 +36,8 @@ fn sidebar(s: &App, p: &Palette) -> El {
         .child(places);
     if !s.data.shelves.is_empty() {
         let rows = s.data.shelves.iter().map(|shelf| entry(format!("shelf-{shelf}"), shelf, Nav::Shelf(shelf.clone())));
-        side = side.child(col().child(ui::heading("Shelves", p)).children(rows));
+        let loose = entry("no-shelf".into(), NO_SHELF, Nav::Shelf(String::new()));
+        side = side.child(col().child(ui::heading("Shelves", p)).children(rows).child(loose));
     }
     if !s.data.searches.is_empty() {
         let rows = s.data.searches.iter().map(|saved| {
@@ -68,6 +69,27 @@ fn sidebar(s: &App, p: &Palette) -> El {
     })
 }
 
+const NO_SHELF: &str = "Not on a shelf";
+
+/// Narrows the books on screen to one shelf, or to the books on none.
+fn shelf_filter(s: &App, p: &Palette) -> El {
+    let name = match s.shelf.as_deref() {
+        None => "All shelves",
+        Some("") => NO_SHELF,
+        Some(shelf) => shelf,
+    };
+    ui::word("shelf-filter", name, false, p).gap(6.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        let shelves = s.data.shelves.iter().map(|shelf| (format!("shelf:{shelf}"), shelf.clone()));
+        let options: Vec<(String, String)> = [("all".into(), "All shelves".into()), ("shelf:".into(), NO_SHELF.into())].into_iter().chain(shelves).collect();
+        let chosen = s.shelf.as_ref().map_or("all".into(), |shelf| format!("shelf:{shelf}"));
+        tx.popup_menu(PopupMenu::picker(options, &chosen), "shelf-filter", |s: &mut App, picked, _| {
+            if let Some(picked) = picked.as_deref() {
+                s.narrow(picked.strip_prefix("shelf:").map(str::to_string));
+            }
+        });
+    })
+}
+
 fn add_books(s: &App) -> El {
     if s.incoming.is_empty() {
         return ui::button("add", "Add books", s).on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx));
@@ -78,6 +100,10 @@ fn add_books(s: &App) -> El {
 
 fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> El {
     let mut left = row().gap(12.0).center_y().child(ui::search_field("search", &s.search, hint, width, |s| &mut s.search));
+    // A shelf's own row in the sidebar already shows that shelf alone.
+    if !s.data.shelves.is_empty() && !matches!(s.nav, Nav::Shelf(_)) {
+        left = left.child(shelf_filter(s, p));
+    }
     if !s.search.text.trim().is_empty() && !s.data.books.is_empty() {
         left = left.child(ui::word("save-search", "Save search", false, p).on_press(actions::name_search));
     }
@@ -136,9 +162,13 @@ fn covers(s: &App, p: &Palette) -> El {
         });
     let grid = row().key("grid").w_full().flex_wrap().gaps(36.0, 32.0).children(rest.into_iter().map(|b| tile(s, b, p)));
     let shelf = col().gap(20.0).child(sort).child(grid);
-    main("covers", 40.0)
+    let mut covers = main("covers", 40.0)
         .child(toolbar(s, p, "Search your library", 320.0, layout_and_add(s)))
-        .child(page.child(shelf).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(page.child(shelf).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    if !s.selected.is_empty() {
+        covers = covers.child(row().pin(Some(0.0), None, Some(0.0), Some(44.0)).justify_center().child(bulk_bar(s)));
+    }
+    covers
 }
 
 fn sort_name(sort: Sort) -> &'static str {
@@ -178,17 +208,52 @@ fn standing(book: &BookRow) -> String {
     }
 }
 
+/// A press on a cover opens the book. With Command or Shift held, or once some books are
+/// ticked, it ticks the book instead.
+fn press_cover(s: &mut App, id: i64, tx: &mut Tx) {
+    let mods = tx.mods();
+    if mods.cmd || mods.shift || !s.selected.is_empty() {
+        s.tick(id, mods.shift);
+    } else {
+        actions::open(s, id);
+    }
+}
+
 fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
+    let on = s.selected.contains(&id);
+    let mut picture = cover(s, book, 156.0, 234.0, true);
+    if on {
+        // The ring is inside the cover: the edge of the scrolling page cuts off a ring outside it.
+        let ring = rune::Shadow { inset: true, ..theme::ring(3.0, p.ink) };
+        picture = picture.child(el().absolute(0.0, 0.0).size(156.0, 234.0).radius(theme::RADIUS_COVER).box_shadow(ring));
+    }
+    // The tick box shows on the cover under the pointer, and on every cover once one is ticked.
+    if on || s.over == Some(id) || !s.selected.is_empty() {
+        let tick = row().key("tick").role("checkbox").label("Select").checked(on).absolute(0.0, 0.0).size(34.0, 34.0).center()
+            .child(ui::checkbox(on).fill(if on { p.ink } else { p.wall }))
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift));
+        picture = picture.child(tick);
+    }
     let caption = col().gap(2.0)
         .child(text(&book.title).font(face(13.0, 600.0, 18.0)).color(p.ink).w_full().truncate())
         .child(row().gap(8.0).justify_between()
             .child(text(&book.author).font(face(12.0, 400.0, 16.0)).color(p.label).shrink().truncate())
             .child(text(standing(book)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)));
     col().key(format!("book-{id}")).role("button").label(book.title.clone()).w(156.0).gap(12.0)
-        .child(ui::pressable(cover(s, book, 156.0, 234.0, true)).focus_ring(2.0, 2.0, p.ink).on_press(move |s: &mut App| actions::open(s, id)))
+        .child(ui::pressable(picture).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx)))
         .child(caption)
-        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| actions::book_menu(s, vec![id], press, tx))
+        .on_hover_change(move |s: &mut App, over, _| {
+            if over {
+                s.over = Some(id);
+            } else if s.over == Some(id) {
+                s.over = None;
+            }
+        })
+        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
+            let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
+            actions::book_menu(s, ids, press, tx);
+        })
 }
 
 const DASH: &str = "—";
@@ -197,7 +262,7 @@ fn table(s: &App, p: &Palette) -> El {
     let books = s.shown();
     let head = |key: &'static str, name: &str, width: Option<f32>, by: SortBy| {
         let sorted = (s.table_sort.by == by).then_some(!s.table_sort.down);
-        let cell = text(name).key(key).role("columnheader").font(italic(12.0, 16.0)).color(p.label).sorted(sorted)
+        let cell = text(name).key(key).role("columnheader").font(italic(13.0, 16.0)).color(p.label).sorted(sorted)
             .on_press(move |s: &mut App| s.table_sort = Sort { by, down: s.table_sort.by == by && !s.table_sort.down });
         match width {
             Some(width) => cell.w(width),
@@ -214,7 +279,7 @@ fn table(s: &App, p: &Palette) -> El {
         .child(head("head-format", "Format", Some(64.0), SortBy::Format));
     for (i, column) in s.data.columns.iter().enumerate() {
         let id = column.id;
-        let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(12.0, 16.0)).color(p.label)
+        let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(13.0, 16.0)).color(p.label)
             .on_press(move |s: &mut App| s.table_sort = Sort { by: SortBy::Column(id), down: s.table_sort.by == SortBy::Column(id) && !s.table_sort.down });
         header = header.child(if i == 0 { cell.grow(1.0).min_w(0.0) } else { cell.w(140.0) });
     }
@@ -251,23 +316,27 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
     let thumb = if s.covers.contains_key(&id) { thumb } else { thumb.fill(p.plinth) };
     let rating = if book.rating == 0 { row().w(84.0).child(muted("", 13.0, p, false)) } else { row().w(84.0).center_y().child(ui::stars(book.rating, p.ink)) };
     let mut line = row().key(format!("row-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .child(row().key("check").role("checkbox").checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press(move |s: &mut App| {
-            if !s.selected.remove(&id) {
-                s.selected.insert(id);
-            }
-        }))
+        .child(row().key("check").role("checkbox").checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
         .child(row().w(280.0).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
         .child(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink()))
         .child(row().w(170.0).pr(12.0).child(muted(&series, 13.0, p, true).shrink()))
         .child(row().w(160.0).pr(12.0).child(muted(&book.tags.join(", "), 12.0, p, false).shrink()))
         .child(rating)
-        .child(text(&book.format).font(tracked(face(11.0, 400.0, 16.0), 0.06)).text_case(TextCase::Uppercase).color(p.label).w(64.0));
+        .child(text(&book.format).font(tracked(face(10.0, 400.0, 16.0), 0.06)).text_case(TextCase::Uppercase).color(p.label).w(64.0));
     for (i, column) in s.data.columns.iter().enumerate() {
         let value = muted(book.custom.get(&column.id).map_or("", String::as_str), 12.0, p, false);
         line = line.child(if i == 0 { row().grow(1.0).min_w(0.0).child(value.shrink()) } else { row().w(140.0).child(value.shrink()) });
     }
     let line = if on { line.fill(p.plinth) } else { line.hover_fill(theme::rgb(0xFAFAFA)) };
-    line.on_double_press(move |s: &mut App| actions::open(s, id))
+    line.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            let mods = tx.mods();
+            if mods.cmd || mods.shift {
+                s.tick(id, mods.shift);
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_double_press(move |s: &mut App| actions::open(s, id))
         .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
             let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
             actions::book_menu(s, ids, press, tx);

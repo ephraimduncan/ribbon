@@ -251,13 +251,12 @@ pub fn fetch(s: &mut App) {
         cover: std::fs::read(covers.join("karenina.jpg")).ok(),
         ..Match::default()
     };
-    let second = Match { source: crate::fetch::GOOGLE_BOOKS, published: "1877".into(), cover: None, ..anna.clone() };
+    let second = Match { source: crate::fetch::GOODREADS, published: "1877".into(), cover: None, ..anna.clone() };
     let crime = Match { source: crate::fetch::OPEN_LIBRARY, title: "Crime and Punishment".into(), author: "Fyodor Dostoevsky".into(), cover: std::fs::read(covers.join("crime.jpg")).ok(), ..Match::default() };
     for (job, found) in fetch.jobs.iter_mut().zip([vec![anna, second], vec![crime]]) {
         job.found(found);
     }
     s.fetch = Some(fetch);
-    s.screen = Screen::Fetch;
 }
 
 pub fn states(s: &mut App) {

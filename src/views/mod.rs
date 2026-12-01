@@ -16,11 +16,13 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         Screen::FirstRun => first_run::view(s),
         Screen::Library => library::view(s),
         Screen::Reader => crate::reader::view::view(s, cx),
-        Screen::Fetch => crate::fetch::view(s),
         Screen::States => states::view(s),
     };
     let mut window = el().key("window").w_full().h_full().fill(Palette::day().wall).child(screen)
         .on_drop_files(|s: &mut App, files: &[PathBuf], _: &mut Tx| s.take_in(files));
+    if let Some(dialog) = crate::fetch::view(s) {
+        window = window.child(dialog);
+    }
     if let Some(sheet) = &s.sheet {
         window = window.child(sheets::view(s, sheet));
     }

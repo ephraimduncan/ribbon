@@ -63,7 +63,13 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             chapter.title = entry.title.clone();
         }
     }
-    book.cover = package.cover.as_deref().and_then(|path| bytes_of(&mut zip, path));
+    // A book that names no cover often opens with it: a page that is only a picture.
+    let opening = || book.chapters.iter().take(3).find_map(|c| match c.blocks.as_slice() {
+        [only] => only.image.clone(),
+        _ => None,
+    });
+    let cover = package.cover.clone().or_else(opening);
+    book.cover = cover.and_then(|path| bytes_of(&mut zip, &path));
     book.fonts = package.fonts.iter().filter_map(|path| bytes_of(&mut zip, path)).collect();
     Ok(book)
 }
@@ -167,11 +173,16 @@ impl Package {
         let nav = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "nav"));
         let ncx = ncx_id.and_then(|id| manifest.get(&id)).or_else(|| manifest.values().find(|item| item.1 == "application/x-dtbncx+xml"));
         p.toc_path = nav.or(ncx).map(|item| item.0.clone());
-        let by_property = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "cover-image"));
-        let by_meta = cover_id.and_then(|id| manifest.get(&id));
+        let pictures = || manifest.iter().filter(|(_, item)| item.1.starts_with("image/"));
+        let by_property = pictures().find(|(_, item)| item.2.split_whitespace().any(|p| p == "cover-image"));
+        let by_meta = cover_id.and_then(|id| pictures().find(|(item, _)| **item == id));
+        // The metadata can name a cover that the manifest does not have. The picture called
+        // "cover" is the cover then.
+        let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
+        let by_name = || pictures().filter(|(id, item)| named(id) || named(&item.0)).min_by_key(|(_, item)| (item.0.len(), &item.0));
         p.styles = manifest.values().filter(|item| item.1 == "text/css" || item.0.ends_with(".css")).map(|item| item.0.clone()).collect();
         p.fonts = manifest.values().map(|item| &item.0).filter(|path| path.to_lowercase().ends_with(".ttf") || path.to_lowercase().ends_with(".otf")).cloned().collect();
-        p.cover = by_property.or(by_meta).filter(|item| item.1.starts_with("image/")).map(|item| item.0.clone());
+        p.cover = by_property.or(by_meta).or_else(by_name).map(|(_, item)| item.0.clone());
         p
     }
 }
@@ -323,6 +334,16 @@ mod tests {
         assert_eq!(book.toc[2], TocEntry { title: "Inside".into(), chapter: 1, block: 2, depth: 1 });
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((1, 2)));
         assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
+    }
+
+    #[test]
+    fn finds_the_cover_by_its_name_when_the_metadata_names_none() {
+        let opf = r#"<package><metadata><meta name="cover" content="cover-img"/></metadata><manifest>
+            <item href="images/back-cover.jpg" id="image_1" media-type="image/jpeg"/>
+            <item href="images/cover.jpg" id="image_0" media-type="image/jpeg"/>
+            <item href="text/cover.xhtml" id="cover" media-type="application/xhtml+xml"/>
+            </manifest></package>"#;
+        assert_eq!(Package::parse(opf, "EPUB/content.opf").cover.as_deref(), Some("EPUB/images/cover.jpg"));
     }
 
     #[test]

@@ -15,7 +15,6 @@ pub enum Screen {
     FirstRun,
     Library,
     Reader,
-    Fetch,
     /// The sheet of control states, which only a scene opens.
     States,
 }
@@ -28,6 +27,7 @@ pub enum Nav {
     Want,
     Finished,
     Highlights,
+    /// A shelf by the name of its folder. The empty name is the books on no shelf.
     Shelf(String),
     Search(i64),
 }
@@ -103,7 +103,13 @@ pub struct App {
     pub table_sort: Sort,
     pub search: TextEdit,
     pub highlight_search: TextEdit,
+    /// The shelf the books on screen are narrowed to, with the empty name for the books on none.
+    pub shelf: Option<String>,
     pub selected: BTreeSet<BookId>,
+    /// The book last ticked, where a Shift-click's range starts.
+    pub anchor: Option<BookId>,
+    /// The cover under the pointer, which shows its tick box.
+    pub over: Option<BookId>,
     pub covers: HashMap<BookId, Pixels>,
     pub hover: Option<&'static str>,
     pub sheet: Option<Sheet>,
@@ -141,7 +147,10 @@ impl App {
             table_sort: Sort { by: SortBy::Added, down: true },
             search: TextEdit::new(""),
             highlight_search: TextEdit::new(""),
+            shelf: None,
             selected: BTreeSet::new(),
+            anchor: None,
+            over: None,
             covers: HashMap::new(),
             hover: None,
             sheet: None,
@@ -250,12 +259,13 @@ impl App {
         }).collect()
     }
 
-    /// The books on screen: the open sidebar row, narrowed by the search field, in order.
+    /// The books on screen: the open sidebar row, narrowed by the shelf filter and the search field, in order.
     pub fn shown(&self) -> Vec<&BookRow> {
         let (columns, now) = self.context();
         let cx = Context { columns: &columns, now };
         let query = Query::parse(&self.search.text);
-        let mut books: Vec<&BookRow> = self.in_nav(&self.nav).into_iter().filter(|b| query.matches(b, &cx)).collect();
+        let on_shelf = |b: &BookRow| self.shelf.as_deref().is_none_or(|shelf| b.shelf() == shelf);
+        let mut books: Vec<&BookRow> = self.in_nav(&self.nav).into_iter().filter(|b| on_shelf(b) && query.matches(b, &cx)).collect();
         let sort = if self.table { self.table_sort } else { self.grid_sort };
         books.sort_by(|a, b| {
             let order = compare(a, b, sort.by);
@@ -324,8 +334,32 @@ impl App {
     }
 
     pub fn go(&mut self, nav: Nav) {
+        if matches!(nav, Nav::Shelf(_)) {
+            self.shelf = None;
+        }
         self.nav = nav;
         self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// Narrows the books on screen to one shelf, or to all of them for `None`.
+    pub fn narrow(&mut self, shelf: Option<String>) {
+        self.shelf = shelf;
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// Ticks a book or takes its tick off. With `range`, as a Shift-click asks, every book
+    /// from the last one ticked to this one is ticked.
+    pub fn tick(&mut self, id: BookId, range: bool) {
+        let shown: Vec<BookId> = self.shown().iter().map(|b| b.id).collect();
+        let ends = self.anchor.filter(|_| range).and_then(|anchor| Some((shown.iter().position(|b| *b == anchor)?, shown.iter().position(|b| *b == id)?)));
+        match ends {
+            Some((a, b)) => self.selected.extend(&shown[a.min(b)..=a.max(b)]),
+            None if !self.selected.remove(&id) => drop(self.selected.insert(id)),
+            None => {}
+        }
+        self.anchor = Some(id);
     }
 }
 

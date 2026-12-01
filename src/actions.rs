@@ -141,6 +141,7 @@ fn set_status(s: &mut App, ids: &[BookId], status: Status) {
 fn shelve(s: &mut App, ids: &[BookId], shelf: &str) {
     let Some(lib) = &s.lib else { return };
     let result = rows(s, ids).iter().try_for_each(|row| lib.shelve(row, shelf));
+    s.selected.clear();
     report(s, result);
 }
 
@@ -258,7 +259,6 @@ pub fn fetch(s: &mut App, ids: Vec<BookId>) {
         return;
     }
     s.fetch = Some(Fetch::start(books, s.waker.clone(), s.demo));
-    s.screen = Screen::Fetch;
 }
 
 /// Writes every highlight and note to a Markdown file, book by book.

@@ -1,18 +1,20 @@
-//! Fetch metadata: look the chosen books up at Open Library and Google Books, show what was
-//! found beside what the library has, and write in the parts the reader ticks.
+//! Fetch metadata: look the chosen books up at Apple Books, Goodreads and Open Library, show
+//! what was found beside what the library has, and write in the parts the reader ticks.
 
 use crate::book::Meta;
 use crate::library::db::BookRow;
-use crate::state::{App, Screen, decode};
+use crate::state::{App, decode};
 use crate::theme::{self, Palette, RADIUS_COVER, face, italic, tabular};
 use crate::ui;
 use crate::views;
-use rune::{El, Key, KeyEvent, Pixels, Waker, col, el, row, text};
+use rune::{El, Key, KeyEvent, Pixels, ScrollSpec, Waker, col, el, row, text};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, channel};
 
+pub const APPLE_BOOKS: &str = "Apple Books";
+pub const GOODREADS: &str = "Goodreads";
 pub const OPEN_LIBRARY: &str = "Open Library";
-pub const GOOGLE_BOOKS: &str = "Google Books";
 
 /// What a source says about a book. An empty field is one it does not have.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -170,7 +172,6 @@ pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
 
 fn leave(s: &mut App) {
     s.fetch = None;
-    s.screen = Screen::Library;
     s.refresh();
 }
 
@@ -191,7 +192,7 @@ fn write(s: &App, job: &Job) -> Result<(), String> {
     Ok(())
 }
 
-/// Drops the job on screen and moves to the next; with none left, goes back to the library.
+/// Drops the job on screen and moves to the next; with none left, closes the dialog.
 fn next(s: &mut App) {
     let Some(fetch) = &mut s.fetch else { return };
     if fetch.at < fetch.jobs.len() {
@@ -220,45 +221,57 @@ fn apply(s: &mut App, all: bool) {
     }
 }
 
-pub fn view(s: &App) -> El {
+/// The dialog over the library: the books being looked up, and what was found for one of them.
+pub fn view(s: &App) -> Option<El> {
     let p = Palette::day();
-    let Some(fetch) = &s.fetch else { return el() };
-    let list = col().children(fetch.jobs.iter().enumerate().map(|(i, job)| {
-        let state = match &job.search {
-            Search::Searching => "searching…".to_string(),
-            Search::Failed(_) => "no answer".to_string(),
-            Search::Found(matches) if matches.is_empty() => "no match".to_string(),
-            Search::Found(matches) => views::plural(matches.len(), "match", "matches"),
-        };
-        ui::nav_row(format!("job-{}", job.book.id), &job.book.title, state, i == fetch.at, &p).on_press(move |s: &mut App| {
-            if let Some(fetch) = &mut s.fetch {
-                fetch.at = i;
-            }
-        })
-    }));
-    let sources = format!("{}. {OPEN_LIBRARY} and {GOOGLE_BOOKS}.", views::plural(fetch.jobs.len(), "book", "books"));
-    let side = col().key("jobs").w(300.0).h_full().px(12.0).pt(28.0).pb(24.0).gap(20.0).fill(p.plinth)
-        .child(col().px(8.0).gap(4.0).window_drag()
-            .child(text("Fetch metadata").font(face(15.0, 600.0, 20.0)).color(p.ink))
-            .child(text(sources).font(face(13.0, 400.0, 18.0)).color(p.label).w_full().wrap()))
-        .child(list);
-    let Some(job) = fetch.jobs.get(fetch.at) else { return row().w_full().h_full().child(side) };
-    row().key("fetch").w_full().h_full().fill(p.wall).child(side).child(detail(s, fetch, job, &p))
+    let fetch = s.fetch.as_ref()?;
+    let job = fetch.jobs.get(fetch.at)?;
+    let sources = format!("{}. {APPLE_BOOKS}, {GOODREADS} and {OPEN_LIBRARY}.", views::plural(fetch.jobs.len(), "book", "books"));
+    let heading = col().gap(4.0)
+        .child(text("Fetch metadata").font(face(15.0, 600.0, 20.0)).color(p.ink))
+        .child(text(sources).font(face(13.0, 400.0, 18.0)).color(p.label).w_full().wrap());
+    let card = if fetch.jobs.len() == 1 {
+        col().w(740.0).max_h(720.0).child(heading.px(40.0).pt(28.0)).child(detail(s, fetch, job, &p))
+    } else {
+        let list = col().children(fetch.jobs.iter().enumerate().map(|(i, job)| {
+            let state = match &job.search {
+                Search::Searching => "searching…".to_string(),
+                Search::Failed(_) => "no answer".to_string(),
+                Search::Found(matches) if matches.is_empty() => "no match".to_string(),
+                Search::Found(matches) => views::plural(matches.len(), "match", "matches"),
+            };
+            ui::nav_row(format!("job-{}", job.book.id), &job.book.title, state, i == fetch.at, &p).on_press(move |s: &mut App| {
+                if let Some(fetch) = &mut s.fetch {
+                    fetch.at = i;
+                }
+            })
+        }));
+        let side = col().key("jobs").w(300.0).h_full().px(12.0).pt(28.0).pb(24.0).gap(20.0).fill(p.plinth)
+            .child(heading.px(8.0))
+            .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+        row().w_full().max_w(1040.0).h(720.0).child(side).child(detail(s, fetch, job, &p).grow(1.0).min_w(0.0).h_full())
+    };
+    Some(ui::dialog(card.key("fetch").shrink().min_h(0.0).radius(10.0).fill(p.wall).clip_rounded(10.0), leave))
 }
 
 fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
     let found = job.shown();
-    let mut page = col().key("match").grow(1.0).min_w(0.0).h_full().px(40.0).pt(28.0).pb(24.0).gap(28.0);
+    let many = fetch.jobs.len() > 1;
+    let mut found_here = col().gap(28.0);
     if let Some(found) = found {
-        page = page.child(covers(s, job, found, p)).child(fields(job, found, p));
+        found_here = found_here.child(covers(s, job, found, p)).child(fields(job, found, p));
     } else {
         let words = match &job.search {
             Search::Searching => "Searching…".to_string(),
             Search::Failed(e) => format!("The search did not come back: {e}"),
             Search::Found(_) => "Nothing found for this book. Edit its title or author and try again.".to_string(),
         };
-        page = page.child(text(words).font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
+        found_here = found_here.child(text(words).font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
     }
+    // Beside the list of books the buttons keep to the foot of the dialog. A dialog for one
+    // book is as tall as what was found.
+    let found_here = found_here.scroll(ScrollSpec::default()).shrink().min_h(0.0);
+    let found_here = if many { found_here.grow(1.0) } else { found_here };
     let place = if job.count() > 0 { format!("Match {} of {}", job.pick + 1, job.count()) } else { String::new() };
     let mut counter = row().key("match-count").h(32.0).center_y().child(text(place).font(tabular(face(13.0, 400.0, 16.0))).color(p.label));
     if job.count() > 1 {
@@ -268,10 +281,12 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
     if found.is_some() {
         buttons = buttons.child(ui::button("apply", "Apply to this book", s).on_press(|s: &mut App| apply(s, false)));
     }
-    if fetch.jobs.len() > 1 && fetch.jobs.iter().any(|j| j.count() > 0) {
+    if many && fetch.jobs.iter().any(|j| j.count() > 0) {
         buttons = buttons.child(ui::primary("apply-all", format!("Apply to all {}", fetch.jobs.len())).on_press(|s: &mut App| apply(s, true)));
     }
-    page.child(row().grow(1.0).min_h(0.0).items_end().justify_between().child(counter).child(buttons))
+    col().key("match").min_h(0.0).px(40.0).pt(28.0).pb(24.0).gap(28.0)
+        .child(found_here)
+        .child(row().h(32.0).center_y().justify_between().child(counter).child(buttons))
 }
 
 /// The two covers to choose between: the one found, and the one the library has.
@@ -330,7 +345,8 @@ fn fields(job: &Job, found: &Match, p: &Palette) -> El {
     col().key("fields").child(head).children(rows)
 }
 
-/// Asks both sources about a book. One source's failure does not lose the other's answer.
+/// Asks each source about a book, all at the same time. A source that fails does not lose the
+/// answers of the others.
 fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).build().into();
     let get = |url: &str| -> Result<Vec<u8>, String> {
@@ -339,26 +355,56 @@ fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
     };
     let json = |url: &str| get(url).and_then(|body| serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()));
     let words = query(&format!("{title} {author}"));
-    let open = json(&format!("https://openlibrary.org/search.json?q={words}&lang=en&limit=2&fields=key,title,author_name,first_publish_year,subject,cover_i,editions,editions.title")).map(|found| {
-        open_library(&found).into_iter().map(|(mut m, work, cover)| {
+    let apple = || {
+        let found = json(&format!("https://itunes.apple.com/search?media=ebook&limit=8&term={words}"))?;
+        Ok(nearest(title, author, apple_books(&found)).into_iter().map(|(mut m, cover)| {
+            m.cover = cover.and_then(|url| get(&url).ok());
+            m
+        }).collect::<Vec<_>>())
+    };
+    let goodreads = || {
+        let found = json(&format!("https://www.goodreads.com/book/auto_complete?format=json&q={words}"))?;
+        Ok(nearest(title, author, goodreads(&found)).into_iter().map(|(mut m, (page, cover))| {
+            // The search answer cuts the description short. The page of the book has all of it.
+            let page = get(&format!("https://www.goodreads.com{page}")).map(|body| String::from_utf8_lossy(&body).into_owned()).unwrap_or_default();
+            (m.description, m.published) = goodreads_page(&page);
+            m.cover = cover.and_then(|url| get(&url).ok());
+            m
+        }).collect::<Vec<_>>())
+    };
+    let open = || {
+        let found = json(&format!("https://openlibrary.org/search.json?q={words}&lang=en&limit=5&fields=key,title,author_name,first_publish_year,subject,cover_i,editions,editions.title"))?;
+        Ok(nearest(title, author, open_library(&found)).into_iter().map(|(mut m, (work, cover))| {
             m.description = json(&format!("https://openlibrary.org{work}.json")).map(|w| description(&w)).unwrap_or_default();
             m.cover = cover.and_then(|id| get(&format!("https://covers.openlibrary.org/b/id/{id}-L.jpg")).ok());
             m
-        }).collect::<Vec<_>>()
+        }).collect::<Vec<_>>())
+    };
+    let answers: [Result<Vec<Match>, String>; 3] = std::thread::scope(|scope| {
+        let asked = (scope.spawn(apple), scope.spawn(goodreads), scope.spawn(open));
+        [asked.0.join(), asked.1.join(), asked.2.join()].map(|answer| answer.unwrap_or_else(|_| Err("the search stopped".into())))
     });
-    // Google refuses requests with no key once a shared daily allowance is spent; a key in
-    // RIBBON_GOOGLE_BOOKS_KEY gets the app its own.
-    let key = std::env::var("RIBBON_GOOGLE_BOOKS_KEY").map(|key| format!("&key={key}")).unwrap_or_default();
-    let google = json(&format!("https://www.googleapis.com/books/v1/volumes?q={words}&maxResults=2{key}")).map(|found| {
-        google_books(&found).into_iter().map(|(mut m, cover)| {
-            m.cover = cover.and_then(|url| get(&url.replace("http://", "https://")).ok());
-            m
-        }).collect::<Vec<_>>()
-    });
-    match (open, google) {
-        (Err(a), Err(b)) => Err(format!("{OPEN_LIBRARY}: {a}. {GOOGLE_BOOKS}: {b}")),
-        (open, google) => Ok(open.into_iter().chain(google).flatten().collect()),
+    if answers.iter().all(Result::is_err) {
+        let failures = [APPLE_BOOKS, GOODREADS, OPEN_LIBRARY].iter().zip(&answers).map(|(source, answer)| format!("{source}: {}", answer.as_ref().err().map_or("", String::as_str)));
+        return Err(failures.collect::<Vec<_>>().join(". "));
     }
+    Ok(answers.into_iter().flatten().flatten().collect())
+}
+
+/// The two matches nearest to the book that was asked for, nearest first. A source answers a
+/// search with other books too: those of the same author, or with one word of the title.
+fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, T)> {
+    let words = |text: &str| -> BTreeSet<String> { text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
+    let (asked, by) = (words(title), words(author));
+    let mut near: Vec<(usize, (Match, T))> = found.into_iter().filter_map(|(m, rest)| {
+        let (got, written) = (words(&m.title), words(&m.author));
+        // A subtitle makes one title longer than the other.
+        let titles = !got.is_empty() && (asked.is_subset(&got) || got.is_subset(&asked));
+        let authors = by.is_empty() || written.is_empty() || !by.is_disjoint(&written);
+        (titles && authors).then(|| (asked.symmetric_difference(&got).count(), (m, rest)))
+    }).collect();
+    near.sort_by_key(|(apart, _)| *apart);
+    near.into_iter().take(2).map(|(_, found)| found).collect()
 }
 
 /// Words for a query string: letters and digits, joined by `+`.
@@ -371,8 +417,65 @@ fn strings(value: &Value) -> Vec<String> {
     value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
 }
 
+/// Plain text from a description that can have markup in it.
+fn plain(words: &str) -> String {
+    crate::book::html::blocks(words).blocks.iter().map(|b| b.text.replace('\n', " ")).collect::<Vec<_>>().join(" ")
+}
+
+/// The matches in an Apple Books search answer, each with the address of its cover.
+fn apple_books(found: &Value) -> Vec<(Match, Option<String>)> {
+    found["results"].as_array().into_iter().flatten().map(|book| {
+        let mut tags = strings(&book["genres"]);
+        tags.retain(|genre| genre != "Books");
+        let m = Match {
+            source: APPLE_BOOKS,
+            title: book["trackName"].as_str().unwrap_or_default().to_string(),
+            author: book["artistName"].as_str().unwrap_or_default().to_string(),
+            published: book["releaseDate"].as_str().unwrap_or_default().chars().take(4).collect(),
+            tags,
+            description: plain(book["description"].as_str().unwrap_or_default()),
+            ..Match::default()
+        };
+        // The answer names a thumbnail. The same address with a larger size gives the full cover.
+        (m, book["artworkUrl100"].as_str().map(|url| url.replace("100x100bb", "600x900bb")))
+    }).collect()
+}
+
+/// The matches in a Goodreads search answer, each with the path of its page and the address
+/// of its cover.
+fn goodreads(found: &Value) -> Vec<(Match, (String, Option<String>))> {
+    found.as_array().into_iter().flatten().map(|book| {
+        let (full, bare) = (book["title"].as_str().unwrap_or_default(), book["bookTitleBare"].as_str().unwrap_or_default());
+        // "Barchester Towers (Chronicles of Barsetshire, #2)": the series follows the bare title.
+        let series = full.strip_prefix(bare).and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')).map(|series| series.split(", #").next().unwrap_or(series));
+        let m = Match {
+            source: GOODREADS,
+            title: bare.to_string(),
+            author: book["author"]["name"].as_str().unwrap_or_default().to_string(),
+            series: series.unwrap_or_default().to_string(),
+            ..Match::default()
+        };
+        // The address names a thumbnail's size between "._" and "_.". Without it the cover is whole.
+        let cover = book["imageUrl"].as_str().filter(|url| !url.contains("/nophoto/")).map(|url| match url.rsplit_once("._").and_then(|(head, tail)| Some((head, tail.rsplit_once("_.")?.1))) {
+            Some((head, extension)) => format!("{head}.{extension}"),
+            None => url.to_string(),
+        });
+        (m, (book["bookUrl"].as_str().unwrap_or_default().to_string(), cover))
+    }).collect()
+}
+
+/// The description and the year in the data that a Goodreads book page carries.
+fn goodreads_page(page: &str) -> (String, String) {
+    // The page describes its author too. The description of the book follows the full title.
+    let book = page.split_once("\"titleComplete\":").map_or("", |(_, after)| after);
+    let description = book.split_once("\"description\":").and_then(|(_, after)| serde_json::Deserializer::from_str(after).into_iter::<String>().next()?.ok());
+    let millis = page.split_once("\"publicationTime\":").and_then(|(_, after)| after.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse::<i64>().ok());
+    let year = millis.and_then(chrono::DateTime::from_timestamp_millis).map(|time| time.format("%Y").to_string());
+    (plain(&description.unwrap_or_default()), year.unwrap_or_default())
+}
+
 /// The matches in an Open Library search answer, each with its work's path and cover number.
-fn open_library(found: &Value) -> Vec<(Match, String, Option<u64>)> {
+fn open_library(found: &Value) -> Vec<(Match, (String, Option<u64>))> {
     found["docs"].as_array().into_iter().flatten().map(|doc| {
         let mut tags = strings(&doc["subject"]);
         // Open Library lists dozens of subjects; the short plain ones read as tags.
@@ -387,7 +490,7 @@ fn open_library(found: &Value) -> Vec<(Match, String, Option<u64>)> {
             tags,
             ..Match::default()
         };
-        (m, doc["key"].as_str().unwrap_or_default().to_string(), doc["cover_i"].as_u64())
+        (m, (doc["key"].as_str().unwrap_or_default().to_string(), doc["cover_i"].as_u64()))
     }).collect()
 }
 
@@ -397,23 +500,6 @@ fn description(work: &Value) -> String {
     crate::book::html::squash(&words.split("----------").next().unwrap_or_default().replace(['*', '_'], ""))
 }
 
-/// The matches in a Google Books search answer, each with the address of its cover.
-fn google_books(found: &Value) -> Vec<(Match, Option<String>)> {
-    found["items"].as_array().into_iter().flatten().map(|item| {
-        let info = &item["volumeInfo"];
-        let m = Match {
-            source: GOOGLE_BOOKS,
-            title: info["title"].as_str().unwrap_or_default().to_string(),
-            author: strings(&info["authors"]).join(", "),
-            published: info["publishedDate"].as_str().unwrap_or_default().chars().take(4).collect(),
-            tags: strings(&info["categories"]),
-            description: crate::book::html::squash(info["description"].as_str().unwrap_or_default()),
-            ..Match::default()
-        };
-        (m, info["imageLinks"]["thumbnail"].as_str().map(String::from))
-    }).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,7 +507,7 @@ mod tests {
     #[test]
     fn reads_an_open_library_answer() {
         let answer: Value = serde_json::from_str(r#"{"docs":[{"author_name":["Leo Tolstoy"],"cover_i":2560652,"first_publish_year":1876,"key":"/works/OL267096W","title":"Анна Каренина","editions":{"docs":[{"title":"Anna Karenina"}]},"subject":["Fiction","Adultery","nyt:paperback=2010","FICTION / Classics","Russia","Love stories","Drama"]}]}"#).unwrap();
-        let (m, work, cover) = open_library(&answer).remove(0);
+        let (m, (work, cover)) = open_library(&answer).remove(0);
         assert_eq!((m.title.as_str(), m.author.as_str(), m.published.as_str()), ("Anna Karenina", "Leo Tolstoy", "1876"));
         assert_eq!(m.tags, ["Fiction", "Adultery", "Russia", "Love stories"]);
         assert_eq!((work.as_str(), cover), ("/works/OL267096W", Some(2560652)));
@@ -430,12 +516,37 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_google_books_answer() {
-        let answer: Value = serde_json::from_str(r#"{"items":[{"volumeInfo":{"title":"Crime and Punishment","authors":["Fyodor Dostoyevsky"],"publishedDate":"2001-07-01","description":"A  student\nkills.","categories":["Fiction"],"imageLinks":{"thumbnail":"http://books.google.com/x?id=1"}}}]}"#).unwrap();
-        let (m, cover) = google_books(&answer).remove(0);
-        assert_eq!((m.title.as_str(), m.author.as_str(), m.published.as_str(), m.description.as_str()), ("Crime and Punishment", "Fyodor Dostoyevsky", "2001", "A student kills."));
-        assert_eq!(cover.as_deref(), Some("http://books.google.com/x?id=1"));
-        assert!(google_books(&serde_json::json!({"error": {"code": 429}})).is_empty());
+    fn reads_an_apple_books_answer() {
+        let answer = serde_json::json!({"results": [{"trackName": "Frugality", "artistName": "Dag Heward-Mills", "releaseDate": "2026-04-15T07:00:00Z", "genres": ["Christianity", "Books"], "description": "The <b>old</b> principle.<br />It works.", "artworkUrl100": "https://x.test/a.jpg/100x100bb.jpg"}]});
+        let (m, cover) = apple_books(&answer).remove(0);
+        assert_eq!((m.title.as_str(), m.author.as_str(), m.published.as_str(), m.description.as_str()), ("Frugality", "Dag Heward-Mills", "2026", "The old principle. It works."));
+        assert_eq!(m.tags, ["Christianity"]);
+        assert_eq!(cover.as_deref(), Some("https://x.test/a.jpg/600x900bb.jpg"));
+        assert!(apple_books(&serde_json::json!({"errorMessage": "no"})).is_empty());
+    }
+
+    #[test]
+    fn reads_a_goodreads_answer_and_page() {
+        let answer = serde_json::json!([
+            {"title": "Barchester Towers (Chronicles of Barsetshire, #2)", "bookTitleBare": "Barchester Towers", "author": {"name": "Anthony Trollope"}, "bookUrl": "/book/show/125321", "imageUrl": "https://i.test/books/1l/125321._SY75_.jpg"},
+            {"title": "Frugality", "bookTitleBare": "Frugality", "author": {"name": "Dag Heward-Mills"}, "bookUrl": "/book/show/33891784", "imageUrl": "https://i.test/nophoto/book/111x148._SX50_.png"},
+        ]);
+        let found = goodreads(&answer);
+        assert_eq!((found[0].0.title.as_str(), found[0].0.series.as_str()), ("Barchester Towers", "Chronicles of Barsetshire"));
+        assert_eq!(found[0].1, ("/book/show/125321".to_string(), Some("https://i.test/books/1l/125321.jpg".to_string())));
+        assert_eq!((found[1].0.series.as_str(), &found[1].1.1), ("", &None));
+        let page = r#"{"Contributor:1":{"name":"A","description":"The author."},"Book:2":{"title":"Frugality","titleComplete":"Frugality","description":"An \"old\" principle.\u003cbr /\u003eIt works.","details":{"publicationTime":852105600000}}}"#;
+        assert_eq!(goodreads_page(page), ("An \"old\" principle. It works.".to_string(), "1997".to_string()));
+        assert_eq!(goodreads_page("<html>Sign in</html>"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn keeps_the_matches_nearest_to_the_book() {
+        let book = |title: &str, author: &str| (Match { title: title.into(), author: author.into(), ..Match::default() }, ());
+        let found = vec![book("Core Concepts of Shepherding", "Dag Heward-Mills"), book("The Art of Shepherding: A Manual", "Dag Heward-Mills"), book("The Art of Shepherding", "Unknown Author"), book("The Art Of Shepherding", "Dag Heward-Mills")];
+        let near: Vec<String> = nearest("The Art of Shepherding", "Dag Heward-Mills", found).into_iter().map(|(m, ())| m.title).collect();
+        assert_eq!(near, ["The Art Of Shepherding", "The Art of Shepherding: A Manual"]);
+        assert_eq!(nearest("Moby-Dick; or, The Whale", "", vec![book("Moby Dick", "Herman Melville")]).len(), 1);
     }
 
     #[test]

@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 pub const DB_NAME: &str = "library.db";
 
+/// The revision of the rules that find a cover in a book file. A library that older rules read
+/// has its books without a cover read again.
+const COVER_RULES: &str = "2";
+
 pub struct Library {
     pub root: PathBuf,
     pub db: Db,
@@ -112,7 +116,22 @@ impl Library {
                 self.record(&file, format, &parsed, now)?;
             }
         }
-        Ok(())
+        self.find_covers(&books)
+    }
+
+    /// Looks again in the files of the books that have no cover, once for each revision of the
+    /// rules that find one.
+    fn find_covers(&self, books: &[BookRow]) -> Result<(), String> {
+        if self.db.setting("cover-rules").as_deref() == Some(COVER_RULES) {
+            return Ok(());
+        }
+        for book in books.iter().filter(|b| !b.has_cover) {
+            let cover = book::open(&self.path_of(book)).ok().and_then(|parsed| thumbnail(parsed.cover.as_deref()?));
+            if let Some(cover) = cover {
+                self.db.set_cover(book.id, &cover).map_err(|e| e.to_string())?;
+            }
+        }
+        self.db.set_setting("cover-rules", COVER_RULES).map_err(|e| e.to_string())
     }
 
     /// Book files in the library folder and one level down.

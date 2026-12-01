@@ -49,7 +49,7 @@ The search field accepts words and `field:value` terms.
 
 ## Metadata
 
-**Fetch metadata** asks Open Library and Google Books. Google refuses requests that have no key when its shared daily quota is empty. Put your key in the `RIBBON_GOOGLE_BOOKS_KEY` environment variable to prevent this.
+**Fetch metadata** asks Apple Books, Goodreads and Open Library. Goodreads has no interface for programs. Ribbon reads the data that the Goodreads website uses, and a change to the website can stop this source.
 
 ## Check the screens against the design
 

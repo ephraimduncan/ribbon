@@ -17,7 +17,7 @@ highlights 1440x900 03
 reader 1440x900 04
 reader-scroll 1440x900 05
 reader-night 1440x900 06
-fetch 1040x720 07
+fetch 1440x900 07 inside=fetch
 first-run 1040x720 08
 empty 1440x900 09
 states 1440x994 10 only=302-0
