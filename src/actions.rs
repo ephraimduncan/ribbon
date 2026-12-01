@@ -48,23 +48,24 @@ fn rows(s: &App, ids: &[BookId]) -> Vec<BookRow> {
 /// The menu on a book: what a right-click offers, for that book or for all the ticked ones.
 pub fn book_menu(s: &mut App, ids: Vec<BookId>, press: PointerPress, tx: &mut Tx) {
     let one = ids.len() == 1;
-    let mut menu = PopupMenu::new();
-    if one {
-        menu = menu.item(PopupItem::new("open", "Open")).separator();
-    }
+    // The menu opens with its first item below the pointer, where a slow click picks it. So
+    // the first item changes nothing: for many books it only says how many.
+    let first = if one { PopupItem::new("open", "Open") } else { PopupItem::new("count", format!("{} books", ids.len())).enabled(false) };
     let mut shelves = PopupMenu::new().item(PopupItem::new("shelf:", "No shelf"));
     for shelf in &s.data.shelves {
         shelves = shelves.item(PopupItem::new(format!("shelf:{shelf}"), shelf.clone()));
     }
-    let menu = menu
-        .item(PopupItem::new("want", "Want to read"))
-        .item(PopupItem::new("finished", "Finished"))
-        .item(PopupItem::new("unread", "Not started"))
+    let menu = PopupMenu::new()
+        .item(first)
         .separator()
         .item(PopupItem::new("fetch", "Fetch metadata"))
         .item(PopupItem::new("edit", "Edit…"))
         .submenu("Move to shelf", shelves.separator().item(PopupItem::new("new-shelf", "New shelf…")))
         .item(PopupItem::new("reveal", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" }).enabled(one))
+        .separator()
+        .item(PopupItem::new("want", "Want to read"))
+        .item(PopupItem::new("finished", "Finished"))
+        .item(PopupItem::new("unread", "Not started"))
         .separator()
         .item(PopupItem::new("remove", "Remove…"));
     tx.popup_menu(menu, press, move |s: &mut App, picked, tx| {

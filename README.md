@@ -67,6 +67,15 @@ To open your own file in a scene:
 RIBBON_BOOK=book.epub RIBBON_AT="Chapter 2" cargo run -- --scene book --snap book.png
 ```
 
+To see what the reader makes of each book in a folder, use a debug build:
+
+```sh
+cargo run -- --survey ~/Books/Ribbon
+cargo run -- --survey ~/Books/Ribbon --dump "Moby"
+```
+
+The first command prints one line of counts for each book: the headings, the quotations, the pictures and the joined words. The second command also prints each block of the books that have `Moby` in their file names.
+
 ## Files from other projects
 
 - `assets/fonts`: Literata, Newsreader and Inter, with their SIL Open Font License texts.

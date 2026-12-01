@@ -342,6 +342,12 @@ impl App {
         self.anchor = None;
     }
 
+    /// Ticks every book on screen, or takes every tick off.
+    pub fn tick_all(&mut self, on: bool) {
+        self.selected = if on { self.shown().iter().map(|b| b.id).collect() } else { BTreeSet::new() };
+        self.anchor = None;
+    }
+
     /// Narrows the books on screen to one shelf, or to all of them for `None`.
     pub fn narrow(&mut self, shelf: Option<String>) {
         self.shelf = shelf;

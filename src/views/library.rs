@@ -269,8 +269,10 @@ fn table(s: &App, p: &Palette) -> El {
             None => cell.grow(1.0).min_w(0.0),
         }
     };
+    let all = !books.is_empty() && books.iter().all(|b| s.selected.contains(&b.id));
+    let tick_all = row().key("check-all").role("checkbox").label("Select all").checked(all).w(28.0).h(30.0).center_y().child(ui::checkbox(all)).on_press(move |s: &mut App| s.tick_all(!all));
     let mut header = row().key("header").h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .child(el().w(28.0))
+        .child(tick_all)
         .child(head("head-title", "Title", Some(280.0), SortBy::Title))
         .child(head("head-author", "Author", Some(170.0), SortBy::Author))
         .child(head("head-series", "Series", Some(170.0), SortBy::Series))

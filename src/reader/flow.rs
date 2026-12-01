@@ -258,7 +258,22 @@ impl Flow {
             };
             out.push(laid);
         }
+        // Where paragraphs follow each other with no space, a quotation and its source still
+        // stand apart from the text before and after them. Small text has that space already.
+        let quoted = |i: usize| blocks[i].kind == Kind::Quote || (i > 0 && blocks[i].align == Align::End && blocks[i - 1].kind == Kind::Quote);
+        for i in 0..blocks.len().saturating_sub(1) {
+            let text = |laid: &Laid| matches!(laid.shape, Shape::Text { .. });
+            if self.indented && text(&out[i]) && text(&out[i + 1]) && !out[i].small && quoted(i) != quoted(i + 1) {
+                out[i].height += self.space();
+            }
+        }
         out
+    }
+
+    /// The space that sets one block apart from the next. Pages keep every block on the grid
+    /// of lines. A scroll has no grid to keep, and a smaller space reads better there.
+    fn space(&self) -> f32 {
+        if self.ty.page > 0.0 { self.ty.line } else { (self.ty.line * 0.6).round() }
     }
 
     fn opening(&mut self, text: &str) -> Laid {
@@ -329,10 +344,7 @@ impl Flow {
         laid.indent = indent;
         laid.align = if heading { Align::Start } else { block.align };
         laid.small = small;
-        // Pages keep every block on the grid of lines; a scroll has no grid to keep, and a
-        // smaller space reads better there.
-        let space = if ty.page > 0.0 { grid } else { (grid * 0.6).round() };
-        let apart = if !self.indented && block.paragraph && !heading { space } else { 0.0 };
+        let apart = if !self.indented && block.paragraph && !heading { self.space() } else { 0.0 };
         // A caption's lines are tighter than the text's, so it ends on the text's grid with a line of air.
         laid.height = if small { (lines.len() as f32 * ty.line / grid).ceil() * grid + grid } else { lines.len() as f32 * ty.line + if heading { ty.line } else { apart } };
         laid.shape = shape;

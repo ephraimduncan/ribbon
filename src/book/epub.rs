@@ -24,13 +24,17 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut placed: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
-    book.indented = html::indents(&css);
+    let mut read = Vec::new();
     for path in &package.spine {
         let Some(source) = text(&mut zip, path) else { continue };
         // A document may carry rules of its own beside the book's style sheets.
         let own = html::embedded(&source);
-        book.indented |= html::indents(&own);
-        let parsed = html::blocks_with(&source, &html::Styles::parse(&format!("{css}\n{own}")), |name| name);
+        read.push((path, html::read_with(&source, &html::Styles::parse(&format!("{css}\n{own}")), |name| name)));
+    }
+    let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
+    book.indented = usual.indented;
+    for (path, mut parsed) in read {
+        parsed.settle(&usual);
         placed.insert(path.clone(), (book.chapters.len(), parsed.anchors));
         if !parsed.blocks.is_empty() {
             book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });

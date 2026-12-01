@@ -17,6 +17,13 @@ use rune::{AppSpec, Chrome};
 use state::App;
 
 fn main() {
+    #[cfg(debug_assertions)]
+    {
+        let after = |flag: &str| std::env::args().skip_while(|arg| arg != flag).nth(1);
+        if let Some(folder) = after("--survey") {
+            return demo::survey(std::path::Path::new(&folder), after("--dump").as_deref());
+        }
+    }
     let spec = AppSpec::<App> {
         min_size: Some((960.0, 600.0)),
         #[cfg(debug_assertions)]

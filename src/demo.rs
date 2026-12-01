@@ -7,7 +7,56 @@ use crate::library::Library;
 use crate::library::db::{Bookmark, Highlight, Place, Reading, Status};
 use crate::reader::{Bar, Layout, Panel, Paper, Picked, Reader, Step};
 use crate::state::{App, Nav, Screen};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Reads each book file in a folder and one level down, and prints what the reader makes of
+/// it: a line of counts for each book, with tabs between them. `dump` also prints the blocks
+/// of the books that have that text in their file names.
+pub fn survey(folder: &Path, dump: Option<&str>) {
+    let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let mut files: Vec<PathBuf> = list(folder).into_iter().flat_map(|p| if p.is_dir() { list(&p) } else { vec![p] }).filter(|p| crate::book::format_of(p).is_some()).collect();
+    files.sort();
+    println!("file\tchapters\tblocks\twords\tindented\tpictures\theadings\tquotes\tsmall\tcentre\tright\tbold\tlists\t.A\taA\ta1A");
+    for file in files {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let book = match crate::book::open(&file) {
+            Ok(book) => book,
+            Err(e) => {
+                println!("{name}\tERROR {e}");
+                continue;
+            }
+        };
+        let blocks: Vec<&html::Block> = book.chapters.iter().flat_map(|c| &c.blocks).collect();
+        let count = |test: &dyn Fn(&html::Block) -> bool| blocks.iter().filter(|b| test(b)).count();
+        let bold = |b: &html::Block| b.kind == html::Kind::Para && b.marks.len() == 1 && b.marks[0].bold && b.marks[0].range == (0..b.text.len());
+        // Letters that run together where the file lost a space: "end.Next", "theLord", "word12Next".
+        let joined = |test: fn(char, char, char) -> bool| blocks.iter().map(|b| b.text.chars().collect::<Vec<_>>().windows(3).filter(|w| test(w[0], w[1], w[2])).count()).sum::<usize>();
+        println!(
+            "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            book.chapters.len(),
+            blocks.len(),
+            book.words(),
+            book.indented,
+            count(&|b| b.kind == html::Kind::Image),
+            count(&|b| matches!(b.kind, html::Kind::Heading(_))),
+            count(&|b| b.kind == html::Kind::Quote),
+            count(&|b| b.small),
+            count(&|b| b.align == html::Align::Center),
+            count(&|b| b.align == html::Align::End),
+            count(&bold),
+            count(&|b| b.text.starts_with("• ")),
+            joined(|a, b, c| a.is_lowercase() && matches!(b, '.' | '!' | '?') && c.is_uppercase()),
+            joined(|a, b, c| a.is_lowercase() && b.is_lowercase() && c.is_uppercase()),
+            joined(|a, b, c| a.is_alphabetic() && b.is_ascii_digit() && c.is_uppercase()),
+        );
+        if dump.is_some_and(|text| name.contains(text)) {
+            for (chapter, block) in book.chapters.iter().enumerate().flat_map(|(i, c)| c.blocks.iter().map(move |b| (i, b))) {
+                let marks: String = block.marks.iter().map(|m| format!(" {}{}{}..{}", if m.bold { "b" } else { "" }, if m.italic { "i" } else { "" }, m.range.start, m.range.end)).collect();
+                println!("  {chapter} {:?} {:?}{}{}{marks} | {}", block.kind, block.align, if block.small { " small" } else { "" }, if block.paragraph { " p" } else { "" }, block.text.chars().take(150).collect::<String>().replace('\n', "⏎"));
+            }
+        }
+    }
+}
 
 const DAY: i64 = 86_400;
 /// Noon on 14 March 2026.
