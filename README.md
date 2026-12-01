@@ -1,0 +1,74 @@
+# Ribbon
+
+Ribbon is a desktop ebook reader for macOS, Windows and Linux. It uses Rust and [Rune](https://github.com/anomalyco/rune).
+
+## Run it
+
+```sh
+cargo run
+```
+
+The first run asks where to put the library. The default is `~/Books/Ribbon`.
+
+## The library is a folder
+
+- Ribbon puts a copy of each book that you open in the library folder. The original file stays where it was.
+- A shelf is a subfolder. You can make a shelf in Ribbon or in the file manager.
+- `library.db` holds the highlights, the notes, the reading positions and the metadata.
+- Ribbon reads EPUB, MOBI, AZW3 and FB2 files. It cannot open a file that has DRM.
+
+## Search
+
+The search field accepts words and `field:value` terms.
+
+| Term | Result |
+| --- | --- |
+| `eliot` | Books with this word in the title, the author, the series, the tags or a custom column |
+| `author:eliot tag:sea` | Books that agree with the two terms |
+| `author:"george eliot"` | A value with a space |
+| `title:=Walden` | The full field, not a part of it |
+| `rating:>=4` | A comparison: `<`, `<=`, `>`, `>=` or `=` |
+| `is:unread`, `is:reading`, `is:want`, `is:finished` | The status of the book |
+| `added:month` | Books added in this period: `today`, `week`, `month`, `year` or a number of days such as `30d` |
+| `-tag:poetry`, `not tag:poetry` | Books that do not agree with the term |
+| `author:tolstoy or author:gogol` | Books that agree with one of the two sides |
+| `source:gutenberg` | The name of a custom column in lower case, with `-` for each space |
+
+**Save search** keeps the query in the sidebar.
+
+## Keys in the reader
+
+| Key | Action |
+| --- | --- |
+| Right, Page Down, Space | Next page |
+| Left, Page Up, Shift-Space | Previous page |
+| Space (auto-scroll layout) | Start or stop the scroll |
+| Cmd-Z | Remove the last highlight |
+| Cmd-F | Search in the book |
+| Escape | Close the open panel, then go back to the library |
+
+## Metadata
+
+**Fetch metadata** asks Open Library and Google Books. Google refuses requests that have no key when its shared daily quota is empty. Put your key in the `RIBBON_GOOGLE_BOOKS_KEY` environment variable to prevent this.
+
+## Check the screens against the design
+
+A debug build draws each screen without a window. `design/boards.json` holds the ten boards of the design file as Paper gives them: the rectangle, the text and the computed styles of each node.
+
+```sh
+scripts/check_screens.sh
+```
+
+The script puts a PNG and an element tree for each scene in `target/screens`. Then `scripts/check_board.py` compares each tree with its board.
+
+To open your own file in a scene:
+
+```sh
+RIBBON_BOOK=book.epub RIBBON_AT="Chapter 2" cargo run -- --scene book --snap book.png
+```
+
+## Files from other projects
+
+- `assets/fonts`: Literata, Newsreader and Inter, with their SIL Open Font License texts.
+- `fixtures/moby-dick.html`: the first chapters of Moby-Dick from the Standard Ebooks edition (CC0).
+- `fixtures/covers`: cover thumbnails from Standard Ebooks (CC0).

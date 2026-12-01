@@ -253,7 +253,8 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let (body, sheets) = raw.split_at(flow.unwrap_or(raw.len()).min(raw.len()));
     let decode = |bytes: &[u8]| if file.utf8 { String::from_utf8_lossy(bytes).into_owned() } else { encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned() };
     let text = decode(body);
-    let styles = html::Styles::parse(&decode(sheets));
+    let css = decode(sheets);
+    let styles = html::Styles::parse(&css);
     let first = |kind: u32| file.exth(kind).next().unwrap_or_default();
     let meta = Meta {
         title: Some(first(EXTH_TITLE)).filter(|t| !t.is_empty()).unwrap_or_else(|| file.name.clone()),
@@ -265,7 +266,8 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         ..Meta::default()
     };
     let cover = file.exth.iter().find(|(kind, _)| *kind == EXTH_COVER).and_then(|(_, value)| be32(value, 0)).and_then(|at| file.record(file.first_image.checked_add(at)?));
-    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), ..Book::default() };
+    // An old file has no style sheet and indents its paragraphs, as Mobipocket did.
+    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), indented: !kf8 || html::indents(&css), ..Book::default() };
 
     // Where each block starts in the text, with its chapter.
     let mut placed: Vec<(usize, usize)> = Vec::new();

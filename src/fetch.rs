@@ -339,7 +339,7 @@ fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
     };
     let json = |url: &str| get(url).and_then(|body| serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()));
     let words = query(&format!("{title} {author}"));
-    let open = json(&format!("https://openlibrary.org/search.json?q={words}&lang=en&limit=2&fields=key,title,author_name,first_publish_year,subject,cover_i")).map(|found| {
+    let open = json(&format!("https://openlibrary.org/search.json?q={words}&lang=en&limit=2&fields=key,title,author_name,first_publish_year,subject,cover_i,editions,editions.title")).map(|found| {
         open_library(&found).into_iter().map(|(mut m, work, cover)| {
             m.description = json(&format!("https://openlibrary.org{work}.json")).map(|w| description(&w)).unwrap_or_default();
             m.cover = cover.and_then(|id| get(&format!("https://covers.openlibrary.org/b/id/{id}-L.jpg")).ok());
@@ -380,7 +380,8 @@ fn open_library(found: &Value) -> Vec<(Match, String, Option<u64>)> {
         tags.truncate(4);
         let m = Match {
             source: OPEN_LIBRARY,
-            title: doc["title"].as_str().unwrap_or_default().to_string(),
+            // A work is filed under its first title; the edition in the asked language has the one to show.
+            title: doc["editions"]["docs"][0]["title"].as_str().or(doc["title"].as_str()).unwrap_or_default().to_string(),
             author: strings(&doc["author_name"]).join(", "),
             published: doc["first_publish_year"].as_u64().map(|y| y.to_string()).unwrap_or_default(),
             tags,
@@ -393,7 +394,7 @@ fn open_library(found: &Value) -> Vec<(Match, String, Option<u64>)> {
 /// A work's description, which Open Library gives as a string or as an object holding one.
 fn description(work: &Value) -> String {
     let words = work["description"].as_str().or_else(|| work["description"]["value"].as_str()).unwrap_or_default();
-    crate::book::html::squash(words.split("----------").next().unwrap_or_default())
+    crate::book::html::squash(&words.split("----------").next().unwrap_or_default().replace(['*', '_'], ""))
 }
 
 /// The matches in a Google Books search answer, each with the address of its cover.
@@ -419,12 +420,12 @@ mod tests {
 
     #[test]
     fn reads_an_open_library_answer() {
-        let answer: Value = serde_json::from_str(r#"{"docs":[{"author_name":["Leo Tolstoy"],"cover_i":2560652,"first_publish_year":1876,"key":"/works/OL267096W","title":"Anna Karenina","subject":["Fiction","Adultery","nyt:paperback=2010","FICTION / Classics","Russia","Love stories","Drama"]}]}"#).unwrap();
+        let answer: Value = serde_json::from_str(r#"{"docs":[{"author_name":["Leo Tolstoy"],"cover_i":2560652,"first_publish_year":1876,"key":"/works/OL267096W","title":"Анна Каренина","editions":{"docs":[{"title":"Anna Karenina"}]},"subject":["Fiction","Adultery","nyt:paperback=2010","FICTION / Classics","Russia","Love stories","Drama"]}]}"#).unwrap();
         let (m, work, cover) = open_library(&answer).remove(0);
         assert_eq!((m.title.as_str(), m.author.as_str(), m.published.as_str()), ("Anna Karenina", "Leo Tolstoy", "1876"));
         assert_eq!(m.tags, ["Fiction", "Adultery", "Russia", "Love stories"]);
         assert_eq!((work.as_str(), cover), ("/works/OL267096W", Some(2560652)));
-        assert_eq!(description(&serde_json::json!({"description": {"type": "/type/text", "value": "A married woman.\n----------\nSee also"}})), "A married woman.");
+        assert_eq!(description(&serde_json::json!({"description": {"type": "/type/text", "value": "*A married* woman.\n----------\nSee also"}})), "A married woman.");
         assert_eq!(description(&serde_json::json!({"description": "Plain."})), "Plain.");
     }
 

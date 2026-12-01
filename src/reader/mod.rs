@@ -235,7 +235,7 @@ impl Reader {
         let mut reader = Reader {
             highlights: lib.db.highlights(Some(row.id)).unwrap_or_default(),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
-            flow: RefCell::new(Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 0.0 }, &book)),
+            flow: RefCell::new(Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 0.0, tallest: 720.0 }, &book)),
             row,
             book,
             look,
@@ -293,8 +293,8 @@ impl Reader {
 
     fn ty(&self) -> Type {
         let spread = self.spread();
-        let page = if self.look.pages() { spread.height } else { 0.0 };
-        Type { family: self.family(self.look.font), size: self.look.size, line: self.look.line(), column: spread.column, justify: self.look.justify, page }
+        let (page, tallest) = if self.look.pages() { (spread.height, spread.height) } else { (0.0, (self.window.get().1 - BAR_HEIGHT - PROGRESS - 2.0 * self.look.line()).max(200.0)) };
+        Type { family: self.family(self.look.font), size: self.look.size, line: self.look.line(), column: spread.column, justify: self.look.justify, page, tallest }
     }
 
     /// Lays the book out again when the type or the column has changed.

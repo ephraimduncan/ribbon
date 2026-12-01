@@ -13,7 +13,7 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Screen::Reader => reader(s, event, tx),
         Screen::Library => library(s, event, tx),
         Screen::Fetch => crate::fetch::on_key(s, event),
-        Screen::FirstRun => false,
+        Screen::FirstRun | Screen::States => false,
     }
 }
 

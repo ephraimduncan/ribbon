@@ -141,10 +141,6 @@ impl Db {
         Db::prepare(Connection::open(path)?)
     }
 
-    pub fn memory() -> Result<Db> {
-        Db::prepare(Connection::open_in_memory()?)
-    }
-
     fn prepare(conn: Connection) -> Result<Db> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;

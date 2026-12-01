@@ -147,9 +147,14 @@ pub fn floating_bar(key: &'static str) -> El {
 }
 
 pub fn bar_item(key: &'static str, title: &str) -> El {
+    marked_bar_item(key, None, title)
+}
+
+/// A bar item with a small mark before its title, as Highlight has a swatch of its colour.
+pub fn marked_bar_item(key: &'static str, mark: Option<El>, title: &str) -> El {
     let p = Palette::day();
     let e = row().key(key).role("button").h(28.0).px(10.0).gap(7.0).center_y().radius(5.0).hover_fill(theme::rgb(0x3A3A3A));
-    pressable(e).focus_ring(2.0, -2.0, p.wall).child(label(title, &p).color(p.wall))
+    pressable(e).focus_ring(2.0, -2.0, p.wall).children(mark).child(label(title, &p).color(p.wall))
 }
 
 /// A sheet over the window for a question that needs an answer.

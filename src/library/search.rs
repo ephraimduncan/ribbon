@@ -62,10 +62,6 @@ impl Query {
         Query { any }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.any.is_empty()
-    }
-
     pub fn matches(&self, book: &BookRow, cx: &Context) -> bool {
         self.any.is_empty() || self.any.iter().any(|terms| terms.iter().all(|t| t.matches(book, cx) != t.negate))
     }

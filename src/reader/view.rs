@@ -3,6 +3,7 @@
 use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, numbered, parse_key};
+use crate::book::html::Align as Side;
 use crate::library::Library;
 use crate::library::db::Place;
 use crate::state::{App, Screen};
@@ -248,7 +249,7 @@ fn floating(r: &Reader, p: &Palette, chapter: usize, line_top: impl Fn(usize, us
     if let Some(draft) = &r.note {
         let mark = r.highlights.iter().find(|h| h.id == draft.highlight)?;
         let y = (mark.start.chapter == chapter).then(|| line_top(mark.end.block, mark.end.offset)).flatten()?;
-        return Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(note_field(draft, p)));
+        return Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(note_field(draft)));
     }
     let picked = r.picked.as_ref().filter(|picked| picked.end.chapter == chapter)?;
     let y = line_top(picked.end.block, picked.end.offset.saturating_sub(1))?;
@@ -257,8 +258,10 @@ fn floating(r: &Reader, p: &Palette, chapter: usize, line_top: impl Fn(usize, us
 
 fn selection_menu() -> El {
     let swatch = el().size(9.0, 9.0).radius(2.0).fill(theme::mark());
-    let highlight = ui::bar_item("menu-highlight", "Highlight").child(swatch.paint_order(-1)).on_press_tx(|s: &mut App, tx: &mut Tx| {
-        act(s, |r, lib, now| drop(r.highlight(lib, now)));
+    let highlight = ui::marked_bar_item("menu-highlight", Some(swatch), "Highlight").on_press_tx(|s: &mut App, tx: &mut Tx| {
+        act(s, |r, lib, now| {
+            r.highlight(lib, now);
+        });
         tx.clear_text_selection();
     });
     ui::floating_bar("selection-menu").keeps_text_selection()
@@ -296,7 +299,7 @@ fn look_up(words: &str, tx: &mut Tx) {
     }
 }
 
-fn note_field(draft: &NoteDraft, p: &Palette) -> El {
+fn note_field(draft: &NoteDraft) -> El {
     let day = Palette::day();
     let input = rune::text_input(&draft.edit, face(13.0, 400.0, 16.0)).key("note").label("Note").placeholder("Write a note", day.label).color(day.ink)
         .w(280.0).single_line()
@@ -314,7 +317,6 @@ fn note_field(draft: &NoteDraft, p: &Palette) -> El {
                 tx.live_only();
             }
         });
-    let _ = p;
     theme::floating().into_iter().fold(panel, El::box_shadow).box_shadow(theme::ring(1.0, rune::oklcha(0.0, 0.0, 0.0, 0.07)))
 }
 
@@ -326,14 +328,16 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
         Shape::Gap => el().w(width).h(laid.height),
         Shape::Picture { name, width: w, height: h } => {
             let opened = name.clone();
-            let picture = el().role("button").label("Open the picture").size(*w, *h).fill(p.plinth).pixels_fit(&r.picture(name, *w), SurfaceFit::Fill)
+            // On a dark page a picture at full strength glares, so it is drawn a little back.
+            let picture = el().role("button").label("Open the picture").size(*w, *h).pixels_fit(&r.picture(name, *w), SurfaceFit::Fill).clip_rounded(theme::RADIUS_COVER)
+                .opacity(if p.dark { 0.88 } else { 1.0 })
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut App| {
                     if let Some(r) = &mut s.reader {
                         r.zoomed = Some(opened.clone());
                     }
                 });
-            row().key(key).w(width).h(laid.height).pb(ty.line).center().child(picture)
+            row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
         Shape::Opening { label, title } => {
             let mut head = col().key(key).w(width).h(laid.height);
@@ -357,13 +361,14 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             });
             let rules = laid.links.iter().filter(|_| !heading).map(|(range, _)| Span::new(range.start, range.end).underline(p.leader));
             let inset = if quote { ty.indent() } else { 0.0 };
-            let mut words = rich(laid.display.clone(), spans.chain(rules).collect()).key(key).font(if heading { ty.heading() } else { ty.body() }).color(p.ink)
+            let mut words = rich(laid.display.clone(), spans.chain(rules).collect()).key(key).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
                 .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
-            if laid.center {
-                words = words.align(Align::Center);
-            } else if ty.justify && !heading {
-                words = words.justify();
-            }
+            words = match laid.align {
+                Side::Center => words.align(Align::Center),
+                Side::End => words.align(Align::End),
+                Side::Start if ty.justify && !heading => words.justify(),
+                Side::Start => words,
+            };
             // A link is underlined where it rests, except in a heading, which links back to the contents.
             for (range, target) in &laid.links {
                 words = words.link(Link::new(range.clone(), target.clone()).hover(LinkPaint::new().underline(p.ink)));
@@ -446,14 +451,14 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
     if r.panel.is_some() {
         body = body.child(side_panel(r, p));
     }
-    // Where the paged layout has page numbers, the scroll has how far the reader has come.
+    // Where the paged layout has running heads, the scroll says how far the reader has come.
+    // The toolbar covers this band while it shows.
     let (through, left) = r.standing();
-    let figures = tabular(face(12.0, 400.0, 16.0));
-    let foot = row().key("standing").h(40.0).px(r.spread().margin).justify_between().center_y()
-        .child(text(through).font(figures).color(p.label))
-        .child(text(left).font(figures).color(p.label));
-    let main = col().grow(1.0).min_w(0.0).min_h(0.0).child(sheet).child(foot);
-    col().w_full().h_full().pt(BAR_HEIGHT).child(body.child(main)).child(progress)
+    let side = if r.panel.is_some() { SIDE } else { 0.0 };
+    let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.spread().margin).pr(r.spread().margin).justify_between().center_y()
+        .child(running_head(through, p))
+        .child(running_head(left, p));
+    col().w_full().h_full().child(head).child(body.child(sheet)).child(progress)
 }
 
 /// A row of the scroll layout: one block, centred, with its notes in the margin.
@@ -465,7 +470,8 @@ fn scroll_row(s: &App, i: usize) -> El {
     let Some(laid) = column.blocks.get(index) else { return el() };
     let line = r.look.line();
     let width = r.flow.borrow().ty.column;
-    let mut cell = el().w(width).child(block(r, &p, chapter, index, laid, "text".into()));
+    // The block's height holds the air under a paragraph or a caption, which the text alone does not.
+    let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
         for mark in r.highlights.iter().filter(|h| !h.note.is_empty() && h.start.chapter == chapter && h.start.block == index) {
@@ -601,7 +607,6 @@ fn marked(r: &Reader, p: &Palette) -> El {
 }
 
 fn found(r: &Reader, p: &Palette) -> El {
-    let day = Palette::day();
     let input = rune::text_input(&r.find, face(13.0, 400.0, 16.0)).key("find").label("Search in this book").placeholder("Search in this book", p.label).color(p.ink)
         .grow(1.0).min_w(0.0).single_line().autofocus()
         .on_edit(|s: &mut App| match &mut s.reader {
@@ -614,7 +619,6 @@ fn found(r: &Reader, p: &Palette) -> El {
             }
         });
     let field = row().h(32.0).mx(8.0).pl(34.0).pr(10.0).center_y().radius(RADIUS_CONTROL).box_shadow(theme::inner_edge(p.field_edge())).child(input).child(ui::search_icon(p.label).absolute(10.0, 8.0));
-    let _ = day;
     let count = match (r.found.len(), r.find.text.trim().is_empty()) {
         (_, true) => "Press Return to search.".to_string(),
         (0, false) => "Nothing found.".to_string(),

@@ -11,7 +11,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         return Err("Not a FictionBook file.".into());
     }
     let (meta, cover_id) = metadata(&source);
-    let mut book = Book { meta, ..Book::default() };
+    let mut book = Book { meta, indented: true, ..Book::default() };
     let mut ids = std::collections::HashMap::new();
     for section in sections(&source) {
         let parsed = html::blocks_with(&retitled(section), &html::Styles::default(), |name| match name {

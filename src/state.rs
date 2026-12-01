@@ -16,6 +16,8 @@ pub enum Screen {
     Library,
     Reader,
     Fetch,
+    /// The sheet of control states, which only a scene opens.
+    States,
 }
 
 /// The row of the sidebar that is open.

@@ -5,7 +5,7 @@ pub mod fb2;
 pub mod html;
 pub mod mobi;
 
-pub use html::{Block, Kind, Link, Mark};
+pub use html::{Block, Kind, Mark};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSIONS: [&str; 4] = ["epub", "mobi", "azw3", "fb2"];
@@ -48,6 +48,9 @@ pub struct Book {
     pub fonts: Vec<Vec<u8>>,
     /// The file the book was read from, which keeps its pictures.
     pub file: PathBuf,
+    /// The book indents the first line of its paragraphs. One that does not sets them apart
+    /// with space.
+    pub indented: bool,
 }
 
 pub fn format_of(path: &Path) -> Option<&'static str> {

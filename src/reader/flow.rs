@@ -3,6 +3,7 @@
 //! of lines and a page never cuts through one.
 
 use super::lines::{Breaker, Face, Line, faces};
+use crate::book::html::Align;
 use crate::book::{Block, Book, Kind};
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use rune::{Family, TextStyle};
@@ -23,9 +24,15 @@ pub struct Type {
     pub justify: bool,
     /// Height of a page's text in the paged layout; 0 where the text scrolls.
     pub page: f32,
+    /// The tallest a picture may be drawn, so that all of it is in view at once.
+    pub tallest: f32,
 }
 
 impl Type {
+    pub fn caption(&self) -> TextStyle {
+        self.small().body()
+    }
+
     pub fn body(&self) -> TextStyle {
         TextStyle { line_height: self.line, ..TextStyle::new(self.size, 400.0) }.family(Family::Named(self.family))
     }
@@ -54,6 +61,11 @@ impl Type {
     pub fn title(&self) -> TextStyle {
         let size = (self.size * 44.0 / 18.0).round();
         TextStyle { line_height: (size * 48.0 / 44.0).round(), tracking: size * -0.02, ..TextStyle::new(size, 500.0) }.family(Family::Named(self.family))
+    }
+
+    /// The type of a caption: four fifths of the text's, on tighter lines.
+    fn small(&self) -> Type {
+        Type { size: (self.size * 0.8).round(), line: (self.line * 0.8).round(), ..*self }
     }
 
     pub fn heading(&self) -> TextStyle {
@@ -93,7 +105,9 @@ pub struct Laid {
     pub lines: Vec<usize>,
     pub indent: f32,
     pub height: f32,
-    pub center: bool,
+    pub align: Align,
+    /// Set in the caption's smaller type.
+    pub small: bool,
     /// Ranges of `display` that are links, each with where it leads: `to:3:17` for chapter 3,
     /// block 17, or `web:` and an address.
     pub links: Vec<(Range<usize>, String)>,
@@ -102,7 +116,7 @@ pub struct Laid {
 impl Laid {
     /// A block with no text of its own.
     fn bare(shape: Shape, height: f32) -> Laid {
-        Laid { shape, display: String::new(), spans: Vec::new(), hyphens: Vec::new(), anchors: vec![(0, 0)], lines: vec![0], indent: 0.0, height, center: false, links: Vec::new() }
+        Laid { shape, display: String::new(), spans: Vec::new(), hyphens: Vec::new(), anchors: vec![(0, 0)], lines: vec![0], indent: 0.0, height, align: Align::Start, small: false, links: Vec::new() }
     }
 
     pub fn display_at(&self, source: usize) -> usize {
@@ -126,7 +140,7 @@ impl Laid {
     /// How far below the block's top the line holding `source` starts.
     pub fn line_top(&self, source: usize, line: f32) -> f32 {
         let lead = if self.shape == Shape::Heading { line } else { 0.0 };
-        lead + self.line_of(source) as f32 * line
+        lead + self.line_of(source) as f32 * if self.small { (line * 0.8).round() } else { line }
     }
 }
 
@@ -161,7 +175,11 @@ impl Column {
 pub struct Flow {
     pub ty: Type,
     hyphenate: bool,
-    widths: HashMap<Face, HashMap<String, f32>>,
+    /// The book indents its paragraphs; one that does not gets a line of space after each.
+    indented: bool,
+    /// Widths of words already measured, by the type they were set in: caption, heading or
+    /// text, and the face.
+    widths: HashMap<(bool, bool, Face), HashMap<String, f32>>,
     columns: Vec<Option<Rc<Column>>>,
 }
 
@@ -173,7 +191,7 @@ fn dictionary() -> Option<&'static Standard> {
 impl Flow {
     pub fn new(ty: Type, book: &Book) -> Flow {
         let english = book.meta.language.is_empty() || book.meta.language.to_lowercase().starts_with("en");
-        Flow { ty, hyphenate: ty.justify && english, widths: HashMap::new(), columns: vec![None; book.chapters.len()] }
+        Flow { ty, hyphenate: ty.justify && english, indented: book.indented, widths: HashMap::new(), columns: vec![None; book.chapters.len()] }
     }
 
     pub fn laid(&self, chapter: usize) -> Option<Rc<Column>> {
@@ -217,16 +235,25 @@ impl Flow {
         for (i, block) in blocks.iter().enumerate() {
             // A paragraph that follows another is indented; one that opens a chapter or a scene is not.
             let after_text = out.last().is_some_and(|l| matches!(l.shape, Shape::Text { .. }));
-            let opens = i == 1 && matches!(out[0].shape, Shape::Opening { .. });
+            let opens = out.iter().rposition(|l| l.height > 0.0).is_some_and(|last| matches!(out[last].shape, Shape::Opening { .. }));
+            let heading = |b: &Block| matches!(b.kind, Kind::Heading(_));
             let laid = match block.kind {
+                // "Chapter 12" over the chapter's name, in two headings, is one opening.
+                Kind::Heading(_) if i == 0 && !block.text.contains('\n') && blocks.get(1).is_some_and(heading) => self.opening(&format!("{}\n{}", block.text, blocks[1].text)),
+                Kind::Heading(_) if i == 1 && !blocks[0].text.contains('\n') && heading(&blocks[0]) => Laid::bare(Shape::Gap, 0.0),
                 Kind::Heading(_) if i == 0 => self.opening(&block.text),
                 Kind::Heading(_) => self.text(block, Shape::Heading, 0.0, 0),
                 Kind::Break => Laid::bare(Shape::Gap, self.ty.line),
-                Kind::Image => self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?)))),
+                Kind::Image => {
+                    let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
+                    self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?))), block.wide, caption)
+                }
                 Kind::Quote => self.text(block, Shape::Text { quote: true }, 0.0, 0),
                 Kind::Para => {
-                    let indent = if after_text && !block.center { self.ty.indent() } else { 0.0 };
-                    self.text(block, Shape::Text { quote: false }, indent, if opens { opening_words(&block.text) } else { 0 })
+                    let indent = if self.indented && after_text && block.align == Align::Start { self.ty.indent() } else { 0.0 };
+                    // A novel opens a chapter in small capitals; a book of headed points does not.
+                    let novel = self.indented && block.marks.is_empty() && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
+                    self.text(block, Shape::Text { quote: false }, indent, if opens && novel { opening_words(&block.text) } else { 0 })
                 }
             };
             out.push(laid);
@@ -245,25 +272,31 @@ impl Flow {
         Laid::bare(Shape::Opening { label, title }, height)
     }
 
-    /// A picture no wider than the column and no taller than a page, with a line of air under it.
-    /// One the file does not have takes no room.
-    fn picture(&self, found: Option<(&str, (f32, f32))>) -> Laid {
+    /// A picture with a line of air over it, and one under it unless its caption follows. A
+    /// large picture spans the column as a plate does in a printed book; a small one keeps its
+    /// own size. One the file does not have takes no room.
+    fn picture(&self, found: Option<(&str, (f32, f32))>, wide: bool, caption: bool) -> Laid {
         let ty = self.ty;
         let Some((name, (width, height))) = found.filter(|(_, (w, h))| *w >= 1.0 && *h >= 1.0) else { return Laid::bare(Shape::Gap, 0.0) };
-        let room = if ty.page > 0.0 { ty.page - ty.line } else { 720.0 };
-        let scale = (ty.column / width).min(room / height).min(1.0);
+        let air = if caption { ty.line } else { 2.0 * ty.line };
+        let spans = wide || width >= ty.column * 0.5;
+        let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
+        // Stretched past twice its size a picture goes soft.
+        let scale = widest.min((ty.tallest - air) / height).min(2.0);
         let (width, height) = ((width * scale).round(), (height * scale).round());
-        Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + ty.line)
+        Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + air)
     }
 
     fn text(&mut self, block: &Block, shape: Shape, indent: f32, caps: usize) -> Laid {
-        let ty = self.ty;
         let heading = shape == Shape::Heading;
+        let small = block.small && !heading;
+        let grid = self.ty.line;
+        let ty = if small { self.ty.small() } else { self.ty };
         let width = ty.column - if shape == (Shape::Text { quote: true }) { 2.0 * ty.indent() } else { 0.0 };
         let faces = faces(&block.text, if heading { &[] } else { &block.marks }, caps);
         let widths = &mut self.widths;
         let mut measure = |piece: &str, face: Face| -> f32 {
-            let known = widths.entry(face).or_default();
+            let known = widths.entry((small, heading, face)).or_default();
             if let Some(width) = known.get(piece) {
                 return *width;
             }
@@ -294,8 +327,14 @@ impl Flow {
             Some((laid.display_at(link.range.start)..laid.display_at(link.range.end), target))
         }).collect();
         laid.indent = indent;
-        laid.center = block.center && !heading;
-        laid.height = lines.len() as f32 * ty.line + if heading { ty.line } else { 0.0 };
+        laid.align = if heading { Align::Start } else { block.align };
+        laid.small = small;
+        // Pages keep every block on the grid of lines; a scroll has no grid to keep, and a
+        // smaller space reads better there.
+        let space = if ty.page > 0.0 { grid } else { (grid * 0.6).round() };
+        let apart = if !self.indented && block.paragraph && !heading { space } else { 0.0 };
+        // A caption's lines are tighter than the text's, so it ends on the text's grid with a line of air.
+        laid.height = if small { (lines.len() as f32 * ty.line / grid).ceil() * grid + grid } else { lines.len() as f32 * ty.line + if heading { ty.line } else { apart } };
         laid.shape = shape;
         laid
     }

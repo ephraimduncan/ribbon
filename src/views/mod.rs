@@ -3,6 +3,7 @@
 mod first_run;
 mod library;
 mod sheets;
+mod states;
 
 use crate::library::db::BookRow;
 use crate::state::{App, Screen};
@@ -16,6 +17,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         Screen::Library => library::view(s),
         Screen::Reader => crate::reader::view::view(s, cx),
         Screen::Fetch => crate::fetch::view(s),
+        Screen::States => states::view(s),
     };
     let mut window = el().key("window").w_full().h_full().fill(Palette::day().wall).child(screen)
         .on_drop_files(|s: &mut App, files: &[PathBuf], _: &mut Tx| s.take_in(files));

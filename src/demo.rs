@@ -135,7 +135,7 @@ pub fn highlights(s: &mut App) {
 const MOBY: &str = include_str!("../fixtures/moby-dick.html");
 
 fn moby(title: &str, author: &str) -> Book {
-    let mut book = Book { meta: Meta { title: title.into(), author: author.into(), language: "en".into(), ..Meta::default() }, ..Book::default() };
+    let mut book = Book { meta: Meta { title: title.into(), author: author.into(), language: "en".into(), ..Meta::default() }, indented: true, ..Book::default() };
     for part in MOBY.split("\n<!-- ").skip(1) {
         let Some((name, markup)) = part.split_once(" -->") else { continue };
         let mut blocks = html::blocks(markup).blocks;
@@ -262,8 +262,8 @@ pub fn fetch(s: &mut App) {
 
 pub fn states(s: &mut App) {
     *s = base();
-    s.screen = Screen::Library;
-    s.nav = Nav::Shelf("states".into());
+    s.screen = Screen::States;
+    s.hover = Some("hover");
 }
 
 fn stock(lib: &Library) {

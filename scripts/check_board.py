@@ -7,7 +7,10 @@ Text nodes are matched by what they say, then compared in position, size, type a
 Painted boxes (a fill, a border or a shadow) are matched by rectangle and compared in fill
 and corner radius.
 
-    scripts/check_board.py 08 target/screens/first-run.json
+    scripts/check_board.py 08 target/screens/first-run.json Quire=Ribbon
+
+A pair like Quire=Ribbon replaces a word in the board's text before it is compared, and
+only=ID checks one node of the board and what is inside it.
 """
 import json
 import math
@@ -84,6 +87,17 @@ def same_text(shown, said):
     return len(b) > 60 and (a == b or a.startswith(b))
 
 
+def within(board, root):
+    """The id of a node and of everything inside it."""
+    out = {root}
+    grew = True
+    while grew:
+        more = {n["id"] for n in board["nodes"] if n.get("parent") in out} - out
+        out |= more
+        grew = bool(more)
+    return out
+
+
 def hidden(board):
     """Ids of nodes the board draws at no opacity, with everything inside them."""
     out = {n["id"] for n in board["nodes"] if str(n["style"].get("opacity", "1")) == "0"}
@@ -98,6 +112,8 @@ def hidden(board):
 def main():
     board_id, tree_path = sys.argv[1], sys.argv[2]
     renames = dict(pair.split("=") for pair in sys.argv[3:])
+    # "only=ID" checks one part of a board: the node with that id and what is inside it.
+    only = renames.pop("only", None)
     board = json.loads((Path(__file__).parent.parent / "design" / "boards.json").read_text())[board_id]
     tree = json.loads(Path(tree_path).read_text())
     shown = [e for e in tree["elements"] if e.get("opacity", 1) > 0.01]
@@ -105,8 +121,9 @@ def main():
     wrong, missing, checked = [], [], 0
 
     unseen = hidden(board)
+    inside = within(board, only) if only else None
     for node in board["nodes"]:
-        if node["id"] in unseen:
+        if node["id"] in unseen or (inside is not None and node["id"] not in inside):
             continue
         style, rect = node["style"], node["rect"]
         if node["kind"] == "Text":
