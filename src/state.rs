@@ -29,6 +29,7 @@ pub enum Nav {
     Highlights,
     /// A shelf by the name of its folder. The empty name is the books on no shelf.
     Shelf(String),
+    Series(String),
     Search(i64),
 }
 
@@ -255,6 +256,7 @@ impl App {
             Nav::Want => b.status == Status::Want,
             Nav::Finished => b.status == Status::Finished,
             Nav::Shelf(shelf) => b.shelf() == shelf,
+            Nav::Series(series) => b.series == *series,
             Nav::Search(_) => saved.as_ref().is_some_and(|q| q.matches(b, &cx)),
         }).collect()
     }

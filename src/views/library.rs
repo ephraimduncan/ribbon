@@ -6,6 +6,7 @@ use crate::library::db::{BookRow, Highlight, Status};
 use crate::state::{App, Nav, Sort, SortBy};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
 use crate::ui;
+use std::collections::BTreeSet;
 use rune::{El, PopupItem, PopupMenu, ScrollSpec, Span, TextCase, Tx, col, el, rich, row, text};
 
 pub fn view(s: &App) -> El {
@@ -31,13 +32,11 @@ fn sidebar(s: &App, p: &Palette) -> El {
         .child(entry("nav-want".into(), "Want to read", Nav::Want))
         .child(entry("nav-finished".into(), "Finished", Nav::Finished))
         .child(entry("nav-highlights".into(), "Highlights", Nav::Highlights));
-    let mut side = col().key("sidebar").w(232.0).h_full().px(12.0).py(20.0).gap(24.0).fill(p.plinth)
-        .child(row().h(12.0).window_drag())
-        .child(places);
+    let mut lists = col().gap(24.0).child(places);
     if !s.data.shelves.is_empty() {
         let rows = s.data.shelves.iter().map(|shelf| entry(format!("shelf-{shelf}"), shelf, Nav::Shelf(shelf.clone())));
         let loose = entry("no-shelf".into(), NO_SHELF, Nav::Shelf(String::new()));
-        side = side.child(col().child(ui::heading("Shelves", p)).children(rows).child(loose));
+        lists = lists.child(col().child(ui::heading("Shelves", p)).children(rows).child(loose));
     }
     if !s.data.searches.is_empty() {
         let rows = s.data.searches.iter().map(|saved| {
@@ -51,14 +50,24 @@ fn sidebar(s: &App, p: &Palette) -> El {
                 });
             })
         });
-        side = side.child(col().child(ui::heading("Saved searches", p)).children(rows));
+        lists = lists.child(col().child(ui::heading("Saved searches", p)).children(rows));
+    }
+    let series: BTreeSet<&str> = s.data.books.iter().map(|b| b.series.as_str()).filter(|series| !series.is_empty()).collect();
+    if !series.is_empty() {
+        let rows = series.into_iter().map(|series| entry(format!("series-{series}"), series, Nav::Series(series.to_string())));
+        lists = lists.child(col().child(ui::heading("Series", p)).children(rows));
     }
     let summary = if s.data.books.is_empty() { "Empty".to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
     let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
-    let foot = col().key("folder").grow(1.0).min_h(0.0).px(8.0).justify_end()
+    let foot = col().key("folder").px(20.0)
         .child(text(root).font(face(12.0, 500.0, 17.0)).color(p.ink).truncate_middle())
         .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
         .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
+    // The lists scroll when a library has more shelves and series than the window is tall.
+    // Their padding is inside the scroll, so that the mark of the open row shows at the edge.
+    let side = col().key("sidebar").w(232.0).h_full().py(20.0).gap(24.0).fill(p.plinth)
+        .child(row().h(12.0).window_drag())
+        .child(lists.px(12.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     side.child(foot).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
         let menu = PopupMenu::new().item(PopupItem::new("shelf", "New shelf…"));
         tx.popup_menu(menu, press, |s: &mut App, picked, _| {
