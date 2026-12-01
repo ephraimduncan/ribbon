@@ -1,0 +1,78 @@
+//! What the window shows for each state of the app.
+
+mod first_run;
+mod library;
+mod sheets;
+
+use crate::library::db::BookRow;
+use crate::state::{App, Screen};
+use crate::theme::{self, Palette, RADIUS_COVER, face, italic};
+use rune::{Cx, El, SurfaceFit, Tx, col, el, text};
+use std::path::PathBuf;
+
+pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let screen = match s.screen {
+        Screen::FirstRun => first_run::view(s),
+        Screen::Library => library::view(s),
+        Screen::Reader => crate::reader::view::view(s, cx),
+        Screen::Fetch => crate::fetch::view(s),
+    };
+    let mut window = el().key("window").w_full().h_full().fill(Palette::day().wall).child(screen)
+        .on_drop_files(|s: &mut App, files: &[PathBuf], _: &mut Tx| s.take_in(files));
+    if let Some(sheet) = &s.sheet {
+        window = window.child(sheets::view(s, sheet));
+    }
+    window
+}
+
+/// A book's cover at a size, or the designed stand-in when the file has none.
+pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
+    let p = Palette::day();
+    let mut frame = el().size(w, h).radius(RADIUS_COVER);
+    if lifted {
+        frame = theme::cover_shadow().into_iter().fold(frame, El::box_shadow);
+    }
+    let edge = el().absolute(0.0, 0.0).size(w, h).radius(RADIUS_COVER).box_shadow(theme::cover_edge());
+    let Some(pixels) = s.covers.get(&book.id) else {
+        return frame.fill(p.plinth).child(stand_in(&book.title, &book.author, w, h)).child(edge);
+    };
+    frame.child(el().size(w, h).pixels_fit(pixels, SurfaceFit::Fill).clip_rounded(RADIUS_COVER)).child(edge)
+}
+
+/// The cover of a book that has none: its title at the top and its author at the foot.
+pub fn stand_in(title: &str, author: &str, w: f32, h: f32) -> El {
+    let p = Palette::day();
+    if w < 90.0 {
+        return el().size(w, h);
+    }
+    let (pad, title_face, author_face) = if w >= 150.0 { (14.0, face(17.0, 500.0, 21.0), italic(11.0, 14.0)) } else { (9.0, face(12.0, 500.0, 15.0), italic(9.0, 12.0)) };
+    col().size(w, h).padding(pad).justify_between()
+        .child(text(title).font(title_face).color(p.ink).w_full().wrap().max_lines(6))
+        .child(text(author).font(author_face).color(p.label).w_full().wrap().max_lines(2))
+}
+
+pub fn megabytes(bytes: u64) -> String {
+    const MB: f64 = 1_000_000.0;
+    match bytes as f64 {
+        b if b >= 10.0 * MB => format!("{:.0} MB", b / MB),
+        b if b >= MB => format!("{:.1} MB", b / MB),
+        b => format!("{:.0} KB", (b / 1000.0).max(1.0)),
+    }
+}
+
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// "12 March": the day a highlight was made.
+pub fn day(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local).format("%-d %B").to_string()).unwrap_or_default()
+}
+
+pub fn time_left(minutes: u32) -> String {
+    match minutes {
+        0 => String::new(),
+        m if m < 90 => format!("about {} left", plural(m as usize, "minute", "minutes")),
+        m => format!("about {} hours left", (m + 30) / 60),
+    }
+}

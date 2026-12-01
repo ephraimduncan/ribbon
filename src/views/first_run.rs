@@ -1,0 +1,59 @@
+//! The first run: where the library folder goes, and what will be in it.
+
+use crate::state::App;
+use crate::theme::{self, Palette, RADIUS_CONTROL, face, italic, tabular, tracked};
+use crate::ui;
+use rune::{El, FileDialogOptions, Tx, col, row, text};
+
+pub fn view(s: &App) -> El {
+    let p = Palette::day();
+    let intro = col().gap(14.0)
+        .child(text("Your library is a folder.").font(tracked(face(30.0, 500.0, 36.0), -0.01)).color(p.ink))
+        .child(text("Open a book from anywhere and Ribbon copies it here. The original stays where it was. A shelf is a folder: make one in the app or in Finder, and it shows up in both.").font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
+    let path = row().key("location").grow(1.0).min_w(0.0).h(32.0).px(12.0).center_y().radius(RADIUS_CONTROL).fill(p.wall).box_shadow(theme::inner_edge(p.field_edge()))
+        .child(text(s.tilde(&s.location)).font(face(13.0, 400.0, 16.0)).color(p.ink).truncate_middle());
+    let choose = ui::button("choose", "Choose…", s).on_press_tx(|_: &mut App, tx: &mut Tx| {
+        let options = FileDialogOptions { title: "Choose where the library goes".into(), ..Default::default() };
+        tx.open_folder(options, |s: &mut App, picked, _| {
+            if let Ok(Some(folder)) = picked {
+                s.location = folder.join("Ribbon");
+            }
+        });
+    });
+    let location = col().gap(8.0)
+        .child(text("Location").font(italic(12.0, 16.0)).color(p.label))
+        .child(row().gap(12.0).child(path).child(choose));
+    let create = row().gap(16.0).center_y()
+        .child(ui::primary("create", "Create library").default_button().on_press(App::create_library))
+        .child(text("Opens EPUB, MOBI, AZW3 and FB2.").font(face(12.0, 400.0, 16.0)).color(p.label));
+    let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(location).child(create);
+    if let Some(notice) = &s.notice {
+        left = left.child(text(notice).font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap());
+    }
+    row().key("first-run").w_full().h_full().fill(p.wall).child(left).child(folder(&p))
+}
+
+/// A picture of the folder Ribbon will make, as Finder would list it.
+fn folder(p: &Palette) -> El {
+    let name = |indent: f32, title: &str| row().h(28.0).pl(indent).center_y().child(text(title).font(face(13.0, 600.0, 16.0)).color(p.ink));
+    let file = |indent: f32, title: &str, size: &str| {
+        row().h(28.0).pl(indent).gap(8.0).center_y()
+            .child(text(title).font(face(13.0, 400.0, 16.0)).color(p.ink))
+            .child(ui::leader(p))
+            .child(text(size).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
+    };
+    let tree = col()
+        .child(name(0.0, "Ribbon"))
+        .child(name(20.0, "Sea stories"))
+        .child(file(40.0, "Moby-Dick, Herman Melville.epub", "1.2 MB"))
+        .child(file(40.0, "Heart of Darkness, Joseph Conrad.azw3", "310 KB"))
+        .child(name(20.0, "The Russians"))
+        .child(file(40.0, "Anna Karenina, Leo Tolstoy.mobi", "2.1 MB"))
+        .child(file(40.0, "Crime and Punishment, Fyodor Dostoevsky.mobi", "1.4 MB"))
+        .child(name(20.0, "Unshelved"))
+        .child(file(40.0, "Middlemarch, George Eliot.mobi", "1.9 MB"))
+        .child(file(20.0, "library.db", "3.1 MB"));
+    col().grow(1.0).min_w(0.0).h_full().px(48.0).gap(16.0).justify_center().fill(p.plinth)
+        .child(tree)
+        .child(text("library.db holds your highlights, notes, reading positions and metadata.").font(italic(12.0, 16.0)).color(p.label))
+}

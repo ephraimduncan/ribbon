@@ -51,18 +51,18 @@ impl Library {
         book.path.split('/').fold(self.root.clone(), |path, part| path.join(part))
     }
 
-    /// The shelves: the folders inside the library folder.
+    /// The shelves: the folders inside the library folder, in the order they were made.
     pub fn shelves(&self) -> Vec<String> {
-        let mut shelves: Vec<String> = fs::read_dir(&self.root)
+        let mut shelves: Vec<_> = fs::read_dir(&self.root)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| !name.starts_with('.'))
+            .map(|e| (e.metadata().and_then(|m| m.created()).ok(), e.file_name().to_string_lossy().into_owned()))
+            .filter(|(_, name)| !name.starts_with('.'))
             .collect();
-        shelves.sort_by_key(|s| s.to_lowercase());
-        shelves
+        shelves.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        shelves.into_iter().map(|(_, name)| name).collect()
     }
 
     pub fn add_shelf(&self, name: &str) -> io::Result<()> {
@@ -199,7 +199,8 @@ mod tests {
         let book = lib.db.books().unwrap().remove(0);
         assert_eq!(book.shelf(), "Sea stories");
         assert!(lib.root.join("Sea stories").join("Heart of Darkness, Joseph Conrad.fb2").exists());
-        assert_eq!(lib.shelves(), ["Sea stories"]);
+        lib.add_shelf("Arctic").unwrap();
+        assert_eq!(lib.shelves(), ["Sea stories", "Arctic"]);
     }
 
     #[test]

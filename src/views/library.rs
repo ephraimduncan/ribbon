@@ -1,0 +1,331 @@
+//! The library: the sidebar, and the covers, the table or the highlights beside it.
+
+use super::{cover, day, megabytes, plural, time_left};
+use crate::actions;
+use crate::library::db::{BookRow, Highlight, Status};
+use crate::state::{App, Nav, Sort, SortBy};
+use crate::theme::{self, Palette, face, italic, tabular, tracked};
+use crate::ui;
+use rune::{El, PopupItem, PopupMenu, ScrollSpec, Span, TextCase, Tx, col, el, rich, row, text};
+
+pub fn view(s: &App) -> El {
+    let p = Palette::day();
+    let content = match (&s.nav, s.data.books.is_empty()) {
+        (Nav::Highlights, _) => highlights(s, &p),
+        (_, true) => empty(s, &p),
+        (_, false) if s.table => table(s, &p),
+        (_, false) => covers(s, &p),
+    };
+    row().key("library").w_full().h_full().fill(p.wall).child(sidebar(s, &p)).child(content)
+}
+
+fn sidebar(s: &App, p: &Palette) -> El {
+    let entry = |key: String, name: &str, nav: Nav| {
+        let count = if nav == Nav::Highlights { s.data.highlights.len() } else { s.in_nav(&nav).len() };
+        let target = nav.clone();
+        ui::nav_row(key, name, count.to_string(), s.nav == nav, p).on_press(move |s: &mut App| s.go(target.clone()))
+    };
+    let places = col()
+        .child(entry("nav-library".into(), "Library", Nav::All))
+        .child(entry("nav-reading".into(), "Reading now", Nav::Reading))
+        .child(entry("nav-want".into(), "Want to read", Nav::Want))
+        .child(entry("nav-finished".into(), "Finished", Nav::Finished))
+        .child(entry("nav-highlights".into(), "Highlights", Nav::Highlights));
+    let mut side = col().key("sidebar").w(232.0).h_full().px(12.0).py(20.0).gap(24.0).fill(p.plinth)
+        .child(row().h(12.0).window_drag())
+        .child(places);
+    if !s.data.shelves.is_empty() {
+        let rows = s.data.shelves.iter().map(|shelf| entry(format!("shelf-{shelf}"), shelf, Nav::Shelf(shelf.clone())));
+        side = side.child(col().child(ui::heading("Shelves", p)).children(rows));
+    }
+    if !s.data.searches.is_empty() {
+        let rows = s.data.searches.iter().map(|saved| {
+            let id = saved.id;
+            entry(format!("search-{id}"), &saved.name, Nav::Search(id)).on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
+                let menu = PopupMenu::new().item(PopupItem::new("delete", "Delete saved search"));
+                tx.popup_menu(menu, press, move |s: &mut App, picked, _| {
+                    if picked.is_some() {
+                        actions::delete_search(s, id);
+                    }
+                });
+            })
+        });
+        side = side.child(col().child(ui::heading("Saved searches", p)).children(rows));
+    }
+    let summary = if s.data.books.is_empty() { "Empty".to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
+    let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
+    let foot = col().key("folder").grow(1.0).min_h(0.0).px(8.0).justify_end()
+        .child(text(root).font(face(12.0, 500.0, 17.0)).color(p.ink).truncate_middle())
+        .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
+        .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
+    side.child(foot).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
+        let menu = PopupMenu::new().item(PopupItem::new("shelf", "New shelf…"));
+        tx.popup_menu(menu, press, |s: &mut App, picked, _| {
+            if picked.is_some() {
+                actions::name_shelf(s, Vec::new());
+            }
+        });
+    })
+}
+
+fn add_books(s: &App) -> El {
+    if s.incoming.is_empty() {
+        return ui::button("add", "Add books", s).on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx));
+    }
+    let done = s.incoming_total - s.incoming.len() + 1;
+    ui::primary("add", format!("Copying {done} of {}…", s.incoming_total)).opacity(0.55).inert()
+}
+
+fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> El {
+    let mut left = row().gap(12.0).center_y().child(ui::search_field("search", &s.search, hint, width, |s| &mut s.search));
+    if !s.search.text.trim().is_empty() && !s.data.books.is_empty() {
+        left = left.child(ui::word("save-search", "Save search", false, p).on_press(actions::name_search));
+    }
+    if let Some(notice) = &s.notice {
+        left = left.child(text(notice).key("notice").font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).truncate().max_w(360.0).on_press(|s: &mut App| s.notice = None));
+    }
+    row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(left).child(right)
+}
+
+fn layout_and_add(s: &App) -> El {
+    let layout = ui::segments("layout", ["Covers", "Table"], usize::from(s.table), |s, i| s.set_table(i == 1));
+    row().gap(12.0).center_y().child(layout).child(add_books(s))
+}
+
+fn main(key: &'static str, gap: f32) -> El {
+    col().key(key).grow(1.0).min_w(0.0).h_full().px(56.0).pt(20.0).gap(gap)
+}
+
+fn empty(s: &App, p: &Palette) -> El {
+    let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
+    let words = col().gap(12.0)
+        .child(text("No books yet.").font(tracked(face(30.0, 500.0, 36.0), -0.01)).color(p.ink))
+        .child(text(format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window, or open one from Finder. Ribbon copies each book into {root} and leaves the original where it was.")).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
+    let buttons = row().gap(12.0)
+        .child(ui::primary("add-first", "Add books…").on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx)))
+        .child(ui::button("show-folder", "Show the folder", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx)));
+    main("empty", 40.0)
+        .child(toolbar(s, p, "Search your library", 320.0, add_books(s)))
+        .child(col().w(520.0).h(264.0).gap(24.0).justify_center().child(words).child(buttons))
+}
+
+fn covers(s: &App, p: &Palette) -> El {
+    let books = s.shown();
+    let searching = !s.search.text.trim().is_empty();
+    let hero = books.iter().copied().find(|b| b.status == Status::Reading && b.opened > 0).filter(|_| !searching && matches!(s.nav, Nav::All | Nav::Reading));
+    let mut page = col().w_full().gap(40.0).pb(56.0);
+    if let Some(book) = hero {
+        page = page.child(continue_reading(s, book, p));
+    }
+    let rest: Vec<&BookRow> = books.iter().copied().filter(|b| hero.is_none_or(|h| h.id != b.id)).collect();
+    let sort = row().key("sort").h(20.0).gap(6.0).center_y()
+        .child(text(sort_name(s.grid_sort)).font(face(13.0, 500.0, 20.0)).color(p.ink))
+        .child(ui::chevron(p.ink))
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            let names = [("opened", "Recently opened"), ("added", "Recently added"), ("title", "Title"), ("author", "Author")];
+            let chosen = names.iter().find(|n| n.1 == sort_name(s.grid_sort)).map_or("opened", |n| n.0);
+            tx.popup_menu(PopupMenu::picker(names, chosen), "sort", |s: &mut App, picked, _| {
+                s.grid_sort = match picked.as_deref() {
+                    Some("added") => Sort { by: SortBy::Added, down: true },
+                    Some("title") => Sort { by: SortBy::Title, down: false },
+                    Some("author") => Sort { by: SortBy::Author, down: false },
+                    Some(_) => Sort { by: SortBy::Opened, down: true },
+                    None => s.grid_sort,
+                };
+            });
+        });
+    let grid = row().key("grid").w_full().flex_wrap().gaps(36.0, 32.0).children(rest.into_iter().map(|b| tile(s, b, p)));
+    let shelf = col().gap(20.0).child(sort).child(grid);
+    main("covers", 40.0)
+        .child(toolbar(s, p, "Search your library", 320.0, layout_and_add(s)))
+        .child(page.child(shelf).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+fn sort_name(sort: Sort) -> &'static str {
+    match sort.by {
+        SortBy::Added => "Recently added",
+        SortBy::Title => "Title",
+        SortBy::Author => "Author",
+        _ => "Recently opened",
+    }
+}
+
+/// The book being read, with where it stands and a way back in.
+fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
+    let id = book.id;
+    let titles = col().gap(6.0)
+        .child(text(&book.title).font(tracked(face(30.0, 500.0, 36.0), -0.01)).color(p.ink).w_full().wrap().max_lines(2))
+        .child(text(&book.author).font(face(14.0, 400.0, 20.0)).color(p.label));
+    let bar = row().w_full().h(2.0).fill(p.hairline).child(el().w_frac(book.progress.clamp(0.0, 1.0) as f32).min_w(2.0).h(2.0).fill(theme::ribbon()));
+    let r = &book.reading;
+    let pages = if r.pages == 0 { String::new() } else { [format!("Page {} of {}", r.page, r.pages), time_left(r.minutes_left)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ") };
+    let stand = row().gap(16.0).center_y()
+        .child(ui::primary("continue", "Continue").on_press(move |s: &mut App| actions::open(s, id)))
+        .child(text(&r.label).font(face(13.0, 500.0, 16.0)).color(p.ink).grow(1.0).min_w(0.0).truncate())
+        .child(text(pages).font(tabular(face(13.0, 400.0, 16.0))).color(p.label));
+    let details = col().w(560.0).py(2.0).justify_between()
+        .child(titles)
+        .child(text(&r.excerpt).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().max_lines(3))
+        .child(col().gap(16.0).child(bar).child(stand));
+    row().key("continue-reading").gap(40.0).child(cover(s, book, 176.0, 264.0, true).on_press(move |s: &mut App| actions::open(s, id))).child(details)
+}
+
+fn standing(book: &BookRow) -> String {
+    match book.status {
+        Status::Finished => "Read".into(),
+        _ if book.progress > 0.0 => format!("{:.0}%", book.progress * 100.0),
+        _ => String::new(),
+    }
+}
+
+fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
+    let id = book.id;
+    let caption = col().gap(2.0)
+        .child(text(&book.title).font(face(13.0, 600.0, 18.0)).color(p.ink).w_full().truncate())
+        .child(row().gap(8.0).justify_between()
+            .child(text(&book.author).font(face(12.0, 400.0, 16.0)).color(p.label).shrink().truncate())
+            .child(text(standing(book)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)));
+    col().key(format!("book-{id}")).role("button").label(book.title.clone()).w(156.0).gap(12.0)
+        .child(ui::pressable(cover(s, book, 156.0, 234.0, true)).focus_ring(2.0, 2.0, p.ink).on_press(move |s: &mut App| actions::open(s, id)))
+        .child(caption)
+        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| actions::book_menu(s, vec![id], press, tx))
+}
+
+const DASH: &str = "—";
+
+fn table(s: &App, p: &Palette) -> El {
+    let books = s.shown();
+    let head = |key: &'static str, name: &str, width: Option<f32>, by: SortBy| {
+        let sorted = (s.table_sort.by == by).then_some(!s.table_sort.down);
+        let cell = text(name).key(key).role("columnheader").font(italic(12.0, 16.0)).color(p.label).sorted(sorted)
+            .on_press(move |s: &mut App| s.table_sort = Sort { by, down: s.table_sort.by == by && !s.table_sort.down });
+        match width {
+            Some(width) => cell.w(width),
+            None => cell.grow(1.0).min_w(0.0),
+        }
+    };
+    let mut header = row().key("header").h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        .child(el().w(28.0))
+        .child(head("head-title", "Title", Some(280.0), SortBy::Title))
+        .child(head("head-author", "Author", Some(170.0), SortBy::Author))
+        .child(head("head-series", "Series", Some(170.0), SortBy::Series))
+        .child(head("head-tags", "Tags", Some(160.0), SortBy::Tags))
+        .child(head("head-rating", "Rating", Some(84.0), SortBy::Rating))
+        .child(head("head-format", "Format", Some(64.0), SortBy::Format));
+    for (i, column) in s.data.columns.iter().enumerate() {
+        let id = column.id;
+        let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(12.0, 16.0)).color(p.label)
+            .on_press(move |s: &mut App| s.table_sort = Sort { by: SortBy::Column(id), down: s.table_sort.by == SortBy::Column(id) && !s.table_sort.down });
+        header = header.child(if i == 0 { cell.grow(1.0).min_w(0.0) } else { cell.w(140.0) });
+    }
+    if s.data.columns.is_empty() {
+        header = header.child(el().grow(1.0));
+    }
+    let header = header.on_secondary_press(|s: &mut App, press, tx: &mut Tx| actions::column_menu(s, press, tx));
+    let rows = col().w_full().pb(96.0).children(books.iter().map(|b| table_row(s, b, p)));
+    let mut page = main("table", 24.0)
+        .child(toolbar(s, p, "Search, or try author:eliot tag:sea", 360.0, layout_and_add(s)))
+        .child(col().grow(1.0).min_h(0.0).child(header).child(rows.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)));
+    if !s.selected.is_empty() {
+        page = page.child(row().pin(Some(0.0), None, Some(0.0), Some(44.0)).justify_center().child(bulk_bar(s)));
+    }
+    page
+}
+
+fn muted(value: &str, size: f32, p: &Palette, ink: bool) -> El {
+    if value.is_empty() {
+        return text(DASH).font(face(size, 400.0, 16.0)).color(p.leader);
+    }
+    text(value).font(face(size, 400.0, 16.0)).color(if ink { p.ink } else { p.label }).truncate()
+}
+
+fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
+    let id = book.id;
+    let on = s.selected.contains(&id);
+    let series = match (book.series.as_str(), book.series_index) {
+        ("", _) => String::new(),
+        (series, n) if n > 0.0 => format!("{series}, {n}"),
+        (series, _) => series.to_string(),
+    };
+    let thumb = cover(s, book, 20.0, 30.0, false);
+    let thumb = if s.covers.contains_key(&id) { thumb } else { thumb.fill(p.plinth) };
+    let rating = if book.rating == 0 { row().w(84.0).child(muted("", 13.0, p, false)) } else { row().w(84.0).center_y().child(ui::stars(book.rating, p.ink)) };
+    let mut line = row().key(format!("row-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        .child(row().key("check").role("checkbox").checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press(move |s: &mut App| {
+            if !s.selected.remove(&id) {
+                s.selected.insert(id);
+            }
+        }))
+        .child(row().w(280.0).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
+        .child(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink()))
+        .child(row().w(170.0).pr(12.0).child(muted(&series, 13.0, p, true).shrink()))
+        .child(row().w(160.0).pr(12.0).child(muted(&book.tags.join(", "), 12.0, p, false).shrink()))
+        .child(rating)
+        .child(text(&book.format).font(tracked(face(11.0, 400.0, 16.0), 0.06)).text_case(TextCase::Uppercase).color(p.label).w(64.0));
+    for (i, column) in s.data.columns.iter().enumerate() {
+        let value = muted(book.custom.get(&column.id).map_or("", String::as_str), 12.0, p, false);
+        line = line.child(if i == 0 { row().grow(1.0).min_w(0.0).child(value.shrink()) } else { row().w(140.0).child(value.shrink()) });
+    }
+    let line = if on { line.fill(p.plinth) } else { line.hover_fill(theme::rgb(0xFAFAFA)) };
+    line.on_double_press(move |s: &mut App| actions::open(s, id))
+        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
+            let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
+            actions::book_menu(s, ids, press, tx);
+        })
+}
+
+/// The actions for the ticked books, floating over the foot of the table.
+fn bulk_bar(s: &App) -> El {
+    let count = text(format!("{} selected", s.selected.len())).font(tabular(face(13.0, 400.0, 16.0))).color(rune::oklcha(1.0, 0.0, 0.0, 0.65));
+    ui::floating_bar("bulk")
+        .child(row().h(28.0).pl(10.0).pr(12.0).center_y().child(count))
+        .child(ui::bar_item("bulk-fetch", "Fetch metadata").on_press(|s: &mut App| actions::fetch(s, s.selected.iter().copied().collect())))
+        .child(ui::bar_item("bulk-edit", "Edit").on_press(|s: &mut App| actions::edit(s, s.selected.iter().copied().collect())))
+        .child(ui::bar_item("bulk-shelf", "Move to shelf").on_press_tx(|s: &mut App, tx: &mut Tx| actions::shelf_menu(s, s.selected.iter().copied().collect(), tx)))
+        .child(ui::bar_item("bulk-remove", "Remove…").on_press(|s: &mut App| actions::ask_remove(s, s.selected.iter().copied().collect())))
+}
+
+fn highlights(s: &App, p: &Palette) -> El {
+    let needle = s.highlight_search.text.trim().to_lowercase();
+    let found: Vec<&Highlight> = s.data.highlights.iter().filter(|h| needle.is_empty() || h.text.to_lowercase().contains(&needle) || h.note.to_lowercase().contains(&needle)).collect();
+    let notes = found.iter().filter(|h| !h.note.is_empty()).count();
+    let mut books: Vec<&BookRow> = s.data.books.iter().filter(|b| found.iter().any(|h| h.book == b.id)).collect();
+    books.sort_by_key(|b| std::cmp::Reverse(found.iter().filter(|h| h.book == b.id).map(|h| h.created).max()));
+    let summary = format!("{} and {} in {}", plural(found.len(), "highlight", "highlights"), plural(notes, "note", "notes"), plural(books.len(), "book", "books"));
+    let head = row().h(40.0).pb(20.0).justify_between().center_y()
+        .child(text(summary).key("highlight-count").font(tabular(face(13.0, 400.0, 20.0))).color(p.label))
+        .child(row().gap(6.0).center_y().child(text("By book").font(face(13.0, 500.0, 20.0)).color(p.ink)).child(ui::chevron(p.ink)));
+    let groups = books.into_iter().map(|book| {
+        let mine: Vec<&Highlight> = found.iter().copied().filter(|h| h.book == book.id).collect();
+        let about = row().w(296.0).gap(16.0)
+            .child(cover(s, book, 56.0, 84.0, false))
+            .child(col().max_w(224.0).gap(2.0).pt(2.0)
+                .child(text(&book.title).font(face(15.0, 600.0, 20.0)).color(p.ink).max_w(224.0).truncate())
+                .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label).max_w(224.0).truncate())
+                .child(text(plural(mine.len(), "highlight", "highlights")).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
+        let quotes = col().w(600.0).gap(24.0).children(mine.into_iter().map(|h| quote(h, p)));
+        row().key(format!("highlights-{}", book.id)).gap(40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(quotes)
+    });
+    let export = ui::button("export", "Export…", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::export_highlights(s, tx));
+    let search = ui::search_field("search", &s.highlight_search, "Search highlights and notes", 320.0, |s| &mut s.highlight_search);
+    main("highlights", 28.0)
+        .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
+        .child(col().grow(1.0).min_h(0.0).child(head).child(col().w_full().pb(56.0).children(groups).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)))
+}
+
+fn quote(h: &Highlight, p: &Palette) -> El {
+    let (book, place) = (h.book, h.start);
+    let mut parts = vec![h.label.clone()];
+    if h.page > 0 {
+        parts.push(format!("page {}", h.page));
+    }
+    parts.push(day(h.created));
+    let mut block = col().key(format!("highlight-{}", h.id)).gap(8.0)
+        .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap());
+    if !h.note.is_empty() {
+        let note = format!("Note. {}", h.note);
+        block = block.child(rich(note, vec![Span::new(0, 6).italic().color(p.label)]).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap());
+    }
+    let meta = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    block.child(text(meta).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)).on_press(move |s: &mut App| actions::open_at(s, book, place))
+}

@@ -1,0 +1,290 @@
+//! What the library's buttons and menus do.
+
+use crate::book::{self, Meta};
+use crate::fetch::Fetch;
+use crate::library::db::{BookId, BookRow, Place, Status};
+use crate::reader::Reader;
+use crate::state::{App, EditForm, Naming, Nav, Screen, Sheet};
+use crate::views;
+use rune::{FileDialogOptions, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
+
+pub fn pick_books(tx: &mut Tx) {
+    let options = FileDialogOptions { title: "Add books".into(), ..Default::default() }.filter("Books", &book::EXTENSIONS);
+    tx.open_files(options, |s: &mut App, picked, _| {
+        if let Ok(Some(files)) = picked {
+            s.take_in(&files);
+        }
+    });
+}
+
+pub fn show_folder(s: &mut App, tx: &mut Tx) {
+    if let Some(lib) = &s.lib
+        && let Err(e) = tx.open_path(&lib.root)
+    {
+        s.notice = Some(e.to_string());
+    }
+}
+
+pub fn open(s: &mut App, id: BookId) {
+    let place = s.book(id).map(|b| b.place).unwrap_or_default();
+    open_at(s, id, place);
+}
+
+pub fn open_at(s: &mut App, id: BookId, place: Place) {
+    let (Some(lib), Some(row)) = (&s.lib, s.book(id)) else { return };
+    match book::open(&lib.path_of(row)) {
+        Ok(parsed) => {
+            s.reader = Some(Reader::new(lib, row.clone(), parsed, place));
+            s.screen = Screen::Reader;
+        }
+        Err(e) => s.notice = Some(format!("{}: {e}", row.title)),
+    }
+}
+
+fn rows(s: &App, ids: &[BookId]) -> Vec<BookRow> {
+    ids.iter().filter_map(|id| s.book(*id).cloned()).collect()
+}
+
+/// The menu on a book: what a right-click offers, for that book or for all the ticked ones.
+pub fn book_menu(s: &mut App, ids: Vec<BookId>, press: PointerPress, tx: &mut Tx) {
+    let one = ids.len() == 1;
+    let mut menu = PopupMenu::new();
+    if one {
+        menu = menu.item(PopupItem::new("open", "Open")).separator();
+    }
+    let mut shelves = PopupMenu::new().item(PopupItem::new("shelf:", "No shelf"));
+    for shelf in &s.data.shelves {
+        shelves = shelves.item(PopupItem::new(format!("shelf:{shelf}"), shelf.clone()));
+    }
+    let menu = menu
+        .item(PopupItem::new("want", "Want to read"))
+        .item(PopupItem::new("finished", "Finished"))
+        .item(PopupItem::new("unread", "Not started"))
+        .separator()
+        .item(PopupItem::new("fetch", "Fetch metadata"))
+        .item(PopupItem::new("edit", "Edit…"))
+        .submenu("Move to shelf", shelves.separator().item(PopupItem::new("new-shelf", "New shelf…")))
+        .item(PopupItem::new("reveal", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" }).enabled(one))
+        .separator()
+        .item(PopupItem::new("remove", "Remove…"));
+    tx.popup_menu(menu, press, move |s: &mut App, picked, tx| {
+        let Some(picked) = picked else { return };
+        match picked.as_ref() {
+            "open" => open(s, ids[0]),
+            "want" => set_status(s, &ids, Status::Want),
+            "finished" => set_status(s, &ids, Status::Finished),
+            "unread" => set_status(s, &ids, Status::None),
+            "fetch" => fetch(s, ids.clone()),
+            "edit" => edit(s, ids.clone()),
+            "new-shelf" => name_shelf(s, ids.clone()),
+            "remove" => ask_remove(s, ids.clone()),
+            "reveal" => {
+                if let (Some(lib), Some(row)) = (&s.lib, s.book(ids[0])) {
+                    let _ = tx.reveal_path(lib.path_of(row));
+                }
+            }
+            shelf => {
+                if let Some(shelf) = shelf.strip_prefix("shelf:") {
+                    shelve(s, &ids, shelf);
+                }
+            }
+        }
+    });
+}
+
+pub fn shelf_menu(s: &mut App, ids: Vec<BookId>, tx: &mut Tx) {
+    let mut menu = PopupMenu::new().item(PopupItem::new("shelf:", "No shelf"));
+    for shelf in &s.data.shelves {
+        menu = menu.item(PopupItem::new(format!("shelf:{shelf}"), shelf.clone()));
+    }
+    let menu = menu.separator().item(PopupItem::new("new-shelf", "New shelf…"));
+    tx.popup_menu(menu, "bulk-shelf", move |s: &mut App, picked, _| match picked.as_deref() {
+        Some("new-shelf") => name_shelf(s, ids.clone()),
+        Some(shelf) => shelve(s, &ids, shelf.strip_prefix("shelf:").unwrap_or_default()),
+        None => {}
+    });
+}
+
+pub fn column_menu(s: &mut App, press: PointerPress, tx: &mut Tx) {
+    let mut menu = PopupMenu::new().item(PopupItem::new("add", "Add column…"));
+    if !s.data.columns.is_empty() {
+        menu = menu.separator();
+    }
+    for column in &s.data.columns {
+        menu = menu.item(PopupItem::new(format!("remove:{}", column.id), format!("Remove “{}”", column.name)));
+    }
+    tx.popup_menu(menu, press, |s: &mut App, picked, _| match picked.as_deref() {
+        Some("add") => s.sheet = Some(Sheet::Name(Naming::Column, TextEdit::new(""))),
+        Some(remove) => {
+            if let (Some(lib), Some(id)) = (&s.lib, remove.strip_prefix("remove:").and_then(|id| id.parse().ok())) {
+                report(s, lib.db.delete_column(id).map_err(|e| e.to_string()));
+            }
+        }
+        None => {}
+    });
+}
+
+/// Shows an error, if there is one, and reads the library again.
+fn report(s: &mut App, result: Result<(), String>) {
+    if let Err(e) = result {
+        s.notice = Some(e);
+    }
+    s.refresh();
+}
+
+fn set_status(s: &mut App, ids: &[BookId], status: Status) {
+    let Some(lib) = &s.lib else { return };
+    let result = ids.iter().try_for_each(|id| lib.db.set_status(*id, status)).map_err(|e| e.to_string());
+    report(s, result);
+}
+
+fn shelve(s: &mut App, ids: &[BookId], shelf: &str) {
+    let Some(lib) = &s.lib else { return };
+    let result = rows(s, ids).iter().try_for_each(|row| lib.shelve(row, shelf));
+    report(s, result);
+}
+
+pub fn name_shelf(s: &mut App, ids: Vec<BookId>) {
+    s.sheet = Some(Sheet::Name(Naming::Shelf(ids), TextEdit::new("")));
+}
+
+pub fn name_search(s: &mut App) {
+    s.sheet = Some(Sheet::Name(Naming::Search, TextEdit::new("")));
+}
+
+/// Makes what the naming sheet asked for.
+pub fn confirm_name(s: &mut App) {
+    let Some(Sheet::Name(naming, edit)) = s.sheet.take() else { return };
+    let name = edit.text.trim().to_string();
+    let Some(lib) = &s.lib else { return };
+    if name.is_empty() {
+        return;
+    }
+    let result = match &naming {
+        Naming::Shelf(_) => lib.add_shelf(&name).map_err(|e| e.to_string()),
+        Naming::Search => lib.db.save_search(&name, s.search.text.trim()).map_err(|e| e.to_string()),
+        Naming::Column => lib.db.add_column(&name).map(drop).map_err(|e| e.to_string()),
+    };
+    report(s, result);
+    if let Naming::Shelf(ids) = naming
+        && !ids.is_empty()
+    {
+        shelve(s, &ids, &name);
+    }
+}
+
+pub fn delete_search(s: &mut App, id: i64) {
+    let Some(lib) = &s.lib else { return };
+    let result = lib.db.delete_search(id).map_err(|e| e.to_string());
+    if s.nav == Nav::Search(id) {
+        s.nav = Nav::All;
+    }
+    report(s, result);
+}
+
+pub fn ask_remove(s: &mut App, ids: Vec<BookId>) {
+    s.sheet = Some(Sheet::Remove(ids));
+}
+
+pub fn remove(s: &mut App) {
+    let Some(Sheet::Remove(ids)) = s.sheet.take() else { return };
+    let Some(lib) = &s.lib else { return };
+    let result = rows(s, &ids).iter().try_for_each(|row| lib.remove(row));
+    for id in &ids {
+        s.covers.remove(id);
+    }
+    report(s, result);
+}
+
+pub fn edit(s: &mut App, ids: Vec<BookId>) {
+    let books = rows(s, &ids);
+    let Some(first) = books.first() else { return };
+    // With several books, a field starts empty and an empty field changes nothing.
+    let one = books.len() == 1;
+    let start = |value: String| TextEdit::new(if one { value } else { String::new() });
+    let number = if first.series_index > 0.0 { first.series_index.to_string() } else { String::new() };
+    s.sheet = Some(Sheet::Edit(Box::new(EditForm {
+        title: start(first.title.clone()),
+        author: start(first.author.clone()),
+        series: start(first.series.clone()),
+        number: start(number),
+        tags: start(first.tags.join(", ")),
+        rating: one.then_some(first.rating),
+        status: one.then_some(first.status),
+        columns: s.data.columns.iter().map(|c| (c.id, c.name.clone(), start(first.custom.get(&c.id).cloned().unwrap_or_default()))).collect(),
+        ids,
+    })));
+}
+
+pub fn save_edit(s: &mut App) {
+    let Some(Sheet::Edit(form)) = s.sheet.take() else { return };
+    let Some(lib) = &s.lib else { return };
+    let one = form.ids.len() == 1;
+    let typed = |edit: &TextEdit, old: &str| if one || !edit.text.trim().is_empty() { edit.text.trim().to_string() } else { old.to_string() };
+    let save = |row: &BookRow| -> rusqlite::Result<()> {
+        let tags = typed(&form.tags, &row.tags.join(", "));
+        let meta = Meta {
+            title: Some(typed(&form.title, &row.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| row.title.clone()),
+            author: typed(&form.author, &row.author),
+            series: typed(&form.series, &row.series),
+            series_index: typed(&form.number, &row.series_index.to_string()).parse().unwrap_or(0.0),
+            description: row.description.clone(),
+            published: row.published.clone(),
+            translator: row.translator.clone(),
+            language: String::new(),
+            tags: tags.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+        };
+        lib.db.set_meta(row.id, &meta)?;
+        if let Some(rating) = form.rating {
+            lib.db.set_rating(row.id, rating)?;
+        }
+        if let Some(status) = form.status {
+            lib.db.set_status(row.id, status)?;
+        }
+        for (column, _, edit) in &form.columns {
+            if one || !edit.text.trim().is_empty() {
+                lib.db.set_cell(row.id, *column, &edit.text)?;
+            }
+        }
+        Ok(())
+    };
+    let result = rows(s, &form.ids).iter().try_for_each(save).map_err(|e| e.to_string());
+    report(s, result);
+}
+
+pub fn fetch(s: &mut App, ids: Vec<BookId>) {
+    let books = rows(s, &ids);
+    if books.is_empty() {
+        return;
+    }
+    s.fetch = Some(Fetch::start(books, s.waker.clone(), s.demo));
+    s.screen = Screen::Fetch;
+}
+
+/// Writes every highlight and note to a Markdown file, book by book.
+pub fn export_highlights(s: &mut App, tx: &mut Tx) {
+    let mut out = String::from("# Highlights\n");
+    for book in &s.data.books {
+        let mine: Vec<_> = s.data.highlights.iter().filter(|h| h.book == book.id).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n## {}\n\n{}\n", book.title, book.author));
+        for h in mine {
+            out.push_str(&format!("\n> {}\n", h.text.replace('\n', "\n> ")));
+            if !h.note.is_empty() {
+                out.push_str(&format!("\nNote. {}\n", h.note));
+            }
+            let page = if h.page > 0 { format!(", page {}", h.page) } else { String::new() };
+            out.push_str(&format!("\n{}{page}, {}\n", h.label, views::day(h.created)));
+        }
+    }
+    let options = FileDialogOptions { title: "Export highlights".into(), file_name: Some("Highlights.md".into()), ..Default::default() }.filter("Markdown", &["md"]);
+    tx.save_file(options, move |s: &mut App, picked, _| {
+        if let Ok(Some(path)) = picked
+            && let Err(e) = std::fs::write(&path, &out)
+        {
+            s.notice = Some(format!("Could not write {}: {e}", path.display()));
+        }
+    });
+}

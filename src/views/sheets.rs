@@ -1,0 +1,106 @@
+//! The sheets that ask before the library changes: a name, a book's details, or leave to remove.
+
+use super::plural;
+use crate::actions;
+use crate::library::db::Status;
+use crate::state::{App, EditForm, Naming, Sheet};
+use crate::theme::{Palette, face, tracked};
+use crate::ui;
+use rune::{El, TextEdit, col, row, text};
+
+pub fn view(s: &App, sheet: &Sheet) -> El {
+    match sheet {
+        Sheet::Remove(ids) => remove(s, ids.len()),
+        Sheet::Name(naming, edit) => name(s, naming, edit),
+        Sheet::Edit(form) => edit(s, form),
+    }
+}
+
+fn title(words: impl Into<String>) -> El {
+    text(words).font(tracked(face(20.0, 500.0, 26.0), -0.01)).color(Palette::day().ink)
+}
+
+fn buttons(s: &App, confirm: El) -> El {
+    row().gap(12.0).justify_end().child(ui::button("cancel", "Cancel", s).on_press(|s: &mut App| s.sheet = None)).child(confirm.default_button())
+}
+
+fn remove(s: &App, count: usize) -> El {
+    let p = Palette::day();
+    let body = col().gap(8.0)
+        .child(title(format!("Remove {}?", plural(count, "book", "books"))))
+        .child(text("The files go to the Trash. Their highlights, notes and reading positions are deleted.").font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap());
+    ui::sheet("remove", 420.0, col().gap(20.0).child(body).child(buttons(s, ui::primary("confirm-remove", "Move to Trash").on_press(actions::remove))))
+}
+
+fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
+    let (heading, hint, verb) = match naming {
+        Naming::Shelf(_) => ("New shelf", "Name of the shelf", "Create shelf"),
+        Naming::Search => ("Save this search", "Name of the search", "Save search"),
+        Naming::Column => ("Add a column", "Name of the column", "Add column"),
+    };
+    let field = ui::field("name", edit, hint, |s: &mut App| match &mut s.sheet {
+        Some(Sheet::Name(_, edit)) => edit,
+        _ => &mut s.search,
+    });
+    let field = row().child(field.autofocus());
+    ui::sheet("name-sheet", 380.0, col().gap(20.0).child(title(heading)).child(field).child(buttons(s, ui::primary("confirm-name", verb).on_press(actions::confirm_name))))
+}
+
+fn form(s: &mut App) -> Option<&mut EditForm> {
+    match &mut s.sheet {
+        Some(Sheet::Edit(form)) => Some(form),
+        _ => None,
+    }
+}
+
+fn edit(s: &App, f: &EditForm) -> El {
+    let p = Palette::day();
+    let many = f.ids.len() > 1;
+    let hint = if many { "Leave as it is" } else { "" };
+    macro_rules! field {
+        ($key:literal, $name:literal, $field:ident) => {
+            ui::form_row($name, ui::field($key, &f.$field, hint, |s: &mut App| match &mut s.sheet {
+                Some(Sheet::Edit(form)) => &mut form.$field,
+                _ => &mut s.search,
+            }))
+        };
+    }
+    let rating = row().gap(4.0).center_y().children((1..=5u8).map(|n| {
+        let lit = f.rating.is_some_and(|r| r >= n);
+        ui::stars(1, if lit { p.ink } else { p.leader }).key(format!("rate-{n}")).role("button").label(format!("{n} stars")).padding(3.0)
+            .on_press(move |s: &mut App| {
+                if let Some(form) = form(s) {
+                    form.rating = Some(if form.rating == Some(n) { 0 } else { n });
+                }
+            })
+    }));
+    let states = [(Status::None, "Not started"), (Status::Reading, "Reading"), (Status::Want, "Want to read"), (Status::Finished, "Finished")];
+    let status = row().gap(4.0).children(states.into_iter().map(|(status, name)| {
+        ui::word(name, name, f.status == Some(status), &p).on_press(move |s: &mut App| {
+            if let Some(form) = form(s) {
+                form.status = Some(status);
+            }
+        })
+    }));
+    let mut fields = col().gap(10.0)
+        .child(field!("edit-title", "Title", title))
+        .child(field!("edit-author", "Author", author))
+        .child(field!("edit-series", "Series", series))
+        .child(field!("edit-number", "Number", number))
+        .child(field!("edit-tags", "Tags", tags))
+        .child(ui::form_row("Rating", rating))
+        .child(ui::form_row("Status", status));
+    for (i, (id, name, edit)) in f.columns.iter().enumerate() {
+        let field = ui::field(format!("edit-column-{id}"), edit, hint, move |s: &mut App| match &mut s.sheet {
+            Some(Sheet::Edit(form)) if i < form.columns.len() => &mut form.columns[i].2,
+            _ => &mut s.search,
+        });
+        fields = fields.child(ui::form_row(name, field));
+    }
+    let heading = if many { format!("Edit {} books", f.ids.len()) } else { "Edit book".to_string() };
+    let mut body = col().gap(20.0).child(title(heading));
+    if many {
+        body = body.child(text("An empty field leaves each book as it is.").font(face(12.0, 400.0, 16.0)).color(p.label));
+    }
+    ui::sheet("edit", 520.0, body.child(fields).child(buttons(s, ui::primary("confirm-edit", "Save").on_press(actions::save_edit))))
+}
