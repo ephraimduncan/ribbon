@@ -74,6 +74,67 @@ impl BookRow {
     }
 }
 
+/// The colour of a highlight.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tint {
+    #[default]
+    Yellow,
+    Green,
+    Blue,
+    Pink,
+    Orange,
+    Purple,
+}
+
+impl Tint {
+    pub const ALL: [Tint; 6] = [Tint::Yellow, Tint::Green, Tint::Blue, Tint::Pink, Tint::Orange, Tint::Purple];
+
+    pub fn name(self) -> &'static str {
+        ["Yellow", "Green", "Blue", "Pink", "Orange", "Purple"][self as usize]
+    }
+}
+
+/// How a highlight marks its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Stroke {
+    /// A band of colour behind the text, as a highlighter pen leaves.
+    #[default]
+    Marker,
+    Underline,
+    Strike,
+}
+
+impl Stroke {
+    pub const ALL: [Stroke; 3] = [Stroke::Marker, Stroke::Underline, Stroke::Strike];
+
+    pub fn name(self) -> &'static str {
+        ["Highlight", "Underline", "Strike through"][self as usize]
+    }
+}
+
+/// The colour and the stroke that the next highlight gets.
+pub type Pen = (Tint, Stroke);
+
+fn pen_from_db(tint: i64, stroke: i64) -> Pen {
+    (Tint::ALL.get(tint as usize).copied().unwrap_or_default(), Stroke::ALL.get(stroke as usize).copied().unwrap_or_default())
+}
+
+/// The reading of one book on one day.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Read {
+    pub book: BookId,
+    /// The day by the reader's own clock, counted from the start of the calendar.
+    pub day: i32,
+    pub seconds: i64,
+    pub words: i64,
+}
+
+/// The day that a time falls on by the reader's own clock, as `Read::day` counts days.
+pub fn day_of(seconds: i64) -> i32 {
+    use chrono::Datelike;
+    chrono::DateTime::from_timestamp(seconds, 0).map_or(0, |time| time.with_timezone(&chrono::Local).date_naive().num_days_from_ce())
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Highlight {
     pub id: i64,
@@ -86,6 +147,8 @@ pub struct Highlight {
     pub created: i64,
     pub label: String,
     pub page: u32,
+    pub tint: Tint,
+    pub stroke: Stroke,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,7 +170,7 @@ pub struct Named {
 }
 
 pub struct Db {
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 
 const SCHEMA: &str = "
@@ -128,7 +191,10 @@ CREATE TABLE IF NOT EXISTS cells (book INTEGER NOT NULL REFERENCES books(id) ON 
 CREATE TABLE IF NOT EXISTS highlights (
     id INTEGER PRIMARY KEY, book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, chapter INTEGER NOT NULL,
     start_block INTEGER NOT NULL, start_offset INTEGER NOT NULL, end_block INTEGER NOT NULL, end_offset INTEGER NOT NULL,
-    text TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0);
+    text TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0,
+    tint INTEGER NOT NULL DEFAULT 0, stroke INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS reading (book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, day INTEGER NOT NULL,
+    seconds INTEGER NOT NULL, words INTEGER NOT NULL, PRIMARY KEY (book, day));
 CREATE TABLE IF NOT EXISTS bookmarks (
     id INTEGER PRIMARY KEY, book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, chapter INTEGER NOT NULL,
     block INTEGER NOT NULL, offset INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
@@ -144,6 +210,13 @@ impl Db {
     fn prepare(conn: Connection) -> Result<Db> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        // A library made before highlights had a colour and a stroke gets the two columns.
+        for column in ["tint", "stroke"] {
+            let known: i64 = conn.query_row("SELECT count(*) FROM pragma_table_info('highlights') WHERE name = ?1", [column], |r| r.get(0))?;
+            if known == 0 {
+                conn.execute_batch(&format!("ALTER TABLE highlights ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"))?;
+            }
+        }
         Ok(Db { conn })
     }
 
@@ -230,25 +303,44 @@ impl Db {
 
     pub fn highlights(&self, book: Option<BookId>) -> Result<Vec<Highlight>> {
         self.conn
-            .prepare("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page FROM highlights WHERE ?1 IS NULL OR book = ?1 ORDER BY book, chapter, start_block, start_offset")?
+            .prepare("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke FROM highlights WHERE ?1 IS NULL OR book = ?1 ORDER BY book, chapter, start_block, start_offset")?
             .query_map([book], |r| {
                 let chapter = r.get::<_, i64>(2)? as usize;
                 let place = |block: usize, offset: usize| Ok::<_, rusqlite::Error>(Place { chapter, block: r.get::<_, i64>(block)? as usize, offset: r.get::<_, i64>(offset)? as usize });
-                Ok(Highlight { id: r.get(0)?, book: r.get(1)?, start: place(3, 4)?, end: place(5, 6)?, text: r.get(7)?, note: r.get(8)?, created: r.get(9)?, label: r.get(10)?, page: r.get(11)? })
+                let (tint, stroke) = pen_from_db(r.get(12)?, r.get(13)?);
+                Ok(Highlight { id: r.get(0)?, book: r.get(1)?, start: place(3, 4)?, end: place(5, 6)?, text: r.get(7)?, note: r.get(8)?, created: r.get(9)?, label: r.get(10)?, page: r.get(11)?, tint, stroke })
             })?
             .collect()
     }
 
     pub fn add_highlight(&self, h: &Highlight) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO highlights (book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![h.book, h.start.chapter as i64, h.start.block as i64, h.start.offset as i64, h.end.block as i64, h.end.offset as i64, h.text, h.note, h.created, h.label, h.page],
+            "INSERT INTO highlights (book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![h.book, h.start.chapter as i64, h.start.block as i64, h.start.offset as i64, h.end.block as i64, h.end.offset as i64, h.text, h.note, h.created, h.label, h.page, h.tint as i64, h.stroke as i64],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn set_note(&self, id: i64, note: &str) -> Result<()> {
         self.conn.execute("UPDATE highlights SET note = ?2 WHERE id = ?1", params![id, note]).map(drop)
+    }
+
+    pub fn set_pen(&self, id: i64, (tint, stroke): Pen) -> Result<()> {
+        self.conn.execute("UPDATE highlights SET tint = ?2, stroke = ?3 WHERE id = ?1", params![id, tint as i64, stroke as i64]).map(drop)
+    }
+
+    /// Adds time and words to what was read of a book on a day.
+    pub fn add_reading(&self, read: Read) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO reading (book, day, seconds, words) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(book, day) DO UPDATE SET seconds = seconds + ?3, words = words + ?4",
+                params![read.book, read.day, read.seconds, read.words],
+            )
+            .map(drop)
+    }
+
+    pub fn reading(&self) -> Result<Vec<Read>> {
+        self.conn.prepare("SELECT book, day, seconds, words FROM reading ORDER BY day")?.query_map([], |r| Ok(Read { book: r.get(0)?, day: r.get(1)?, seconds: r.get(2)?, words: r.get(3)? }))?.collect()
     }
 
     pub fn delete_highlight(&self, id: i64) -> Result<()> {

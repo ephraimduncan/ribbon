@@ -62,6 +62,7 @@ pub fn book_menu(s: &mut App, ids: Vec<BookId>, press: PointerPress, tx: &mut Tx
         .item(PopupItem::new("edit", "Edit…"))
         .submenu("Move to shelf", shelves.separator().item(PopupItem::new("new-shelf", "New shelf…")))
         .item(PopupItem::new("reveal", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" }).enabled(one))
+        .item(PopupItem::new("stats", "Statistics…").enabled(one))
         .separator()
         .item(PopupItem::new("want", "Want to read"))
         .item(PopupItem::new("finished", "Finished"))
@@ -78,6 +79,7 @@ pub fn book_menu(s: &mut App, ids: Vec<BookId>, press: PointerPress, tx: &mut Tx
             "fetch" => fetch(s, ids.clone()),
             "edit" => edit(s, ids.clone()),
             "new-shelf" => name_shelf(s, ids.clone()),
+            "stats" => s.sheet = Some(Sheet::Stats(ids[0])),
             "remove" => ask_remove(s, ids.clone()),
             "reveal" => {
                 if let (Some(lib), Some(row)) = (&s.lib, s.book(ids[0])) {
@@ -150,6 +152,14 @@ pub fn name_shelf(s: &mut App, ids: Vec<BookId>) {
     s.sheet = Some(Sheet::Name(Naming::Shelf(ids), TextEdit::new("")));
 }
 
+pub fn ask_backup(s: &mut App) {
+    s.sheet = Some(Sheet::Name(Naming::Backup, TextEdit::new("ribbon-library")));
+}
+
+pub fn ask_restore(s: &mut App) {
+    s.sheet = Some(Sheet::Name(Naming::Restore, TextEdit::new("ribbon-library")));
+}
+
 pub fn name_search(s: &mut App) {
     s.sheet = Some(Sheet::Name(Naming::Search, TextEdit::new("")));
 }
@@ -158,14 +168,20 @@ pub fn name_search(s: &mut App) {
 pub fn confirm_name(s: &mut App) {
     let Some(Sheet::Name(naming, edit)) = s.sheet.take() else { return };
     let name = edit.text.trim().to_string();
-    let Some(lib) = &s.lib else { return };
     if name.is_empty() {
         return;
     }
+    match naming {
+        Naming::Backup => return s.keep_backup(Some(name)),
+        Naming::Restore => return s.restore(name),
+        _ => {}
+    }
+    let Some(lib) = &s.lib else { return };
     let result = match &naming {
         Naming::Shelf(_) => lib.add_shelf(&name).map_err(|e| e.to_string()),
         Naming::Search => lib.db.save_search(&name, s.search.text.trim()).map_err(|e| e.to_string()),
         Naming::Column => lib.db.add_column(&name).map(drop).map_err(|e| e.to_string()),
+        Naming::Backup | Naming::Restore => Ok(()),
     };
     report(s, result);
     if let Naming::Shelf(ids) = naming

@@ -1,7 +1,9 @@
-//! Fetch metadata: look the chosen books up at Apple Books, Goodreads and Open Library, show
-//! what was found beside what the library has, and write in the parts the reader ticks.
+//! Fetch metadata: look the chosen books up at Apple Books, Goodreads, Open Library and
+//! Library Genesis, show what was found beside what the library has, and write in the parts
+//! the reader ticks.
 
 use crate::book::Meta;
+use crate::book::html::{self, Token};
 use crate::library::db::BookRow;
 use crate::state::{App, decode};
 use crate::theme::{self, Palette, RADIUS_COVER, face, italic, tabular};
@@ -15,6 +17,11 @@ use std::sync::mpsc::{Receiver, channel};
 pub const APPLE_BOOKS: &str = "Apple Books";
 pub const GOODREADS: &str = "Goodreads";
 pub const OPEN_LIBRARY: &str = "Open Library";
+pub const LIBGEN: &str = "Library Genesis";
+/// The mirror of Library Genesis that answers a search. Its mirrors come and go.
+const LIBGEN_SITE: &str = "https://libgen.li";
+/// How Ribbon names itself to the sites it asks.
+const AGENT: &str = "Ribbon/0.1 (ebook reader)";
 
 /// What a source says about a book. An empty field is one it does not have.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -226,7 +233,7 @@ pub fn view(s: &App) -> Option<El> {
     let p = Palette::day();
     let fetch = s.fetch.as_ref()?;
     let job = fetch.jobs.get(fetch.at)?;
-    let sources = format!("{}. {APPLE_BOOKS}, {GOODREADS} and {OPEN_LIBRARY}.", views::plural(fetch.jobs.len(), "book", "books"));
+    let sources = format!("{}. {APPLE_BOOKS}, {GOODREADS}, {OPEN_LIBRARY} and {LIBGEN}.", views::plural(fetch.jobs.len(), "book", "books"));
     let heading = col().gap(4.0)
         .child(text("Fetch metadata").font(face(15.0, 600.0, 20.0)).color(p.ink))
         .child(text(sources).font(face(13.0, 400.0, 18.0)).color(p.label).w_full().wrap());
@@ -350,7 +357,7 @@ fn fields(job: &Job, found: &Match, p: &Palette) -> El {
 fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).build().into();
     let get = |url: &str| -> Result<Vec<u8>, String> {
-        let mut answer = agent.get(url).header("User-Agent", "Ribbon/0.1 (ebook reader)").call().map_err(|e| e.to_string())?;
+        let mut answer = agent.get(url).header("User-Agent", AGENT).call().map_err(|e| e.to_string())?;
         answer.body_mut().read_to_vec().map_err(|e| e.to_string())
     };
     let json = |url: &str| get(url).and_then(|body| serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()));
@@ -380,12 +387,27 @@ fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
             m
         }).collect::<Vec<_>>())
     };
-    let answers: [Result<Vec<Match>, String>; 3] = std::thread::scope(|scope| {
-        let asked = (scope.spawn(apple), scope.spawn(goodreads), scope.spawn(open));
-        [asked.0.join(), asked.1.join(), asked.2.join()].map(|answer| answer.unwrap_or_else(|_| Err("the search stopped".into())))
+    // Library Genesis answers with a page for people. The page lists the files it has of a
+    // book. Only what the list says about the book is read: no file is fetched.
+    let libgen = || {
+        let url = format!("{LIBGEN_SITE}/index.php?req={words}&columns%5B%5D=t&columns%5B%5D=a&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&filesuns=all");
+        let mut answer = agent.get(&url).header("User-Agent", AGENT).header("Cookie", "covers=on").call().map_err(|e| e.to_string())?;
+        let page = answer.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        Ok(nearest(title, author, self::libgen(&page)).into_iter().map(|(mut m, cover)| {
+            // The site gives a cover only to a request that comes from one of its own pages.
+            m.cover = cover.and_then(|path| {
+                let mut answer = agent.get(&format!("{LIBGEN_SITE}{path}")).header("User-Agent", AGENT).header("Referer", &format!("{LIBGEN_SITE}/")).call().ok()?;
+                answer.body_mut().read_to_vec().ok().filter(|picture| !picture.is_empty())
+            });
+            m
+        }).collect::<Vec<_>>())
+    };
+    let answers: [Result<Vec<Match>, String>; 4] = std::thread::scope(|scope| {
+        let asked = (scope.spawn(apple), scope.spawn(goodreads), scope.spawn(open), scope.spawn(libgen));
+        [asked.0.join(), asked.1.join(), asked.2.join(), asked.3.join()].map(|answer| answer.unwrap_or_else(|_| Err("the search stopped".into())))
     });
     if answers.iter().all(Result::is_err) {
-        let failures = [APPLE_BOOKS, GOODREADS, OPEN_LIBRARY].iter().zip(&answers).map(|(source, answer)| format!("{source}: {}", answer.as_ref().err().map_or("", String::as_str)));
+        let failures = [APPLE_BOOKS, GOODREADS, OPEN_LIBRARY, LIBGEN].iter().zip(&answers).map(|(source, answer)| format!("{source}: {}", answer.as_ref().err().map_or("", String::as_str)));
         return Err(failures.collect::<Vec<_>>().join(". "));
     }
     Ok(answers.into_iter().flatten().flatten().collect())
@@ -419,7 +441,7 @@ fn strings(value: &Value) -> Vec<String> {
 
 /// Plain text from a description that can have markup in it.
 fn plain(words: &str) -> String {
-    crate::book::html::blocks(words).blocks.iter().map(|b| b.text.replace('\n', " ")).collect::<Vec<_>>().join(" ")
+    html::blocks(words).blocks.iter().map(|b| b.text.replace('\n', " ")).collect::<Vec<_>>().join(" ")
 }
 
 /// The matches in an Apple Books search answer, each with the address of its cover.
@@ -474,6 +496,51 @@ fn goodreads_page(page: &str) -> (String, String) {
     (plain(&description.unwrap_or_default()), year.unwrap_or_default())
 }
 
+/// The books in a Library Genesis search page, each with the path of its cover on the site.
+///
+/// A row of the list has a cell for the cover when the site shows covers, then the title, the
+/// authors, the publisher, the year and the language, and then cells about the file.
+fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
+    let mut out = Vec::new();
+    let (mut cells, mut cover): (Vec<String>, Option<String>) = (Vec::new(), None);
+    // Inside `<i>` and `<span>` are numbers and badges, which are not part of what a cell says.
+    let (mut in_cell, mut aside) = (false, 0u32);
+    for token in html::tokens(page) {
+        match token {
+            Token::Tag(tag) => match (tag.name.as_str(), tag.close) {
+                ("tr", false) => (cells, cover) = (Vec::new(), None),
+                ("td", false) => {
+                    cells.push(String::new());
+                    (in_cell, aside) = (true, 0);
+                }
+                ("td", true) => in_cell = false,
+                ("img", false) if cells.len() == 1 => cover = tag.attr("src").filter(|src| src.contains("/covers/")).map(|src| src.replace("_small", "")),
+                ("i" | "span", false) if !tag.empty => aside += 1,
+                ("i" | "span", true) => aside = aside.saturating_sub(1),
+                ("tr", true) => {
+                    let Some(first @ (0 | 1)) = cells.len().checked_sub(9) else { continue };
+                    let cell = |i: usize| html::squash(&cells[first + i]);
+                    // "Melville, Herman; Parker, Hershel" is two authors, each with the family name first.
+                    let authors = cell(1).split(';').map(|name| match name.split_once(',') {
+                        Some((family, given)) => format!("{} {}", given.trim(), family.trim()),
+                        None => name.trim().to_string(),
+                    }).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", ");
+                    let m = Match { source: LIBGEN, title: cell(0), author: authors, published: cell(3).chars().filter(char::is_ascii_digit).take(4).collect(), ..Match::default() };
+                    out.push((m, cover.take()));
+                }
+                _ => {}
+            },
+            Token::Text(text) if in_cell && aside == 0 => {
+                if let Some(cell) = cells.last_mut() {
+                    cell.push_str(&html_escape::decode_html_entities(text));
+                }
+            }
+            Token::Text(_) => {}
+        }
+    }
+    out
+}
+
 /// The matches in an Open Library search answer, each with its work's path and cover number.
 fn open_library(found: &Value) -> Vec<(Match, (String, Option<u64>))> {
     found["docs"].as_array().into_iter().flatten().map(|doc| {
@@ -497,7 +564,7 @@ fn open_library(found: &Value) -> Vec<(Match, (String, Option<u64>))> {
 /// A work's description, which Open Library gives as a string or as an object holding one.
 fn description(work: &Value) -> String {
     let words = work["description"].as_str().or_else(|| work["description"]["value"].as_str()).unwrap_or_default();
-    crate::book::html::squash(&words.split("----------").next().unwrap_or_default().replace(['*', '_'], ""))
+    html::squash(&words.split("----------").next().unwrap_or_default().replace(['*', '_'], ""))
 }
 
 #[cfg(test)]
@@ -538,6 +605,21 @@ mod tests {
         let page = r#"{"Contributor:1":{"name":"A","description":"The author."},"Book:2":{"title":"Frugality","titleComplete":"Frugality","description":"An \"old\" principle.\u003cbr /\u003eIt works.","details":{"publicationTime":852105600000}}}"#;
         assert_eq!(goodreads_page(page), ("An \"old\" principle. It works.".to_string(), "1997".to_string()));
         assert_eq!(goodreads_page("<html>Sign in</html>"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn reads_a_library_genesis_page() {
+        let page = r#"<table id="tablelibgen"><thead><tr><th>Title</th></tr></thead><tbody>
+            <tr><td><a href="edition.php?id=1"><img src="/covers/4502000/ceea_small.jpg"></a></td>
+            <td><a title="x" href="edition.php?id=1">Frugality <i></i></a><br><a href="edition.php?id=1"><i><font color="green"> 9789988779719</font></a></i> <nobr><span class="badge">b</span> <span class="badge badge-secondary"">l 4502233</span></nobr></td>
+            <td>Heward-Mills, Dag; Parker, Hershel</td><td>Parchment House</td><td><nobr>1997</nobr></td><td>English</td><td>20</td>
+            <td><nobr><a href="/file.php?id=1">60 kB</a></nobr></td><td>epub</td><td><nobr><a href="/ads.php?md5=ceea">1</a></nobr></td></tr>
+            <tr><td><script>ads</script></td><td></td></tr></tbody></table>"#;
+        let found = libgen(page);
+        assert_eq!(found.len(), 1);
+        let (m, cover) = &found[0];
+        assert_eq!((m.title.as_str(), m.author.as_str(), m.published.as_str()), ("Frugality", "Dag Heward-Mills, Hershel Parker", "1997"));
+        assert_eq!(cover.as_deref(), Some("/covers/4502000/ceea.jpg"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ pub mod view;
 
 use crate::book::{Book, Kind};
 use crate::library::Library;
-use crate::library::db::{BookRow, Bookmark, Highlight, Place, Reading};
+use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
 use crate::theme::Palette;
 use flow::{Column, Flow, Type};
 use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
@@ -174,6 +174,8 @@ pub struct Reader {
     pub panel: Option<Panel>,
     pub appearance: bool,
     pub highlights: Vec<Highlight>,
+    /// The colour and the stroke of the next highlight: those of the last one made.
+    pub pen: Pen,
     pub bookmarks: Vec<Bookmark>,
     pub picked: Option<Picked>,
     pub note: Option<NoteDraft>,
@@ -194,6 +196,10 @@ pub struct Reader {
     /// The first row of each chapter in the scroll layout, which lists every block of the book.
     pub starts: Vec<usize>,
     publisher: Option<&'static str>,
+    /// The words in the book, counted once.
+    words: usize,
+    /// When the reader last moved through the book, and how far through it was then.
+    moved: Cell<(i64, f64)>,
     last_tick: f64,
     pictures: RefCell<Pictures>,
     waker: Option<Waker>,
@@ -232,8 +238,15 @@ impl Reader {
             starts.push(rows);
             rows += chapter.blocks.len();
         }
+        let pen = lib.db.setting("pen").and_then(|pen| {
+            let (tint, stroke) = pen.split_once(',')?;
+            Some((*Tint::ALL.get(tint.parse::<usize>().ok()?)?, *Stroke::ALL.get(stroke.parse::<usize>().ok()?)?))
+        });
         let mut reader = Reader {
             highlights: lib.db.highlights(Some(row.id)).unwrap_or_default(),
+            pen: pen.unwrap_or_default(),
+            words: book.words(),
+            moved: Cell::new((crate::state::now(), row.progress)),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
             flow: RefCell::new(Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 0.0, tallest: 720.0 }, &book)),
             row,
@@ -495,7 +508,7 @@ impl Reader {
             let line = line.rsplit_once(' ').map_or(line.clone(), |(head, _)| head.to_string());
             if from > 0 { format!("…{line}") } else { line }
         });
-        let words = (self.book.words() as f64 * (1.0 - progress)) as u32;
+        let words = (self.words as f64 * (1.0 - progress)) as u32;
         let reading = Reading { label: self.label_at(self.place), excerpt: excerpt.unwrap_or_default(), page: self.page_number(self.place) as u32, pages: pages as u32, minutes_left: words / 250 };
         // The last page of the last chapter is the end of the book.
         let last = self.place.chapter + 1 == self.book.chapters.len() && self.local_page(self.place) + self.spread().pages >= self.column(self.place.chapter).pages(self.spread().height);
@@ -505,6 +518,20 @@ impl Reader {
     pub fn save(&self, lib: &Library, now: i64) {
         let (progress, reading) = self.reading();
         let _ = lib.db.save_place(self.row.id, self.place, progress, &reading, now);
+        self.log(lib, progress, now);
+    }
+
+    /// Adds the time since the reader last moved through the book, and the words passed in
+    /// it, to the day's reading. A long pause is not reading, and a jump is not words read.
+    fn log(&self, lib: &Library, progress: f64, now: i64) {
+        const IDLE: i64 = 300;
+        const FASTEST_WORDS_A_SECOND: f64 = 15.0;
+        let (then, from) = self.moved.replace((now, progress));
+        let seconds = now - then;
+        if (1..=IDLE).contains(&seconds) {
+            let words = ((progress - from).max(0.0) * self.words as f64).min(seconds as f64 * FASTEST_WORDS_A_SECOND) as i64;
+            let _ = lib.db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words });
+        }
     }
 
     pub fn save_look(&self, lib: &Library) {
@@ -545,12 +572,28 @@ impl Reader {
     /// Marks the selected text. Nothing is asked; ⌘Z takes it back.
     pub fn highlight(&mut self, lib: &Library, now: i64) -> Option<i64> {
         let picked = self.picked.take()?;
-        let mark = Highlight { id: 0, book: self.row.id, start: picked.start, end: picked.end, text: picked.text, note: String::new(), created: now, label: self.label_at(picked.start), page: self.page_number(picked.start) as u32 };
+        let (tint, stroke) = self.pen;
+        let mark = Highlight { id: 0, book: self.row.id, start: picked.start, end: picked.end, text: picked.text, note: String::new(), created: now, label: self.label_at(picked.start), page: self.page_number(picked.start) as u32, tint, stroke };
         let id = lib.db.add_highlight(&mark).ok()?;
         self.highlights.push(Highlight { id, ..mark });
         self.highlights.sort_by_key(|h| (h.start, h.end));
         self.undo.push(id);
         Some(id)
+    }
+
+    /// Chooses the colour and the stroke of the highlights to come, and remembers them.
+    pub fn set_pen(&mut self, lib: &Library, pen: Pen) {
+        self.pen = pen;
+        let _ = lib.db.set_setting("pen", &format!("{},{}", pen.0 as u8, pen.1 as u8));
+    }
+
+    /// Gives a highlight that is there another colour and stroke.
+    pub fn repen(&mut self, lib: &Library, id: i64, pen: Pen) {
+        if lib.db.set_pen(id, pen).is_ok()
+            && let Some(mark) = self.highlights.iter_mut().find(|h| h.id == id)
+        {
+            (mark.tint, mark.stroke) = pen;
+        }
     }
 
     pub fn remove_highlight(&mut self, lib: &Library, id: i64) {

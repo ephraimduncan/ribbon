@@ -3,10 +3,14 @@
 use crate::book;
 use crate::fetch::Fetch;
 use crate::library::Library;
-use crate::library::db::{BookId, BookRow, Highlight, Named, Status};
+use crate::library::backup;
+use crate::library::db::{BookId, BookRow, Highlight, Named, Read, Status};
 use crate::library::search::{Context, Query};
 use crate::reader::Reader;
 use rune::{Pixels, TextEdit, Waker};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -27,6 +31,7 @@ pub enum Nav {
     Want,
     Finished,
     Highlights,
+    Stats,
     /// A shelf by the name of its folder. The empty name is the books on no shelf.
     Shelf(String),
     Series(String),
@@ -55,6 +60,8 @@ pub struct Sort {
 /// A question the window asks before it goes on.
 pub enum Sheet {
     Remove(Vec<BookId>),
+    /// The reading statistics of one book.
+    Stats(BookId),
     Edit(Box<EditForm>),
     /// Asks for a name: of a new shelf (with the books to put on it), a saved search or a column.
     Name(Naming, TextEdit),
@@ -65,6 +72,20 @@ pub enum Naming {
     Shelf(Vec<BookId>),
     Search,
     Column,
+    /// The repository on GitHub to make for the backup.
+    Backup,
+    /// The repository on GitHub to fetch a library from.
+    Restore,
+}
+
+/// Where the backup of the library stands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Backup {
+    Off,
+    /// GitHub has every change, since this time where the app saw it go.
+    Saved(Option<i64>),
+    Saving,
+    Failed(String),
 }
 
 pub struct EditForm {
@@ -88,6 +109,8 @@ pub struct Data {
     pub searches: Vec<Named>,
     pub columns: Vec<Named>,
     pub highlights: Vec<Highlight>,
+    /// The time and the words read, by book and day.
+    pub reading: Vec<Read>,
 }
 
 pub struct App {
@@ -111,6 +134,10 @@ pub struct App {
     pub anchor: Option<BookId>,
     /// The cover under the pointer, which shows its tick box.
     pub over: Option<BookId>,
+    /// The day under the pointer in a chart of reading, which the chart then spells out.
+    pub pointed: Option<i32>,
+    /// The sections of the sidebar that are folded away, by their titles.
+    pub folded: BTreeSet<String>,
     pub covers: HashMap<BookId, Pixels>,
     pub hover: Option<&'static str>,
     pub sheet: Option<Sheet>,
@@ -120,6 +147,15 @@ pub struct App {
     pub incoming: VecDeque<PathBuf>,
     pub incoming_total: usize,
     pub notice: Option<String>,
+    backup: Arc<Mutex<Backup>>,
+    /// Set when the library changes, for the thread that keeps the backup.
+    changed: Arc<AtomicBool>,
+    /// The thread that keeps the backup is running.
+    keeping: bool,
+    /// The state of the backup that the window last drew.
+    backup_seen: Backup,
+    /// A library on its way from GitHub: its folder, or why it did not come.
+    restoring: Option<Receiver<Result<PathBuf, String>>>,
     pub waker: Option<Waker>,
     /// A scene for a snapshot: nothing is written outside the scratch folder and nothing is fetched.
     pub demo: bool,
@@ -152,6 +188,8 @@ impl App {
             selected: BTreeSet::new(),
             anchor: None,
             over: None,
+            pointed: None,
+            folded: BTreeSet::new(),
             covers: HashMap::new(),
             hover: None,
             sheet: None,
@@ -160,6 +198,11 @@ impl App {
             incoming: VecDeque::new(),
             incoming_total: 0,
             notice: None,
+            backup: Arc::new(Mutex::new(Backup::Off)),
+            changed: Arc::new(AtomicBool::new(false)),
+            keeping: false,
+            backup_seen: Backup::Off,
+            restoring: None,
             waker: None,
             demo: false,
         }
@@ -178,15 +221,20 @@ impl App {
     }
 
     pub fn open_library(&mut self, root: &Path) {
+        // A folder that came from a backup has the records but no database yet.
+        let from_backup = !root.join(crate::library::DB_NAME).exists() && root.join(backup::RECORDS).exists();
         match Library::open(root) {
             Ok(lib) => {
-                if let Err(e) = lib.sync(self.time()) {
+                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(()) });
+                if let Err(e) = read {
                     self.notice = Some(e);
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
+                self.folded = lib.db.setting("folded").unwrap_or_default().split('|').filter(|title| !title.is_empty()).map(String::from).collect();
                 self.lib = Some(lib);
                 self.screen = Screen::Library;
                 self.refresh();
+                self.resume_backup();
             }
             Err(e) => self.notice = Some(e),
         }
@@ -208,8 +256,126 @@ impl App {
         }
     }
 
+    pub fn backup(&self) -> Backup {
+        self.backup.lock().map_or(Backup::Off, |state| state.clone())
+    }
+
+    /// Starts to keep the backup of a library that has one. The app wakes for the news of
+    /// it, so this waits for the waker that the window gives.
+    pub fn resume_backup(&mut self) {
+        if self.waker.is_some() && self.lib.as_ref().is_some_and(|lib| backup::is_on(&lib.root)) {
+            self.keep_backup(None);
+        }
+    }
+
+    /// Keeps the backup up to date from a thread of its own: twice a minute it saves the
+    /// library if something changed. With `create`, it first makes the repository of that
+    /// name on GitHub and sends the library there.
+    pub fn keep_backup(&mut self, create: Option<String>) {
+        let Some(root) = self.lib.as_ref().map(|lib| lib.root.clone()) else { return };
+        if self.demo || self.keeping {
+            return;
+        }
+        self.keeping = true;
+        let (state, changed, waker) = (self.backup.clone(), self.changed.clone(), self.waker.clone());
+        // A library that was open before now may have changes that are not saved yet.
+        changed.store(true, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let tell = |next: Backup| {
+                if let Ok(mut state) = state.lock() {
+                    *state = next;
+                }
+                if let Some(wake) = &waker {
+                    wake();
+                }
+            };
+            let mut create = create;
+            if create.is_none() {
+                tell(Backup::Saved(None));
+            }
+            loop {
+                if create.is_none() {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    if !changed.swap(false, Ordering::Relaxed) {
+                        continue;
+                    }
+                }
+                tell(Backup::Saving);
+                let saved = Library::open(&root).and_then(|lib| match create.take() {
+                    Some(name) => backup::start(&lib, &name),
+                    None => backup::save(&lib),
+                });
+                match saved {
+                    Ok(()) => tell(Backup::Saved(Some(now()))),
+                    Err(e) => {
+                        tell(Backup::Failed(e));
+                        // With no repository on GitHub there is nothing to try again.
+                        if !backup::is_on(&root) {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Asks for a backup at the next look, whether or not the library changed. False when the
+    /// library has no repository on GitHub to send it to.
+    pub fn back_up_soon(&mut self) -> bool {
+        let on = self.lib.as_ref().is_some_and(|lib| backup::is_on(&lib.root));
+        if on {
+            self.changed.store(true, Ordering::Relaxed);
+            self.resume_backup();
+        } else {
+            // The thread gave up when GitHub got no repository. The next try starts another.
+            self.keeping = false;
+            if let Ok(mut state) = self.backup.lock() {
+                *state = Backup::Off;
+            }
+        }
+        on
+    }
+
+    /// Whether the backup stands otherwise than when this was last asked.
+    pub fn backup_news(&mut self) -> bool {
+        let now = self.backup();
+        let news = now != self.backup_seen;
+        self.backup_seen = now;
+        news
+    }
+
+    /// Fetches a backup from GitHub into the place where the library goes, on a thread.
+    pub fn restore(&mut self, repository: String) {
+        let (send, done) = std::sync::mpsc::channel();
+        let (into, waker) = (self.location.clone(), self.waker.clone());
+        self.notice = Some(format!("Fetching {repository} from GitHub…"));
+        self.restoring = Some(done);
+        std::thread::spawn(move || {
+            let _ = send.send(backup::restore(&repository, &into).map(|()| into));
+            if let Some(wake) = waker {
+                wake();
+            }
+        });
+    }
+
+    /// Opens the library that a restore fetched, once it is here. True when there was news.
+    pub fn finish_restore(&mut self) -> bool {
+        let Some(fetched) = self.restoring.as_ref().and_then(|done| done.try_recv().ok()) else { return false };
+        self.restoring = None;
+        match fetched {
+            Ok(root) => {
+                self.notice = None;
+                self.location = root;
+                self.create_library();
+            }
+            Err(e) => self.notice = Some(e),
+        }
+        true
+    }
+
     /// Reads the library again after a change.
     pub fn refresh(&mut self) {
+        self.changed.store(true, Ordering::Relaxed);
         let Some(lib) = &self.lib else { return };
         let db = &lib.db;
         self.data = Data {
@@ -218,6 +384,7 @@ impl App {
             searches: db.searches().unwrap_or_default(),
             columns: db.columns().unwrap_or_default(),
             highlights: db.highlights(None).unwrap_or_default(),
+            reading: db.reading().unwrap_or_default(),
         };
         self.selected.retain(|id| self.data.books.iter().any(|b| b.id == *id));
         for book in self.data.books.iter().filter(|b| b.has_cover) {
@@ -251,7 +418,7 @@ impl App {
             _ => None,
         };
         self.data.books.iter().filter(|b| match nav {
-            Nav::All | Nav::Highlights => true,
+            Nav::All | Nav::Highlights | Nav::Stats => true,
             Nav::Reading => b.status == Status::Reading,
             Nav::Want => b.status == Status::Want,
             Nav::Finished => b.status == Status::Finished,
@@ -342,6 +509,16 @@ impl App {
         self.nav = nav;
         self.selected.clear();
         self.anchor = None;
+    }
+
+    /// Folds a section of the sidebar away, or opens it again, and remembers which are folded.
+    pub fn fold(&mut self, section: &str) {
+        if !self.folded.remove(section) {
+            self.folded.insert(section.to_string());
+        }
+        if let Some(lib) = &self.lib {
+            let _ = lib.db.set_setting("folded", &self.folded.iter().map(String::as_str).collect::<Vec<_>>().join("|"));
+        }
     }
 
     /// Ticks every book on screen, or takes every tick off.

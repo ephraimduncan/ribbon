@@ -5,7 +5,7 @@ use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, numbered, parse_key};
 use crate::book::html::Align as Side;
 use crate::library::Library;
-use crate::library::db::Place;
+use crate::library::db::{Highlight, Place, Stroke, Tint};
 use crate::state::{App, Screen};
 use crate::theme::{self, Palette, RADIUS_CONTROL, face, family, old_style, tabular, tracked};
 use crate::ui;
@@ -253,19 +253,47 @@ fn floating(r: &Reader, chapter: usize, line_top: impl Fn(usize, usize) -> Optio
     }
     let picked = r.picked.as_ref().filter(|picked| picked.end.chapter == chapter)?;
     let y = line_top(picked.end.block, picked.end.offset.saturating_sub(1))?;
-    Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(selection_menu()))
+    Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(selection_menu(r)))
 }
 
-fn selection_menu() -> El {
-    let swatch = el().size(9.0, 9.0).radius(2.0).fill(theme::mark());
-    let highlight = ui::marked_bar_item("menu-highlight", Some(swatch), "Highlight").on_press_tx(|s: &mut App, tx: &mut Tx| {
-        act(s, |r, lib, now| {
-            r.highlight(lib, now);
-        });
-        tx.clear_text_selection();
+/// The menu over selected text: a colour to mark it in, the stroke of the mark, and what
+/// else can be done with the text.
+fn selection_menu(r: &Reader) -> El {
+    let day = Palette::day();
+    let (tint, stroke) = r.pen;
+    let chosen = theme::rgb(0x3A3A3A);
+    let colours = Tint::ALL.into_iter().map(|t| {
+        let mut dot = el().size(16.0, 16.0).radius(8.0).fill(theme::tint(t).0);
+        if t == tint {
+            dot = dot.box_shadow(theme::ring(2.0, day.ink)).box_shadow(theme::ring(3.5, day.wall));
+        }
+        ui::pressable(row().key(format!("tint-{}", t.name())).role("button").label(format!("{} in {}", stroke.name(), t.name().to_lowercase())).size(26.0, 28.0).center().radius(5.0).child(dot))
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                act(s, |r, lib, now| {
+                    r.set_pen(lib, (t, r.pen.1));
+                    r.highlight(lib, now);
+                });
+                tx.clear_text_selection();
+            })
     });
+    // Each stroke shows on a letter, in the colour that is chosen.
+    let strokes = Stroke::ALL.into_iter().map(|st| {
+        let (band, line) = theme::tint(tint);
+        let letter = rich("A", if st == Stroke::Underline { vec![Span::new(0, 1).underline(line)] } else { Vec::new() }).font(face(14.0, 600.0, 18.0)).color(day.wall);
+        let letter = match st {
+            Stroke::Marker => letter.text_highlights([TextHighlight::new(0..1, band).radius(3.0).pad(3.0).vpad(0.0).color(day.ink)]),
+            Stroke::Underline => letter,
+            Stroke::Strike => letter.strike(0, 1, Some(line)),
+        };
+        let item = row().key(format!("stroke-{}", st.name())).role("radio").label(st.name()).checked(st == stroke).size(28.0, 28.0).center().radius(5.0).hover_fill(chosen).child(letter);
+        ui::pressable(if st == stroke { item.fill(chosen) } else { item }).on_press(move |s: &mut App| act(s, |r, lib, _| r.set_pen(lib, (r.pen.0, st))))
+    });
+    let rule = || el().w(1.0).h(16.0).mx(5.0).fill(theme::rgb(0x4A4A4A));
     ui::floating_bar("selection-menu").keeps_text_selection()
-        .child(highlight)
+        .child(row().key("tints").role("group").px(4.0).children(colours))
+        .child(rule())
+        .child(row().key("strokes").role("radiogroup").gap(2.0).children(strokes))
+        .child(rule())
         .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
             act(s, |r, lib, now| {
                 if let Some(id) = r.highlight(lib, now) {
@@ -360,8 +388,18 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 }
             });
             let rules = laid.links.iter().filter(|_| !heading).map(|(range, _)| Span::new(range.start, range.end).underline(p.leader));
+            // The part of each highlight that is in this block, as a range of the text on screen.
+            let source = &r.book.chapters[chapter].blocks[index].text;
+            let marked: Vec<(std::ops::Range<usize>, &Highlight)> = r.highlights.iter().filter(|h| h.start.chapter == chapter && h.start.block <= index && index <= h.end.block).filter_map(|h| {
+                let from = if h.start.block == index { h.start.offset } else { 0 };
+                let to = if h.end.block == index { h.end.offset } else { source.len() };
+                let range = laid.display_at(from)..laid.display_at(to);
+                (range.start < range.end).then_some((range, h))
+            }).collect();
+            let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
+            let underlines = with(Stroke::Underline).map(|(range, h)| Span::new(range.start, range.end).underline(theme::tint(h.tint).1));
             let inset = if quote { ty.indent() } else { 0.0 };
-            let mut words = rich(laid.display.clone(), spans.chain(rules).collect()).key(key).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
+            let mut words = rich(laid.display.clone(), spans.chain(rules).chain(underlines).collect()).key(key).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
                 .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
             words = match laid.align {
                 Side::Center => words.align(Align::Center),
@@ -382,14 +420,9 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             for hyphen in &laid.hyphens {
                 words = words.uncopied(hyphen.clone());
             }
-            let source = &r.book.chapters[chapter].blocks[index].text;
-            let marks = r.highlights.iter().filter(|h| h.start.chapter == chapter && h.start.block <= index && index <= h.end.block).filter_map(|h| {
-                let from = if h.start.block == index { h.start.offset } else { 0 };
-                let to = if h.end.block == index { h.end.offset } else { source.len() };
-                let range = laid.display_at(from)..laid.display_at(to);
-                (range.start < range.end).then(|| TextHighlight::new(range, theme::mark()).radius(2.0).pad(1.0).vpad(0.0).color(Palette::day().ink))
-            });
-            let words = words.text_highlights(marks);
+            // The ink over a band is the day's, so that the words stay dark on a dark page.
+            let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink));
+            let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
             if heading {
                 el().w(width).pt(ty.line).child(words)
             } else if quote {
@@ -476,7 +509,7 @@ fn scroll_row(s: &App, i: usize) -> El {
     if room >= 43.0 + 192.0 + 12.0 {
         for mark in r.highlights.iter().filter(|h| !h.note.is_empty() && h.start.chapter == chapter && h.start.block == index) {
             let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, laid.line_top(mark.start.offset, line) + 5.0).w(192.0).pl(12.0).gap(6.0)
-                .border_sides([0.0, 0.0, 0.0, 3.0], theme::mark())
+                .border_sides([0.0, 0.0, 0.0, 3.0], theme::tint(mark.tint).1)
                 .child(text(&mark.note).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
                 .child(text(crate::views::day(mark.created)).font(face(12.0, 400.0, 16.0)).color(p.label));
             cell = cell.child(note);
@@ -525,11 +558,12 @@ fn go_to(place: Place) -> impl Fn(&mut App) {
     })
 }
 
-/// A row of a side list: an optional number, a name, the leader and a page.
-fn side_row(key: String, number: Option<u32>, name: &str, page: Option<usize>, here: bool, p: &Palette) -> El {
+/// A row of a side list: a number where the list has a column of them, a name, the leader
+/// and a page.
+fn side_row(key: String, number: Option<String>, name: &str, page: Option<usize>, here: bool, p: &Palette) -> El {
     let figures = tabular(face(12.0, 400.0, 16.0));
     let mut line = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
-        .child(text(number.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label).w(18.0))
+        .children(number.map(|number| text(number).font(figures).color(p.label).w(18.0)))
         .child(ui::label(name.replace('\n', " "), p).shrink().truncate())
         .child(ui::leader(p))
         .child(text(page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label));
@@ -542,8 +576,11 @@ fn side_row(key: String, number: Option<u32>, name: &str, page: Option<usize>, h
 fn contents(r: &Reader, p: &Palette) -> El {
     let here = r.toc_at(r.place);
     let laid = |chapter: usize| r.flow.borrow().laid(chapter);
+    // A book whose chapters have no numbers has no column for them.
+    let numbers = r.book.toc.iter().any(|entry| numbered(&entry.title).0.is_some());
     col().key("contents").w_full().children(r.book.toc.iter().enumerate().map(|(i, entry)| {
         let (number, name) = numbered(&entry.title);
+        let number = numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
         let name = if name.is_empty() { entry.title.clone() } else { name };
         let place = Place { chapter: entry.chapter, block: entry.block, offset: 0 };
         let page = laid(entry.chapter).map(|_| r.page_number(place));
@@ -587,12 +624,20 @@ fn marked(r: &Reader, p: &Palette) -> El {
         if !mark.note.is_empty() {
             cell = cell.child(text(&mark.note).font(face(12.0, 400.0, 17.0).italic()).color(p.label).w_full().wrap().max_lines(2));
         }
-        cell.child(text(format!("{} · page {}", mark.label, mark.page)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).w_full().truncate())
+        let pen = (mark.tint, mark.stroke);
+        let place = row().gap(6.0).center_y()
+            .child(el().size(8.0, 8.0).radius(4.0).fill(theme::tint(mark.tint).1))
+            .child(text(format!("{} · page {}", mark.label, mark.page)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).grow(1.0).min_w(0.0).truncate());
+        cell.child(place)
             .on_press(go_to(mark.start))
             .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
-                let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).item(PopupItem::new("remove", "Remove highlight"));
-                tx.popup_menu(menu, press, move |s: &mut App, picked, _| act(s, |r, lib, _| match picked.as_deref() {
-                    Some("remove") => r.remove_highlight(lib, id),
+                let colours = Tint::ALL.into_iter().fold(PopupMenu::new(), |menu, t| menu.item(PopupItem::new(format!("tint:{}", t as u8), t.name()).checked(t == pen.0)));
+                let strokes = Stroke::ALL.into_iter().fold(PopupMenu::new(), |menu, st| menu.item(PopupItem::new(format!("stroke:{}", st as u8), st.name()).checked(st == pen.1)));
+                let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).submenu("Colour", colours).submenu("Style", strokes).separator().item(PopupItem::new("remove", "Remove highlight"));
+                tx.popup_menu(menu, press, move |s: &mut App, picked, _| act(s, |r, lib, _| match picked.as_deref().map(|picked| picked.split_once(':').unwrap_or((picked, ""))) {
+                    Some(("remove", _)) => r.remove_highlight(lib, id),
+                    Some(("tint", n)) => r.repen(lib, id, (n.parse().ok().and_then(|n: usize| Tint::ALL.get(n).copied()).unwrap_or(pen.0), pen.1)),
+                    Some(("stroke", n)) => r.repen(lib, id, (pen.0, n.parse().ok().and_then(|n: usize| Stroke::ALL.get(n).copied()).unwrap_or(pen.1))),
                     Some(_) => {
                         if let Some(mark) = r.highlights.iter().find(|h| h.id == id) {
                             r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new(mark.note.clone()) });
@@ -684,7 +729,7 @@ fn appearance(r: &Reader, p: &Palette) -> El {
     let step_at = |step: Step| steps.iter().position(|s| *s == step).unwrap_or(1);
     let layouts = [Layout::Pages, Layout::Scroll, Layout::AutoScroll];
     let switch = row().key("justify").role("switch").label("Justify and hyphenate").checked(look.justify).focusable(true).w(34.0).h(20.0).padding(2.0).radius(10.0)
-        .fill(if look.justify { p.ink } else { p.segment })
+        .fill(if look.justify { p.ink } else { p.leader })
         .child(el().size(16.0, 16.0).radius(8.0).fill(p.wall).ml(if look.justify { 14.0 } else { 0.0 }))
         .on_press(|s: &mut App| restyle(s, |r| r.look.justify = !r.look.justify));
     let setting = |name: &str, control: El| row().h(32.0).justify_between().center_y().child(text(name).font(face(13.0, 400.0, 16.0)).color(p.ink)).child(control);

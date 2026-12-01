@@ -116,12 +116,17 @@ fn starts_markup(rest: &str) -> bool {
 /// attribute does not end the tag.
 fn tag_end(rest: &str) -> usize {
     let mut quote = None;
+    let mut before = ' ';
     for (i, c) in rest.char_indices() {
         match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
+            // A quote opens a value only after `=`. A stray one, as in `class="a""`, is only a character.
+            (None, '"' | '\'') if before == '=' => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
             (None, '>') => return i + 1,
             _ => {}
+        }
+        if !c.is_whitespace() {
+            before = c;
         }
     }
     rest.len()
@@ -1058,6 +1063,12 @@ mod tests {
         let texts: Vec<_> = p.blocks.iter().map(|b| b.text.as_str()).collect();
         assert_eq!(texts, ["one", "two < three\nfour", "said"]);
         assert_eq!(p.blocks[2].kind, Kind::Quote);
+    }
+
+    #[test]
+    fn a_stray_quote_does_not_swallow_what_follows_a_tag() {
+        let p = blocks("<p><span class=\"badge\"\">one</span> two <a title = \"a > b\">three</a></p>");
+        assert_eq!(p.blocks[0].text, "one two three");
     }
 
     #[test]

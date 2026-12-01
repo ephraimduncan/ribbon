@@ -4,6 +4,7 @@ mod first_run;
 mod library;
 mod sheets;
 mod states;
+mod stats;
 
 use crate::library::db::BookRow;
 use crate::state::{App, Screen};
@@ -71,6 +72,11 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
 /// "12 March": the day a highlight was made.
 pub fn day(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local).format("%-d %B").to_string()).unwrap_or_default()
+}
+
+/// "14:05": a time of day by the reader's clock.
+pub fn clock(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
 }
 
 pub fn time_left(minutes: u32) -> String {

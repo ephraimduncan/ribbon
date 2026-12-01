@@ -283,6 +283,27 @@ pub fn reader_night(s: &mut App) {
     r.bar = Bar::Shown;
 }
 
+/// The library after a month of reading: some time on most days, in six books.
+pub fn stats(s: &mut App) {
+    covers(s);
+    let Some(lib) = &s.lib else { return };
+    let today = crate::library::db::day_of(NOW);
+    for (i, book) in s.data.books.iter().take(6).enumerate() {
+        for ago in (0..30).filter(|ago| (ago * 7 + i * 3) % 5 < 3 - i.min(2)) {
+            let seconds = (600 + ((ago * 37 + i * 11) % 9) * 420) as i64;
+            let _ = lib.db.add_reading(crate::library::db::Read { book: book.id, day: today - ago as i32, seconds, words: seconds * (215 + i as i64 * 12) / 60 });
+        }
+    }
+    s.refresh();
+    s.nav = Nav::Stats;
+}
+
+/// The statistics of one book, over the library's.
+pub fn book_stats(s: &mut App) {
+    stats(s);
+    s.sheet = s.data.books.first().map(|book| crate::state::Sheet::Stats(book.id));
+}
+
 /// The three books with no metadata, looked up: two answered and one still searching.
 pub fn fetch(s: &mut App) {
     table(s);

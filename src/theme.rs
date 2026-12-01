@@ -1,5 +1,6 @@
 //! Colours, type and shadows from the design's tokens.
 
+use crate::library::db::Tint;
 use rune::{Color, Family, Shadow, TextStyle, oklch, oklcha};
 
 pub const RADIUS_COVER: f32 = 2.0;
@@ -25,8 +26,19 @@ pub fn ribbon() -> Color {
     oklch(0.6, 0.21, 31.0)
 }
 
-pub fn mark() -> Color {
-    oklch(0.93, 0.14, 100.0)
+/// The colours of a highlight: the band of a marker, and the stronger colour of a line under
+/// or through the text. The bands are the mild palette of highlighte.rs, and the lines are
+/// its stronger inks, which a thin line needs.
+pub fn tint(tint: Tint) -> (Color, Color) {
+    let (band, line) = match tint {
+        Tint::Yellow => (0xF5E6A8, 0xF5C842),
+        Tint::Green => (0xBFE0B2, 0x54C45F),
+        Tint::Blue => (0xAACFE0, 0x3B7CF5),
+        Tint::Pink => (0xEEC2CF, 0xFF6FAE),
+        Tint::Orange => (0xF0CDB0, 0xFF8A3D),
+        Tint::Purple => (0xCDC1E0, 0xA855F7),
+    };
+    (rgb(band), rgb(line))
 }
 
 fn black(alpha: f32) -> Color {

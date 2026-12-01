@@ -47,9 +47,23 @@ The search field accepts words and `field:value` terms.
 | Cmd-F | Search in the book |
 | Escape | Close the open panel, then go back to the library |
 
+## Highlights
+
+Select text in a book to get the menu. A press on one of the six colours marks the text. The three letters set the stroke: a band of colour, a line below the text, or a line through it. Ribbon remembers the last colour and stroke. In the Highlights panel, a right-click on a highlight changes its colour or its stroke.
+
+## Statistics
+
+Ribbon counts the time from one move through a book to the next, and the words that you pass in that time. A pause of more than five minutes is not counted. **Statistics** in the sidebar shows the totals, the last 30 days and each book. **Statistics…** in the menu of a book shows that book only.
+
+## Backup
+
+**Back up to GitHub…** at the foot of the sidebar makes a private repository on your GitHub account. It uses the `gh` tool, which must be installed and signed in. The repository holds the book files, the covers and `library.json`: the metadata, the highlights, the notes, the bookmarks, the reading positions and the statistics. After that, Ribbon commits and pushes each change by itself. A book file larger than 95 MB stays out of the backup, because GitHub refuses it.
+
+On a new machine, use **Restore a backup from GitHub…** on the first screen. You can also clone the repository and choose its folder as the library.
+
 ## Metadata
 
-**Fetch metadata** asks Apple Books, Goodreads and Open Library. Goodreads has no interface for programs. Ribbon reads the data that the Goodreads website uses, and a change to the website can stop this source.
+**Fetch metadata** asks Apple Books, Goodreads, Open Library and Library Genesis. Goodreads and Library Genesis have no interface for programs. Ribbon reads the pages that their websites show, and a change to a website can stop that source. From Library Genesis, Ribbon reads only the list of results: the title, the authors, the year and the cover.
 
 ## Check the screens against the design
 

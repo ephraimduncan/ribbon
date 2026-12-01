@@ -82,10 +82,6 @@ pub fn nav_row(key: String, name: &str, count: String, here: bool, p: &Palette) 
     e.focusable(true).focus_ring(2.0, -2.0, p.ink)
 }
 
-pub fn heading(s: &'static str, p: &Palette) -> El {
-    row().h(28.0).px(8.0).center_y().child(text(s).font(italic(12.0, 16.0)).color(p.label))
-}
-
 pub fn search_icon(color: Color) -> El {
     let glass = "M2.8 7a4.2 4.2 0 1 0 8.4 0a4.2 4.2 0 1 0 -8.4 0M10.2 10.2l3 3";
     canvas(Shape::new().view_box(16.0, 16.0).stroke_svg(glass, 1.4, LineCap::Round, color)).size(16.0, 16.0)
@@ -93,6 +89,13 @@ pub fn search_icon(color: Color) -> El {
 
 pub fn chevron(color: Color) -> El {
     canvas(Shape::new().view_box(12.0, 12.0).stroke_svg("M3 4.5l3 3 3-3", 1.4, LineCap::Round, color)).size(12.0, 12.0)
+}
+
+/// The mark at the end of a section's title: it points down over rows that show, and to the
+/// side when they are folded away.
+pub fn fold_mark(folded: bool, color: Color) -> El {
+    let path = if folded { "M4.5 3l3 3-3 3" } else { "M3 4.5l3 3 3-3" };
+    canvas(Shape::new().view_box(12.0, 12.0).stroke_svg(path, 1.4, LineCap::Round, color)).size(12.0, 12.0)
 }
 
 pub fn back_arrow(color: Color) -> El {
@@ -147,14 +150,9 @@ pub fn floating_bar(key: &'static str) -> El {
 }
 
 pub fn bar_item(key: &'static str, title: &str) -> El {
-    marked_bar_item(key, None, title)
-}
-
-/// A bar item with a small mark before its title, as Highlight has a swatch of its colour.
-pub fn marked_bar_item(key: &'static str, mark: Option<El>, title: &str) -> El {
     let p = Palette::day();
-    let e = row().key(key).role("button").h(28.0).px(10.0).gap(7.0).center_y().radius(5.0).hover_fill(theme::rgb(0x3A3A3A));
-    pressable(e).focus_ring(2.0, -2.0, p.wall).children(mark).child(label(title, &p).color(p.wall))
+    let e = row().key(key).role("button").h(28.0).px(10.0).center_y().radius(5.0).hover_fill(theme::rgb(0x3A3A3A));
+    pressable(e).focus_ring(2.0, -2.0, p.wall).child(label(title, &p).color(p.wall))
 }
 
 /// A sheet over the window for a question that needs an answer.

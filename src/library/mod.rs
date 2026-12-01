@@ -1,5 +1,6 @@
 //! The library: a folder of book files with `library.db` beside them. A shelf is a subfolder.
 
+pub mod backup;
 pub mod db;
 pub mod search;
 
@@ -46,7 +47,7 @@ impl Library {
         self.db.add_book(&self.relative(file), format, &parsed.meta, size, cover.as_deref(), now).map_err(|e| e.to_string())
     }
 
-    fn relative(&self, file: &Path) -> String {
+    pub(crate) fn relative(&self, file: &Path) -> String {
         let rel = file.strip_prefix(&self.root).unwrap_or(file);
         rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
     }
@@ -135,7 +136,7 @@ impl Library {
     }
 
     /// Book files in the library folder and one level down.
-    fn files(&self) -> Vec<PathBuf> {
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
         let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
         let top = list(&self.root);
         let nested = top.iter().filter(|p| p.is_dir()).flat_map(|d| list(d));

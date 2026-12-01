@@ -38,6 +38,8 @@ fn main() {
             ("reader-scroll", demo::reader_scroll),
             ("reader-night", demo::reader_night),
             ("fetch", demo::fetch),
+            ("stats", demo::stats),
+            ("book-stats", demo::book_stats),
             ("states", demo::states),
         ],
         fonts: &[
@@ -49,7 +51,10 @@ fn main() {
             include_bytes!("../assets/fonts/Inter-Italic.ttf"),
         ],
         families: ("Literata", "ui-monospace"),
-        setup: Some(|s: &mut App, waker| s.waker = Some(waker)),
+        setup: Some(|s: &mut App, waker| {
+            s.waker = Some(waker);
+            s.resume_backup();
+        }),
         poll: Some(|s: &mut App, clock, tx| {
             let copied = s.take_in_next();
             if copied && !s.incoming.is_empty() {
@@ -57,7 +62,8 @@ fn main() {
             }
             let read = s.reader.as_mut().is_some_and(|r| r.tick(clock, tx));
             let fetched = fetch::poll(s);
-            copied || read || fetched
+            let restored = s.finish_restore();
+            copied || read || fetched || restored || s.backup_news()
         }),
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)

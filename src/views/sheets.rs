@@ -11,6 +11,7 @@ use rune::{El, TextEdit, col, row, text};
 pub fn view(s: &App, sheet: &Sheet) -> El {
     match sheet {
         Sheet::Remove(ids) => remove(s, ids.len()),
+        Sheet::Stats(id) => super::stats::sheet(s, *id),
         Sheet::Name(naming, edit) => name(s, naming, edit),
         Sheet::Edit(form) => edit(s, form),
     }
@@ -37,13 +38,21 @@ fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
         Naming::Shelf(_) => ("New shelf", "Name of the shelf", "Create shelf"),
         Naming::Search => ("Save this search", "Name of the search", "Save search"),
         Naming::Column => ("Add a column", "Name of the column", "Add column"),
+        Naming::Backup => ("Back up to GitHub", "Name of the repository", "Create and back up"),
+        Naming::Restore => ("Restore from GitHub", "Name of the repository", "Restore"),
     };
+    let about = match naming {
+        Naming::Backup => Some("Ribbon makes a private repository on your GitHub account, and keeps your books, highlights, notes and reading positions in it. After that it saves each change by itself."),
+        Naming::Restore => Some("Ribbon fetches the backup into the location you chose and opens it. Give the name of the repository, with its owner if it is not yours."),
+        _ => None,
+    };
+    let about = about.map(|words| text(words).font(face(13.0, 400.0, 19.0)).color(Palette::day().ink).w_full().wrap());
     let field = ui::field("name", edit, hint, |s: &mut App| match &mut s.sheet {
         Some(Sheet::Name(_, edit)) => edit,
         _ => &mut s.search,
     });
     let field = row().child(field.autofocus());
-    ui::sheet("name-sheet", 380.0, col().gap(20.0).child(title(heading)).child(field).child(buttons(s, ui::primary("confirm-name", verb).on_press(actions::confirm_name))))
+    ui::sheet("name-sheet", 380.0, col().gap(20.0).child(col().gap(8.0).child(title(heading)).children(about)).child(field).child(buttons(s, ui::primary("confirm-name", verb).on_press(actions::confirm_name))))
 }
 
 fn form(s: &mut App) -> Option<&mut EditForm> {

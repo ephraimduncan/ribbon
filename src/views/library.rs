@@ -3,7 +3,7 @@
 use super::{cover, day, megabytes, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookRow, Highlight, Status};
-use crate::state::{App, Nav, Sort, SortBy};
+use crate::state::{App, Backup, Nav, Sort, SortBy};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
 use crate::ui;
 use std::collections::BTreeSet;
@@ -13,6 +13,7 @@ pub fn view(s: &App) -> El {
     let p = Palette::day();
     let content = match (&s.nav, s.data.books.is_empty()) {
         (Nav::Highlights, _) => highlights(s, &p),
+        (Nav::Stats, _) => super::stats::page(s, &p),
         (_, true) => empty(s, &p),
         (_, false) if s.table => table(s, &p),
         (_, false) => covers(s, &p),
@@ -22,21 +23,36 @@ pub fn view(s: &App) -> El {
 
 fn sidebar(s: &App, p: &Palette) -> El {
     let entry = |key: String, name: &str, nav: Nav| {
-        let count = if nav == Nav::Highlights { s.data.highlights.len() } else { s.in_nav(&nav).len() };
+        let count = match nav {
+            Nav::Highlights => s.data.highlights.len().to_string(),
+            Nav::Stats => super::stats::hours(&s.data.reading),
+            _ => s.in_nav(&nav).len().to_string(),
+        };
         let target = nav.clone();
-        ui::nav_row(key, name, count.to_string(), s.nav == nav, p).on_press(move |s: &mut App| s.go(target.clone()))
+        ui::nav_row(key, name, count, s.nav == nav, p).on_press(move |s: &mut App| s.go(target.clone()))
     };
     let places = col()
         .child(entry("nav-library".into(), "Library", Nav::All))
         .child(entry("nav-reading".into(), "Reading now", Nav::Reading))
         .child(entry("nav-want".into(), "Want to read", Nav::Want))
         .child(entry("nav-finished".into(), "Finished", Nav::Finished))
-        .child(entry("nav-highlights".into(), "Highlights", Nav::Highlights));
-    let mut lists = col().gap(24.0).child(places);
+        .child(entry("nav-highlights".into(), "Highlights", Nav::Highlights))
+        .child(entry("nav-stats".into(), "Statistics", Nav::Stats));
+    // A press on the title of a section folds its rows away. The count of them shows in their place.
+    let section = |title: &'static str, rows: Vec<El>| {
+        let folded = s.folded.contains(title);
+        let head = row().key(format!("section-{title}")).role("button").label(title).expanded(!folded).h(28.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
+            .child(text(title).font(italic(12.0, 16.0)).color(p.label).grow(1.0))
+            .children(folded.then(|| text(rows.len().to_string()).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)))
+            .child(ui::fold_mark(folded, p.label))
+            .on_press(move |s: &mut App| s.fold(title));
+        col().child(head).children(if folded { Vec::new() } else { rows })
+    };
+    let mut lists = col().gap(24.0);
     if !s.data.shelves.is_empty() {
         let rows = s.data.shelves.iter().map(|shelf| entry(format!("shelf-{shelf}"), shelf, Nav::Shelf(shelf.clone())));
         let loose = entry("no-shelf".into(), NO_SHELF, Nav::Shelf(String::new()));
-        lists = lists.child(col().child(ui::heading("Shelves", p)).children(rows).child(loose));
+        lists = lists.child(section("Shelves", rows.chain([loose]).collect()));
     }
     if !s.data.searches.is_empty() {
         let rows = s.data.searches.iter().map(|saved| {
@@ -50,12 +66,12 @@ fn sidebar(s: &App, p: &Palette) -> El {
                 });
             })
         });
-        lists = lists.child(col().child(ui::heading("Saved searches", p)).children(rows));
+        lists = lists.child(section("Saved searches", rows.collect()));
     }
     let series: BTreeSet<&str> = s.data.books.iter().map(|b| b.series.as_str()).filter(|series| !series.is_empty()).collect();
     if !series.is_empty() {
         let rows = series.into_iter().map(|series| entry(format!("series-{series}"), series, Nav::Series(series.to_string())));
-        lists = lists.child(col().child(ui::heading("Series", p)).children(rows));
+        lists = lists.child(section("Series", rows.collect()));
     }
     let summary = if s.data.books.is_empty() { "Empty".to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
     let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
@@ -63,12 +79,38 @@ fn sidebar(s: &App, p: &Palette) -> El {
         .child(text(root).font(face(12.0, 500.0, 17.0)).color(p.ink).truncate_middle())
         .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
         .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
-    // The lists scroll when a library has more shelves and series than the window is tall.
-    // Their padding is inside the scroll, so that the mark of the open row shows at the edge.
+    // The state of the backup stands over the folder. A press starts one, or shows why the last one failed.
+    let backup = s.backup();
+    let said = match &backup {
+        Backup::Off => "Back up to GitHub…".to_string(),
+        Backup::Saving => "Backing up…".to_string(),
+        Backup::Saved(None) => "Backup is on".to_string(),
+        Backup::Saved(Some(at)) => format!("Backed up at {}", super::clock(*at)),
+        Backup::Failed(_) => "The backup failed".to_string(),
+    };
+    let failed = matches!(backup, Backup::Failed(_));
+    let backup_line = row().key("backup").role("button").px(20.0)
+        .child(text(said).font(face(12.0, 400.0, 17.0)).color(if failed { theme::ribbon() } else { p.label }))
+        .on_press(|s: &mut App| match s.backup() {
+            Backup::Off => actions::ask_backup(s),
+            Backup::Failed(why) => {
+                s.notice = Some(why);
+                if !s.back_up_soon() {
+                    actions::ask_backup(s);
+                }
+            }
+            _ => {
+                s.back_up_soon();
+            }
+        });
+    // The places stay where they are. The lists under them scroll when a library has more
+    // shelves and series than the window is tall. Their padding is inside the scroll, so that
+    // the mark of the open row shows at the edge.
     let side = col().key("sidebar").w(232.0).h_full().py(20.0).gap(24.0).fill(p.plinth)
         .child(row().h(12.0).window_drag())
+        .child(places.px(12.0))
         .child(lists.px(12.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
-    side.child(foot).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
+    side.child(col().gap(6.0).child(backup_line).child(foot)).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
         let menu = PopupMenu::new().item(PopupItem::new("shelf", "New shelf…"));
         tx.popup_menu(menu, press, |s: &mut App, picked, _| {
             if picked.is_some() {
@@ -127,7 +169,7 @@ fn layout_and_add(s: &App) -> El {
     row().gap(12.0).center_y().child(layout).child(add_books(s))
 }
 
-fn main(key: &'static str, gap: f32) -> El {
+pub(super) fn main(key: &'static str, gap: f32) -> El {
     col().key(key).grow(1.0).min_w(0.0).h_full().px(56.0).pt(20.0).gap(gap)
 }
 
