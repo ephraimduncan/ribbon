@@ -238,7 +238,16 @@ pub fn start(lib: &Library, name: &str) -> Result<(), String> {
     if is_on(root) {
         return save(lib);
     }
-    run(root, "gh", &["repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"]).map(drop)
+    let made = run(root, "gh", &["repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"]);
+    match made {
+        // An earlier try made the repository and did not come to the end. This one goes on from there.
+        Err(why) if why.contains("already exists") => {
+            let address = run(root, "gh", &["repo", "view", name, "--json", "sshUrl", "--jq", ".sshUrl"])?;
+            run(root, "git", &["remote", "add", "origin", address.trim()])?;
+            run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).map(drop).map_err(|_| format!("GitHub has a repository called {name} with other things in it. Choose another name."))
+        }
+        made => made.map(drop),
+    }
 }
 
 /// Fetches a backup from GitHub into a folder that is not there yet.

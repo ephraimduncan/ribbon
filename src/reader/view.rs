@@ -240,8 +240,15 @@ fn selectable(e: El) -> El {
             // The menu appears on release, not during the drag.
             let picked = if change.dragging() { None } else { change.selection().and_then(|sel| r.pick(sel)) };
             if picked == r.picked {
-                tx.live_only();
+                // A drag changes nothing until it ends. A press can be on a highlight, whose
+                // menu the same press opens, so the view is drawn again after it.
+                if change.dragging() {
+                    tx.live_only();
+                }
             } else {
+                if picked.is_some() {
+                    r.marked = None;
+                }
                 r.picked = picked;
                 r.note = None;
             }
@@ -257,16 +264,22 @@ fn floating(r: &Reader, chapter: usize, line_top: impl Fn(usize, usize) -> Optio
         let y = (mark.start.chapter == chapter).then(|| line_top(mark.end.block, mark.end.offset)).flatten()?;
         return Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(note_field(draft)));
     }
+    if let Some(mark) = r.marked.and_then(|id| r.highlights.iter().find(|h| h.id == id)) {
+        let y = (mark.end.chapter == chapter).then(|| line_top(mark.end.block, mark.end.offset.saturating_sub(1))).flatten()?;
+        return Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(pen_menu(r, Some(mark))));
+    }
     let picked = r.picked.as_ref().filter(|picked| picked.end.chapter == chapter)?;
     let y = line_top(picked.end.block, picked.end.offset.saturating_sub(1))?;
-    Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(selection_menu(r)))
+    Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(pen_menu(r, None)))
 }
 
-/// The menu over selected text: a colour to mark it in, the stroke of the mark, and what
-/// else can be done with the text.
-fn selection_menu(r: &Reader) -> El {
+/// The menu over selected text, or over a highlight that was pressed: a colour, a stroke,
+/// and what else can be done. Over a selection a colour makes the highlight. Over a
+/// highlight the colours and the strokes change it, and the last item removes it.
+fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
     let day = Palette::day();
-    let (tint, stroke) = r.pen;
+    let on = mark.map(|mark| mark.id);
+    let (tint, stroke) = mark.map_or(r.pen, |mark| (mark.tint, mark.stroke));
     let chosen = theme::rgb(0x3A3A3A);
     let colours = Tint::ALL.into_iter().map(|t| {
         let mut dot = el().size(16.0, 16.0).radius(8.0).fill(theme::tint(t).0);
@@ -276,10 +289,15 @@ fn selection_menu(r: &Reader) -> El {
         ui::pressable(row().key(format!("tint-{}", t.name())).role("button").label(format!("{} in {}", stroke.name(), t.name().to_lowercase())).size(26.0, 28.0).center().radius(5.0).child(dot))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 act(s, |r, lib, now| {
-                    r.set_pen(lib, (t, r.pen.1));
-                    r.highlight(lib, now);
+                    r.set_pen(lib, (t, stroke));
+                    match on {
+                        Some(id) => r.repen(lib, id, (t, stroke)),
+                        None => drop(r.highlight(lib, now)),
+                    }
                 });
-                tx.clear_text_selection();
+                if on.is_none() {
+                    tx.clear_text_selection();
+                }
             })
     });
     // Each stroke shows on a letter, in the colour that is chosen.
@@ -292,35 +310,68 @@ fn selection_menu(r: &Reader) -> El {
             Stroke::Strike => letter.strike(0, 1, Some(line)),
         };
         let item = row().key(format!("stroke-{}", st.name())).role("radio").label(st.name()).checked(st == stroke).size(28.0, 28.0).center().radius(5.0).hover_fill(chosen).child(letter);
-        ui::pressable(if st == stroke { item.fill(chosen) } else { item }).on_press(move |s: &mut App| act(s, |r, lib, _| r.set_pen(lib, (r.pen.0, st))))
+        ui::pressable(if st == stroke { item.fill(chosen) } else { item }).on_press(move |s: &mut App| {
+            act(s, |r, lib, _| {
+                r.set_pen(lib, (tint, st));
+                if let Some(id) = on {
+                    r.repen(lib, id, (tint, st));
+                }
+            })
+        })
     });
     let rule = || el().w(1.0).h(16.0).mx(5.0).fill(theme::rgb(0x4A4A4A));
-    ui::floating_bar("selection-menu").keeps_text_selection()
+    let bar = ui::floating_bar(if on.is_some() { "highlight-menu" } else { "selection-menu" })
         .child(row().key("tints").role("group").px(4.0).children(colours))
         .child(rule())
         .child(row().key("strokes").role("radiogroup").gap(2.0).children(strokes))
-        .child(rule())
-        .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
-            act(s, |r, lib, now| {
-                if let Some(id) = r.highlight(lib, now) {
-                    r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new("") });
+        .child(rule());
+    let Some(mark) = mark else {
+        return bar.keeps_text_selection()
+            .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
+                act(s, |r, lib, now| {
+                    if let Some(id) = r.highlight(lib, now) {
+                        r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new("") });
+                    }
+                });
+                tx.clear_text_selection();
+                tx.focus("note", false);
+            }))
+            .child(ui::bar_item("menu-copy", "Copy").on_press_tx(|s: &mut App, tx: &mut Tx| {
+                if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
+                    tx.copy(picked.text);
                 }
-            });
-            tx.clear_text_selection();
+                tx.clear_text_selection();
+            }))
+            .child(ui::bar_item("menu-look-up", "Look up").on_press_tx(|s: &mut App, tx: &mut Tx| {
+                if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
+                    look_up(&picked.text, tx);
+                }
+                tx.clear_text_selection();
+            }));
+    };
+    let (id, words, note) = (mark.id, mark.text.clone(), mark.note.clone());
+    bar.child(ui::bar_item("menu-note", if note.is_empty() { "Add note" } else { "Edit note" }).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            if let Some(r) = &mut s.reader {
+                r.marked = None;
+                r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new(note.clone()) });
+            }
             tx.focus("note", false);
         }))
-        .child(ui::bar_item("menu-copy", "Copy").on_press_tx(|s: &mut App, tx: &mut Tx| {
-            if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
-                tx.copy(picked.text);
+        .child(ui::bar_item("menu-copy", "Copy").on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            tx.copy(words.clone());
+            if let Some(r) = &mut s.reader {
+                r.marked = None;
             }
-            tx.clear_text_selection();
         }))
-        .child(ui::bar_item("menu-look-up", "Look up").on_press_tx(|s: &mut App, tx: &mut Tx| {
-            if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
-                look_up(&picked.text, tx);
+        .child(ui::bar_item("menu-remove", "Remove").on_press(move |s: &mut App| act(s, |r, lib, _| r.remove_highlight(lib, id))))
+        // A press anywhere else puts the menu away.
+        .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
+            let outside = at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h;
+            match s.reader.as_mut().filter(|_| outside) {
+                Some(r) => r.marked = None,
+                None => tx.live_only(),
             }
-            tx.clear_text_selection();
-        }))
+        })
 }
 
 /// Opens the system dictionary on a Mac, and Wiktionary elsewhere.
@@ -417,7 +468,11 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             for (range, target) in &laid.links {
                 words = words.link(Link::new(range.clone(), target.clone()).hover(LinkPaint::new().underline(p.ink)));
             }
-            if !laid.links.is_empty() {
+            // A press on a highlight opens its menu. A link inside a highlight keeps its own press.
+            for (range, mark) in marked.iter().filter(|(range, _)| !laid.links.iter().any(|(link, _)| link.start < range.end && range.start < link.end)) {
+                words = words.link(Link::new(range.clone(), format!("mark:{}", mark.id)));
+            }
+            if !laid.links.is_empty() || !marked.is_empty() {
                 words = words.on_link(follow);
             }
             if laid.indent > 0.0 {
@@ -442,6 +497,12 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
 
 /// Goes where a link in the text leads: to a place in the book, or out to the web.
 fn follow(s: &mut App, target: &str, tx: &mut Tx) {
+    if let Some(mark) = target.strip_prefix("mark:") {
+        if let Some(r) = &mut s.reader {
+            (r.marked, r.picked, r.note) = (mark.parse().ok(), None, None);
+        }
+        return;
+    }
     if let Some(address) = target.strip_prefix("web:") {
         if let Err(e) = tx.open_url(address) {
             s.notice = Some(e.to_string());

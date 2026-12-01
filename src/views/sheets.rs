@@ -12,6 +12,7 @@ pub fn view(s: &App, sheet: &Sheet) -> El {
     match sheet {
         Sheet::Remove(ids) => remove(s, ids.len()),
         Sheet::Stats(id) => super::stats::sheet(s, *id),
+        Sheet::BackupFailed(why) => backup_failed(s, why),
         Sheet::Name(naming, edit) => name(s, naming, edit),
         Sheet::Edit(form) => edit(s, form),
     }
@@ -31,6 +32,22 @@ fn remove(s: &App, count: usize) -> El {
         .child(title(format!("Remove {}?", plural(count, "book", "books"))))
         .child(text("The files go to the Trash. Their highlights, notes and reading positions are deleted.").font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap());
     ui::sheet("remove", 420.0, col().gap(20.0).child(body).child(buttons(s, ui::primary("confirm-remove", "Move to Trash").on_press(actions::remove))))
+}
+
+fn backup_failed(s: &App, why: &str) -> El {
+    let p = Palette::day();
+    let body = col().gap(8.0)
+        .child(title("The backup failed"))
+        .child(text(why).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
+        .child(text("Your library is not changed. Ribbon tries again by itself when the library has a repository on GitHub.").font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
+    // With no repository yet, the next try asks for its name again.
+    let again = ui::primary("backup-again", "Try again").on_press(|s: &mut App| {
+        s.sheet = None;
+        if !s.back_up_soon() {
+            actions::ask_backup(s);
+        }
+    });
+    ui::sheet("backup-failed", 420.0, col().gap(20.0).child(body).child(buttons(s, again)))
 }
 
 fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {

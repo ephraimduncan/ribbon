@@ -179,6 +179,8 @@ pub struct Reader {
     pub bookmarks: Vec<Bookmark>,
     pub picked: Option<Picked>,
     pub note: Option<NoteDraft>,
+    /// The highlight that was pressed, whose menu shows.
+    pub marked: Option<i64>,
     /// The picture opened to fill the window, by its name in the book's file.
     pub zoomed: Option<String>,
     /// Highlights made in this sitting, newest last, for ⌘Z.
@@ -258,6 +260,7 @@ impl Reader {
             appearance: false,
             picked: None,
             note: None,
+            marked: None,
             zoomed: None,
             undo: Vec::new(),
             find: TextEdit::new(""),
@@ -445,12 +448,14 @@ impl Reader {
         let (block, offset) = self.column(chapter).at(page as f32 * spread.height, line);
         self.place = Place { chapter, block, offset };
         self.picked = None;
+        self.marked = None;
     }
 
     pub fn go(&mut self, place: Place) {
         self.place = Place { chapter: place.chapter.min(self.book.chapters.len().saturating_sub(1)), ..place };
         self.jump = Some(self.place);
         self.picked = None;
+        self.marked = None;
     }
 
     /// The row of the scroll layout that holds a block.
@@ -598,6 +603,7 @@ impl Reader {
 
     pub fn remove_highlight(&mut self, lib: &Library, id: i64) {
         if lib.db.delete_highlight(id).is_ok() {
+            self.marked = None;
             self.highlights.retain(|h| h.id != id);
             self.undo.retain(|u| *u != id);
         }

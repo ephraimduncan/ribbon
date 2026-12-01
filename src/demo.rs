@@ -267,7 +267,8 @@ pub fn reader_scroll(s: &mut App) {
     r.bar = Bar::Shown;
     r.retype();
     if let Some((start, end)) = find(r, "Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries.") {
-        r.highlights.push(Highlight { id: 1, start, end, note: "Everyone ends up at the water. Compare the pulpit in chapter 8.".into(), created: NOW - 2 * DAY, ..Highlight::default() });
+        // The number is one that the library's own highlights cannot have.
+        r.highlights.push(Highlight { id: -1, start, end, note: "Everyone ends up at the water. Compare the pulpit in chapter 8.".into(), created: NOW - 2 * DAY, ..Highlight::default() });
         r.go(Place { block: start.block - 1, offset: 0, ..start });
     }
     let chosen = "They must get just as nigh the water as they possibly can without falling in.";

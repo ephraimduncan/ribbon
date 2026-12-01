@@ -49,7 +49,7 @@ The search field accepts words and `field:value` terms.
 
 ## Highlights
 
-Select text in a book to get the menu. A press on one of the six colours marks the text. The three letters set the stroke: a band of colour, a line below the text, or a line through it. Ribbon remembers the last colour and stroke. In the Highlights panel, a right-click on a highlight changes its colour or its stroke.
+Select text in a book to get the menu. A press on one of the six colours marks the text. The three letters set the stroke: a band of colour, a line below the text, or a line through it. Ribbon remembers the last colour and stroke. A press on a highlight in the text opens the same menu for that highlight. Use it to change the colour or the stroke, to edit the note, or to remove the highlight.
 
 ## Statistics
 

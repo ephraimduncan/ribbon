@@ -62,6 +62,8 @@ pub enum Sheet {
     Remove(Vec<BookId>),
     /// The reading statistics of one book.
     Stats(BookId),
+    /// Why the backup failed, with a way to try it again.
+    BackupFailed(String),
     Edit(Box<EditForm>),
     /// Asks for a name: of a new shelf (with the books to put on it), a saved search or a column.
     Name(Naming, TextEdit),
@@ -151,7 +153,9 @@ pub struct App {
     /// Set when the library changes, for the thread that keeps the backup.
     changed: Arc<AtomicBool>,
     /// The thread that keeps the backup is running.
-    keeping: bool,
+    keeping: Arc<AtomicBool>,
+    /// Wakes that thread before its half minute is over.
+    ask_backup: Option<std::sync::mpsc::Sender<()>>,
     /// The state of the backup that the window last drew.
     backup_seen: Backup,
     /// A library on its way from GitHub: its folder, or why it did not come.
@@ -200,7 +204,8 @@ impl App {
             notice: None,
             backup: Arc::new(Mutex::new(Backup::Off)),
             changed: Arc::new(AtomicBool::new(false)),
-            keeping: false,
+            keeping: Arc::new(AtomicBool::new(false)),
+            ask_backup: None,
             backup_seen: Backup::Off,
             restoring: None,
             waker: None,
@@ -268,17 +273,18 @@ impl App {
         }
     }
 
-    /// Keeps the backup up to date from a thread of its own: twice a minute it saves the
-    /// library if something changed. With `create`, it first makes the repository of that
-    /// name on GitHub and sends the library there.
+    /// Keeps the backup up to date from one thread: twice a minute, or when it is asked to,
+    /// it saves the library if something changed. With `create`, it first makes the
+    /// repository of that name on GitHub and sends the library there.
     pub fn keep_backup(&mut self, create: Option<String>) {
         let Some(root) = self.lib.as_ref().map(|lib| lib.root.clone()) else { return };
-        if self.demo || self.keeping {
+        if self.demo || self.keeping.swap(true, Ordering::Relaxed) {
             return;
         }
-        self.keeping = true;
-        let (state, changed, waker) = (self.backup.clone(), self.changed.clone(), self.waker.clone());
-        // A library that was open before now may have changes that are not saved yet.
+        let (ask, asked) = std::sync::mpsc::channel();
+        self.ask_backup = Some(ask);
+        let (state, changed, keeping, waker) = (self.backup.clone(), self.changed.clone(), self.keeping.clone(), self.waker.clone());
+        // A library that was open before now can have changes that are not saved yet.
         changed.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let tell = |next: Backup| {
@@ -295,7 +301,10 @@ impl App {
             }
             loop {
                 if create.is_none() {
-                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    let wait = std::time::Duration::from_secs(30);
+                    if asked.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+                        std::thread::sleep(wait);
+                    }
                     if !changed.swap(false, Ordering::Relaxed) {
                         continue;
                     }
@@ -307,33 +316,29 @@ impl App {
                 });
                 match saved {
                     Ok(()) => tell(Backup::Saved(Some(now()))),
-                    Err(e) => {
-                        tell(Backup::Failed(e));
-                        // With no repository on GitHub there is nothing to try again.
+                    Err(why) => {
+                        tell(Backup::Failed(why));
+                        // With no repository on GitHub there is nothing to try again by itself.
                         if !backup::is_on(&root) {
+                            keeping.store(false, Ordering::Relaxed);
                             return;
                         }
+                        changed.store(true, Ordering::Relaxed);
                     }
                 }
             }
         });
     }
 
-    /// Asks for a backup at the next look, whether or not the library changed. False when the
-    /// library has no repository on GitHub to send it to.
+    /// Asks the thread for a backup now. False when the library has no repository on GitHub
+    /// to send it to.
     pub fn back_up_soon(&mut self) -> bool {
-        let on = self.lib.as_ref().is_some_and(|lib| backup::is_on(&lib.root));
-        if on {
-            self.changed.store(true, Ordering::Relaxed);
-            self.resume_backup();
-        } else {
-            // The thread gave up when GitHub got no repository. The next try starts another.
-            self.keeping = false;
-            if let Ok(mut state) = self.backup.lock() {
-                *state = Backup::Off;
-            }
+        self.changed.store(true, Ordering::Relaxed);
+        if let Some(ask) = &self.ask_backup {
+            let _ = ask.send(());
         }
-        on
+        self.resume_backup();
+        self.lib.as_ref().is_some_and(|lib| backup::is_on(&lib.root))
     }
 
     /// Whether the backup stands otherwise than when this was last asked.

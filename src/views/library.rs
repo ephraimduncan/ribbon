@@ -3,7 +3,7 @@
 use super::{cover, day, megabytes, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookRow, Highlight, Status};
-use crate::state::{App, Backup, Nav, Sort, SortBy};
+use crate::state::{App, Backup, Nav, Sheet, Sort, SortBy};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
 use crate::ui;
 use std::collections::BTreeSet;
@@ -86,20 +86,17 @@ fn sidebar(s: &App, p: &Palette) -> El {
         Backup::Saving => "Backing up…".to_string(),
         Backup::Saved(None) => "Backup is on".to_string(),
         Backup::Saved(Some(at)) => format!("Backed up at {}", super::clock(*at)),
-        Backup::Failed(_) => "The backup failed".to_string(),
+        Backup::Failed(_) => "The backup failed. Why?".to_string(),
     };
     let failed = matches!(backup, Backup::Failed(_));
     let backup_line = row().key("backup").role("button").px(20.0)
         .child(text(said).font(face(12.0, 400.0, 17.0)).color(if failed { theme::ribbon() } else { p.label }))
         .on_press(|s: &mut App| match s.backup() {
             Backup::Off => actions::ask_backup(s),
-            Backup::Failed(why) => {
-                s.notice = Some(why);
-                if !s.back_up_soon() {
-                    actions::ask_backup(s);
-                }
-            }
-            _ => {
+            Backup::Failed(why) => s.sheet = Some(Sheet::BackupFailed(why)),
+            // A backup that is on its way needs no second one.
+            Backup::Saving => {}
+            Backup::Saved(_) => {
                 s.back_up_soon();
             }
         });
