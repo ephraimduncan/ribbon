@@ -326,6 +326,7 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
         .child(row().key("strokes").role("radiogroup").gap(2.0).children(strokes))
         .child(rule());
     let Some(mark) = mark else {
+        let under: Vec<i64> = r.picked.iter().flat_map(|picked| r.highlights.iter().filter(move |h| h.start.chapter == picked.start.chapter && h.start < picked.end && picked.start < h.end)).map(|h| h.id).collect();
         return bar.keeps_text_selection()
             .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
                 act(s, |r, lib, now| {
@@ -347,7 +348,17 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                     look_up(&picked.text, tx);
                 }
                 tx.clear_text_selection();
-            }));
+            }))
+            // Text selected on a highlight is also a way to take the highlight off.
+            .children((!under.is_empty()).then(|| ui::bar_item("menu-remove", "Remove highlight").on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                act(s, |r, lib, _| {
+                    for id in &under {
+                        r.remove_highlight(lib, *id);
+                    }
+                    r.picked = None;
+                });
+                tx.clear_text_selection();
+            })));
     };
     let (id, words, note) = (mark.id, mark.text.clone(), mark.note.clone());
     bar.child(ui::bar_item("menu-note", if note.is_empty() { "Add note" } else { "Edit note" }).on_press_tx(move |s: &mut App, tx: &mut Tx| {
