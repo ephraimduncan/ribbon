@@ -7,7 +7,7 @@ mkdir -p "$out"
 cargo build --quiet || exit 1
 status=0
 while read -r scene size board extra; do
-    ./target/debug/ribbon --scene "$scene" --size "$size" --scale 1 --settle --snap "$out/$scene.png" --tree "$out/$scene.json" 2>/dev/null
+    ./target/debug/Ribbon --scene "$scene" --size "$size" --scale 1 --settle --snap "$out/$scene.png" --tree "$out/$scene.json" 2>/dev/null
     # shellcheck disable=SC2086
     python3 scripts/check_board.py "$board" "$out/$scene.json" Quire=Ribbon $extra || status=1
 done <<EOF
