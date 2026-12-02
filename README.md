@@ -61,6 +61,10 @@ Ribbon counts the time from one move through a book to the next, and the words t
 
 On a new machine, use **Restore a backup from GitHub…** on the first screen. You can also clone the repository and choose its folder as the library.
 
+## Find books
+
+**Find books…** in the toolbar searches Project Gutenberg for public-domain books. Type words, press **Search**, and press **Download** on a result. Ribbon downloads the EPUB and puts it in the library, on the shelf you are on. No account is needed. Books that are not in the public domain are not here. Add those files yourself.
+
 ## Metadata
 
 **Fetch metadata** asks Apple Books, Goodreads, Open Library and Library Genesis. Goodreads and Library Genesis have no interface for programs. Ribbon reads the pages that their websites show, and a change to a website can stop that source. From Library Genesis, Ribbon reads only the list of results: the title, the authors, the year and the cover.
