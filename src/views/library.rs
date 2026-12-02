@@ -221,7 +221,8 @@ fn covers(s: &App, p: &Palette) -> El {
             });
         });
     let grid = row().key("grid").w_full().flex_wrap().gaps(36.0, 32.0).children(rest.into_iter().map(|b| tile(s, b, p)));
-    let shelf = col().gap(20.0).child(sort).child(grid);
+    // The sort control is as wide as its words only: its menu takes the width of the control.
+    let shelf = col().gap(20.0).items_start().child(sort).child(grid);
     let mut covers = main("covers", 40.0)
         .child(toolbar(s, p, "Search your library", 320.0, layout_and_add(s)))
         .child(page.child(shelf).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
