@@ -15,6 +15,7 @@ use rune::{Cx, El, SurfaceFit, Tx, col, el, text};
 use std::path::PathBuf;
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    cx.zoom(s.zoom);
     let screen = match s.screen {
         Screen::FirstRun => first_run::view(s),
         Screen::Library => library::view(s),

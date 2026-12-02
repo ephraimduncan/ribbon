@@ -6,6 +6,9 @@ use crate::state::{App, Nav, Screen};
 use rune::{Key, KeyEvent, Tx};
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if zoom(s, event) {
+        return true;
+    }
     if s.sheet.is_some() {
         return false;
     }
@@ -17,6 +20,19 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Screen::Library => library(s, event, tx),
         Screen::FirstRun | Screen::States => false,
     }
+}
+
+/// Command-plus and Command-minus make everything larger or smaller on every screen, and
+/// Command-0 gives it the design's size again. The View menu has the same keys on macOS.
+fn zoom(s: &mut App, event: &KeyEvent) -> bool {
+    let zoom = match &event.key {
+        Key::Command('=' | '+') => s.zoom + 0.1,
+        Key::Command('-') => s.zoom - 0.1,
+        Key::Command('0') => 1.0,
+        _ => return false,
+    };
+    s.set_zoom(zoom);
+    true
 }
 
 fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {

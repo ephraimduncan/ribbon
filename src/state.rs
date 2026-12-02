@@ -233,6 +233,8 @@ pub struct App {
     pub data_rev: u64,
     pub index: Index,
     pub nav: Nav,
+    /// The size of everything in the window, as a browser's page zoom: 1 is the design's size.
+    pub zoom: f32,
     pub table: bool,
     pub grid_sort: Sort,
     pub table_sort: Sort,
@@ -295,6 +297,7 @@ impl App {
             data_rev: 0,
             index: Index::default(),
             nav: Nav::All,
+            zoom: 1.0,
             table: false,
             grid_sort: Sort { by: SortBy::Opened, down: true },
             table_sort: Sort { by: SortBy::Added, down: true },
@@ -349,6 +352,9 @@ impl App {
                     self.notice = Some(e);
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
+                if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse().ok()) {
+                    self.zoom = zoom;
+                }
                 self.folded = lib.db.setting("folded").unwrap_or_default().split('|').filter(|title| !title.is_empty()).map(String::from).collect();
                 self.lib = Some(lib);
                 self.covers.borrow_mut().worker = None;
@@ -873,6 +879,15 @@ impl App {
         self.table = table;
         if let Some(lib) = &self.lib {
             let _ = lib.db.set_setting("layout", if table { "table" } else { "covers" });
+        }
+    }
+
+    /// Sets the zoom in steps of 10%, from 80% to 130%, and remembers it. More zoom clips the
+    /// columns of the library in a window of the default size.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = ((zoom * 10.0).round() / 10.0).clamp(0.8, 1.3);
+        if let Some(lib) = &self.lib {
+            let _ = lib.db.set_setting("zoom", &self.zoom.to_string());
         }
     }
 
