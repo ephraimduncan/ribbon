@@ -74,9 +74,14 @@ pub fn day(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local).format("%-d %B").to_string()).unwrap_or_default()
 }
 
-/// "14:05": a time of day by the reader's clock.
-pub fn clock(seconds: i64) -> String {
-    chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
+/// When something happened, short: "14:05" for a time today, and "1 Dec" for a day before.
+pub fn stamp(seconds: i64, now: i64) -> String {
+    let local = |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local));
+    match (local(seconds), local(now)) {
+        (Some(then), Some(now)) if then.date_naive() == now.date_naive() => then.format("%H:%M").to_string(),
+        (Some(then), _) => then.format("%-d %b").to_string(),
+        _ => String::new(),
+    }
 }
 
 pub fn time_left(minutes: u32) -> String {

@@ -87,7 +87,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
         Backup::Off => ("off".to_string(), p.label),
         Backup::Saving => ("saving…".to_string(), p.label),
         Backup::Saved(None) => ("on".to_string(), p.label),
-        Backup::Saved(Some(at)) => (super::clock(*at), p.label),
+        Backup::Saved(Some(at)) => (super::stamp(*at, s.time()), p.label),
         Backup::Failed(_) => ("failed".to_string(), theme::ribbon()),
     };
     let hint = match &backup {

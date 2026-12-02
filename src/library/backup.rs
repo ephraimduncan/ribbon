@@ -218,16 +218,26 @@ fn commit(lib: &Library) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The file that keeps the time of the last backup. It is inside `.git`, so that the time
+/// is not itself a change to back up.
+const LAST: &str = ".git/ribbon-backup";
+
+/// When the library last went to GitHub, in seconds since 1970.
+pub fn last(root: &Path) -> Option<i64> {
+    fs::read_to_string(root.join(LAST)).ok()?.trim().parse().ok()
+}
+
 /// Commits what changed and sends it to GitHub.
-pub fn save(lib: &Library) -> Result<(), String> {
+pub fn save(lib: &Library, now: i64) -> Result<(), String> {
     commit(lib)?;
     // The commits of a run without a network go with this one.
-    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"]).map(drop)
+    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"])?;
+    write_if_changed(&lib.root.join(LAST), now.to_string().as_bytes())
 }
 
 /// Makes the library folder a repository, and makes a private repository of that name on
 /// the GitHub account that the `gh` tool is signed in to. Then it sends the library there.
-pub fn start(lib: &Library, name: &str) -> Result<(), String> {
+pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     let root = &lib.root;
     run(root, "gh", &["auth", "status"]).map_err(|e| if e.starts_with("Could not run") { "Ribbon uses the GitHub tool, gh, for the backup. Install it from cli.github.com.".to_string() } else { "Sign in to GitHub first: run gh auth login in a terminal.".to_string() })?;
     if !root.join(".git").exists() {
@@ -236,7 +246,7 @@ pub fn start(lib: &Library, name: &str) -> Result<(), String> {
     write_if_changed(&root.join(".gitignore"), format!("{DB_NAME}\n{DB_NAME}-journal\n{DB_NAME}-wal\n{DB_NAME}-shm\n.DS_Store\n").as_bytes())?;
     commit(lib)?;
     if is_on(root) {
-        return save(lib);
+        return save(lib, now);
     }
     let made = run(root, "gh", &["repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"]);
     match made {
@@ -244,10 +254,11 @@ pub fn start(lib: &Library, name: &str) -> Result<(), String> {
         Err(why) if why.contains("already exists") => {
             let address = run(root, "gh", &["repo", "view", name, "--json", "sshUrl", "--jq", ".sshUrl"])?;
             run(root, "git", &["remote", "add", "origin", address.trim()])?;
-            run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).map(drop).map_err(|_| format!("GitHub has a repository called {name} with other things in it. Choose another name."))
+            run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).map_err(|_| format!("GitHub has a repository called {name} with other things in it. Choose another name."))?;
         }
-        made => made.map(drop),
+        made => drop(made?),
     }
+    write_if_changed(&root.join(LAST), now.to_string().as_bytes())
 }
 
 /// Fetches a backup from GitHub into a folder that is not there yet.
@@ -286,7 +297,9 @@ mod tests {
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
         fs::write(first.join(".gitignore"), format!("{DB_NAME}\n")).unwrap();
-        save(&lib).unwrap();
+        assert_eq!(last(&first), None);
+        save(&lib, 40).unwrap();
+        assert_eq!(last(&first), Some(40));
         assert!(!commit(&lib).unwrap(), "nothing changed, so there is nothing to commit");
 
         run(&scratch, "git", &["clone", "-q", &remote.to_string_lossy(), "second"]).unwrap();

@@ -39,7 +39,7 @@ fn backup_failed(s: &App, why: &str) -> El {
     let body = col().gap(8.0)
         .child(title("The backup failed"))
         .child(text(why).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
-        .child(text("Your library is not changed. Ribbon tries again by itself when the library has a repository on GitHub.").font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
+        .child(text("Your library is not changed. Ribbon tries again in ten minutes when the library has a repository on GitHub.").font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
     // With no repository yet, the next try asks for its name again.
     let again = ui::primary("backup-again", "Try again").on_press(|s: &mut App| {
         s.sheet = None;
@@ -59,7 +59,7 @@ fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
         Naming::Restore => ("Restore from GitHub", "Name of the repository", "Restore"),
     };
     let about = match naming {
-        Naming::Backup => Some("Ribbon makes a private repository on your GitHub account, and keeps your books, highlights, notes and reading positions in it. After that it saves each change by itself."),
+        Naming::Backup => Some("Ribbon makes a private repository on your GitHub account, and keeps your books, highlights, notes and reading positions in it. After that it saves the library once a day. A press on Backup in the sidebar saves it at once."),
         Naming::Restore => Some("Ribbon fetches the backup into the location you chose and opens it. Give the name of the repository, with its owner if it is not yours."),
         _ => None,
     };

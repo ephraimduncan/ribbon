@@ -149,8 +149,6 @@ pub struct App {
     pub incoming_total: usize,
     pub notice: Option<String>,
     backup: Arc<Mutex<Backup>>,
-    /// Set when the library changes, for the thread that keeps the backup.
-    changed: Arc<AtomicBool>,
     /// The thread that keeps the backup is running.
     keeping: Arc<AtomicBool>,
     /// Wakes that thread before its half minute is over.
@@ -201,7 +199,6 @@ impl App {
             incoming_total: 0,
             notice: None,
             backup: Arc::new(Mutex::new(Backup::Off)),
-            changed: Arc::new(AtomicBool::new(false)),
             keeping: Arc::new(AtomicBool::new(false)),
             ask_backup: None,
             backup_seen: Backup::Off,
@@ -271,19 +268,20 @@ impl App {
         }
     }
 
-    /// Keeps the backup up to date from one thread: twice a minute, or when it is asked to,
-    /// it saves the library if something changed. With `create`, it first makes the
-    /// repository of that name on GitHub and sends the library there.
+    /// Keeps the backup from one thread: it saves the library when a day went by since the
+    /// last backup, and when it is asked to. With `create`, it first makes the repository of
+    /// that name on GitHub and sends the library there.
     pub fn keep_backup(&mut self, create: Option<String>) {
+        /// How often the thread looks whether a day went by.
+        const LOOK: std::time::Duration = std::time::Duration::from_secs(600);
+        const DAY: i64 = 86_400;
         let Some(root) = self.lib.as_ref().map(|lib| lib.root.clone()) else { return };
         if self.demo || self.keeping.swap(true, Ordering::Relaxed) {
             return;
         }
         let (ask, asked) = std::sync::mpsc::channel();
         self.ask_backup = Some(ask);
-        let (state, changed, keeping, waker) = (self.backup.clone(), self.changed.clone(), self.keeping.clone(), self.waker.clone());
-        // A library that was open before now can have changes that are not saved yet.
-        changed.store(true, Ordering::Relaxed);
+        let (state, keeping, waker) = (self.backup.clone(), self.keeping.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let tell = |next: Backup| {
                 if let Ok(mut state) = state.lock() {
@@ -295,22 +293,32 @@ impl App {
             };
             let mut create = create;
             if create.is_none() {
-                tell(Backup::Saved(None));
+                tell(Backup::Saved(backup::last(&root)));
             }
+            // The first look is at once, for a library that was not open for a day or more.
+            let mut waits = false;
             loop {
-                if create.is_none() {
-                    let wait = std::time::Duration::from_secs(30);
-                    if asked.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
-                        std::thread::sleep(wait);
-                    }
-                    if !changed.swap(false, Ordering::Relaxed) {
-                        continue;
-                    }
+                let asked_for = match (create.is_some(), waits) {
+                    (true, _) => true,
+                    (false, false) => false,
+                    (false, true) => match asked.recv_timeout(LOOK) {
+                        Ok(()) => true,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            std::thread::sleep(LOOK);
+                            false
+                        }
+                    },
+                };
+                waits = true;
+                let due = backup::last(&root).is_none_or(|at| now() - at >= DAY);
+                if !asked_for && !due {
+                    continue;
                 }
                 tell(Backup::Saving);
                 let saved = Library::open(&root).and_then(|lib| match create.take() {
-                    Some(name) => backup::start(&lib, &name),
-                    None => backup::save(&lib),
+                    Some(name) => backup::start(&lib, &name, now()),
+                    None => backup::save(&lib, now()),
                 });
                 match saved {
                     Ok(()) => tell(Backup::Saved(Some(now()))),
@@ -321,7 +329,6 @@ impl App {
                             keeping.store(false, Ordering::Relaxed);
                             return;
                         }
-                        changed.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -331,7 +338,6 @@ impl App {
     /// Asks the thread for a backup now. False when the library has no repository on GitHub
     /// to send it to.
     pub fn back_up_soon(&mut self) -> bool {
-        self.changed.store(true, Ordering::Relaxed);
         if let Some(ask) = &self.ask_backup {
             let _ = ask.send(());
         }
@@ -378,7 +384,6 @@ impl App {
 
     /// Reads the library again after a change.
     pub fn refresh(&mut self) {
-        self.changed.store(true, Ordering::Relaxed);
         let Some(lib) = &self.lib else { return };
         let db = &lib.db;
         self.data = Data {
