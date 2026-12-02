@@ -288,13 +288,6 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
         let ring = rune::Shadow { inset: true, ..theme::ring(3.0, p.ink) };
         picture = picture.child(el().absolute(0.0, 0.0).size(156.0, 234.0).radius(theme::RADIUS_COVER).box_shadow(ring));
     }
-    // The tick box shows on the cover under the pointer, and on every cover once one is ticked.
-    if on || s.over == Some(id) || !s.selected.is_empty() {
-        let tick = row().key("tick").role("checkbox").label("Select").checked(on).absolute(0.0, 0.0).size(34.0, 34.0).center()
-            .child(ui::checkbox(on).fill(if on { p.ink } else { p.wall }))
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift));
-        picture = picture.child(tick);
-    }
     let caption = col().gap(2.0)
         .child(text(&book.title).font(face(13.0, 600.0, 18.0)).color(p.ink).w_full().truncate())
         .child(row().gap(8.0).justify_between()
@@ -303,13 +296,6 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
     col().key(format!("book-{id}")).role("button").label(book.title.clone()).w(156.0).gap(12.0)
         .child(ui::pressable(picture).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx)))
         .child(caption)
-        .on_hover_change(move |s: &mut App, over, _| {
-            if over {
-                s.over = Some(id);
-            } else if s.over == Some(id) {
-                s.over = None;
-            }
-        })
         .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
             let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
             actions::book_menu(s, ids, press, tx);

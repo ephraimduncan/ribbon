@@ -135,8 +135,6 @@ pub struct App {
     pub selected: BTreeSet<BookId>,
     /// The book last ticked, where a Shift-click's range starts.
     pub anchor: Option<BookId>,
-    /// The cover under the pointer, which shows its tick box.
-    pub over: Option<BookId>,
     /// The day under the pointer in a chart of reading, which the chart then spells out.
     pub pointed: Option<i32>,
     /// The sections of the sidebar that are folded away, by their titles.
@@ -192,7 +190,6 @@ impl App {
             shelf: None,
             selected: BTreeSet::new(),
             anchor: None,
-            over: None,
             pointed: None,
             folded: BTreeSet::new(),
             covers: HashMap::new(),
