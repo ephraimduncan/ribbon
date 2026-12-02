@@ -4,17 +4,19 @@ use crate::book;
 use crate::fetch::Fetch;
 use crate::library::Library;
 use crate::library::backup;
-use crate::library::db::{BookId, BookRow, Highlight, Named, Read, Status};
-use crate::library::search::{Context, Query};
+use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
+use crate::library::search::{Context, Query, contains_ci};
 use crate::reader::Reader;
 use rune::{Pixels, TextEdit, Waker};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
     FirstRun,
     Library,
@@ -24,7 +26,7 @@ pub enum Screen {
 }
 
 /// The row of the sidebar that is open.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Nav {
     All,
     Reading,
@@ -38,7 +40,7 @@ pub enum Nav {
     Search(i64),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SortBy {
     Opened,
     Added,
@@ -52,7 +54,7 @@ pub enum SortBy {
     Column(i64),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sort {
     pub by: SortBy,
     pub down: bool,
@@ -116,6 +118,110 @@ pub struct Data {
     pub reading: Vec<Read>,
 }
 
+/// Precomputed sidebar counts and lookup tables, rebuilt only when `data` changes.
+#[derive(Default)]
+pub struct Index {
+    pub book_pos: HashMap<BookId, usize>,
+    pub columns: Vec<(i64, String)>,
+    pub total_size: u64,
+    pub reading: usize,
+    pub want: usize,
+    pub finished: usize,
+    pub by_shelf: HashMap<String, usize>,
+    pub series: Vec<(String, usize)>,
+    pub by_search: HashMap<i64, usize>,
+    pub total_read_seconds: i64,
+    pub pace: crate::views::Pace,
+}
+
+/// Decoded covers kept in memory, capped so large libraries stay light on RAM.
+#[derive(Default)]
+struct CoverCache {
+    map: HashMap<BookId, Pixels>,
+    order: VecDeque<BookId>,
+    worker: Option<Sender<(BookId, Pixels)>>,
+}
+
+impl CoverCache {
+    fn insert(&mut self, id: BookId, pixels: Pixels) {
+        self.map.insert(id, pixels);
+        self.order.push_back(id);
+        while self.map.len() > COVERS_KEPT {
+            let Some(old) = self.order.pop_front() else { break };
+            self.map.remove(&old);
+        }
+    }
+}
+
+const COVERS_KEPT: usize = 256;
+
+#[derive(Default)]
+struct ShownCache {
+    data_rev: u64,
+    nav: Option<Nav>,
+    shelf: Option<String>,
+    query: String,
+    sort: Option<Sort>,
+    indices: Rc<Vec<usize>>,
+    rev: u64,
+}
+
+pub struct HighlightsView {
+    pub total_highlights: usize,
+    pub total_notes: usize,
+    /// `(book_index, highlight_indices)` sorted newest highlight first.
+    pub groups: Rc<Vec<(usize, Vec<usize>)>>,
+    pub rev: u64,
+}
+
+#[derive(Default)]
+struct HighlightsCache {
+    data_rev: u64,
+    query: String,
+    total_highlights: usize,
+    total_notes: usize,
+    groups: Rc<Vec<(usize, Vec<usize>)>>,
+    rev: u64,
+}
+
+#[derive(Clone)]
+pub struct BookStat {
+    pub book_idx: usize,
+    pub seconds: i64,
+    pub words: i64,
+    pub days: usize,
+    pub last_day: Option<i32>,
+}
+
+pub struct StatsView {
+    pub total_seconds: i64,
+    pub total_words: i64,
+    pub total_days: usize,
+    pub streak: usize,
+    pub today_seconds: i64,
+    pub week_seconds: i64,
+    pub finished: usize,
+    pub days_30: [i64; 30],
+    pub books: Rc<Vec<BookStat>>,
+    pub rev: u64,
+}
+
+#[derive(Default)]
+struct StatsCache {
+    data_rev: u64,
+    today: i32,
+    total_seconds: i64,
+    total_words: i64,
+    total_days: usize,
+    streak: usize,
+    today_seconds: i64,
+    week_seconds: i64,
+    finished: usize,
+    days_30: [i64; 30],
+    books: Rc<Vec<BookStat>>,
+    rev: u64,
+}
+
 pub struct App {
     pub now: i64,
     pub screen: Screen,
@@ -124,6 +230,8 @@ pub struct App {
     pub location: PathBuf,
     pub lib: Option<Library>,
     pub data: Data,
+    pub data_rev: u64,
+    pub index: Index,
     pub nav: Nav,
     pub table: bool,
     pub grid_sort: Sort,
@@ -139,7 +247,12 @@ pub struct App {
     pub pointed: Option<i32>,
     /// The sections of the sidebar that are folded away, by their titles.
     pub folded: BTreeSet<String>,
-    pub covers: HashMap<BookId, Pixels>,
+    covers: RefCell<CoverCache>,
+    shown_cache: RefCell<ShownCache>,
+    highlights_cache: RefCell<HighlightsCache>,
+    stats_cache: RefCell<StatsCache>,
+    /// Width of the covers grid container, updated on layout so virtual rows match flex-wrap.
+    pub covers_width: Cell<f32>,
     pub hover: Option<&'static str>,
     pub sheet: Option<Sheet>,
     pub reader: Option<Reader>,
@@ -179,6 +292,8 @@ impl App {
             home,
             lib: None,
             data: Data::default(),
+            data_rev: 0,
+            index: Index::default(),
             nav: Nav::All,
             table: false,
             grid_sort: Sort { by: SortBy::Opened, down: true },
@@ -190,7 +305,11 @@ impl App {
             anchor: None,
             pointed: None,
             folded: BTreeSet::new(),
-            covers: HashMap::new(),
+            covers: RefCell::new(CoverCache::default()),
+            shown_cache: RefCell::new(ShownCache::default()),
+            highlights_cache: RefCell::new(HighlightsCache::default()),
+            stats_cache: RefCell::new(StatsCache::default()),
+            covers_width: Cell::new(1096.0),
             hover: None,
             sheet: None,
             reader: None,
@@ -232,6 +351,9 @@ impl App {
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 self.folded = lib.db.setting("folded").unwrap_or_default().split('|').filter(|title| !title.is_empty()).map(String::from).collect();
                 self.lib = Some(lib);
+                self.covers.borrow_mut().worker = None;
+                self.covers.borrow_mut().map.clear();
+                self.covers.borrow_mut().order.clear();
                 self.screen = Screen::Library;
                 self.refresh();
                 self.resume_backup();
@@ -394,22 +516,98 @@ impl App {
             highlights: db.highlights(None).unwrap_or_default(),
             reading: db.reading().unwrap_or_default(),
         };
-        self.selected.retain(|id| self.data.books.iter().any(|b| b.id == *id));
-        for book in self.data.books.iter().filter(|b| b.has_cover) {
-            if !self.covers.contains_key(&book.id)
-                && let Some(pixels) = db.cover(book.id).ok().flatten().as_deref().and_then(decode)
-            {
-                self.covers.insert(book.id, pixels);
+        self.data_rev += 1;
+        self.rebuild_index();
+        self.selected.retain(|id| self.index.book_pos.contains_key(id));
+    }
+
+    fn rebuild_index(&mut self) {
+        let mut book_pos = HashMap::with_capacity(self.data.books.len());
+        let mut total_size = 0u64;
+        let mut reading = 0usize;
+        let mut want = 0usize;
+        let mut finished = 0usize;
+        let mut by_shelf: HashMap<String, usize> = HashMap::new();
+        let mut by_series: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, b) in self.data.books.iter().enumerate() {
+            book_pos.insert(b.id, i);
+            total_size += b.size;
+            match b.status {
+                Status::Reading => reading += 1,
+                Status::Want => want += 1,
+                Status::Finished => finished += 1,
+                Status::None => {}
+            }
+            let shelf = b.shelf();
+            if let Some(c) = by_shelf.get_mut(shelf) {
+                *c += 1;
+            } else {
+                by_shelf.insert(shelf.to_string(), 1);
+            }
+            if !b.series.is_empty() {
+                if let Some(c) = by_series.get_mut(&b.series) {
+                    *c += 1;
+                } else {
+                    by_series.insert(b.series.clone(), 1);
+                }
             }
         }
+        let columns: Vec<(i64, String)> = self.data.columns.iter().map(|c| (c.id, c.name.to_lowercase().replace(' ', "-"))).collect();
+        let cx = Context { columns: &columns, now: self.time() };
+        let mut by_search = HashMap::with_capacity(self.data.searches.len());
+        for saved in &self.data.searches {
+            let q = Query::parse(&saved.query);
+            let count = self.data.books.iter().filter(|b| q.matches(b, &cx)).count();
+            by_search.insert(saved.id, count);
+        }
+        let total_read_seconds: i64 = self.data.reading.iter().map(|r| r.seconds).sum();
+        let pace = crate::views::Pace::of(&self.data.reading);
+        self.index = Index {
+            book_pos,
+            columns,
+            total_size,
+            reading,
+            want,
+            finished,
+            by_shelf,
+            series: by_series.into_iter().collect(),
+            by_search,
+            total_read_seconds,
+            pace,
+        };
+    }
+
+    /// Drops a book's decoded cover from memory (after removal or metadata update).
+    pub fn drop_cover(&self, id: BookId) {
+        self.covers.borrow_mut().map.remove(&id);
+    }
+
+    /// A book's cover pixels, decoded lazily on demand (on background workers in a window,
+    /// or synchronously in headless snapshots).
+    pub fn cover(&self, book: &BookRow) -> Option<Pixels> {
+        if !book.has_cover {
+            return None;
+        }
+        let mut cache = self.covers.borrow_mut();
+        if let Some(pixels) = cache.map.get(&book.id) {
+            return Some(pixels.clone());
+        }
+        let lib = self.lib.as_ref()?;
+        if self.waker.is_some() {
+            let pixels = Pixels::new();
+            let sender = cache.worker.get_or_insert_with(|| spawn_cover_workers(lib.root.join(crate::library::DB_NAME)));
+            let _ = sender.send((book.id, pixels.clone()));
+            cache.insert(book.id, pixels.clone());
+            return Some(pixels);
+        }
+        let pixels = lib.db.cover(book.id).ok().flatten().as_deref().and_then(decode)?;
+        cache.insert(book.id, pixels.clone());
+        Some(pixels)
     }
 
     pub fn book(&self, id: BookId) -> Option<&BookRow> {
-        self.data.books.iter().find(|b| b.id == id)
-    }
-
-    fn context(&self) -> (Vec<(i64, String)>, i64) {
-        (self.data.columns.iter().map(|c| (c.id, c.name.to_lowercase().replace(' ', "-"))).collect(), self.time())
+        let &i = self.index.book_pos.get(&id)?;
+        self.data.books.get(i)
     }
 
     /// The time in seconds since 1970. A scene's clock stands still.
@@ -417,42 +615,210 @@ impl App {
         if self.demo { self.now } else { now() }
     }
 
-    /// The books a sidebar row holds.
-    pub fn in_nav(&self, nav: &Nav) -> Vec<&BookRow> {
-        let (columns, now) = self.context();
-        let cx = Context { columns: &columns, now };
-        let saved = match nav {
+    /// The count shown beside a sidebar row, in O(1).
+    pub fn nav_count(&self, nav: &Nav) -> usize {
+        match nav {
+            Nav::All | Nav::Stats => self.data.books.len(),
+            Nav::Reading => self.index.reading,
+            Nav::Want => self.index.want,
+            Nav::Finished => self.index.finished,
+            Nav::Highlights => self.data.highlights.len(),
+            Nav::Shelf(shelf) => self.index.by_shelf.get(shelf.as_str()).copied().unwrap_or(0),
+            Nav::Series(series) => self.index.series.binary_search_by(|(s, _)| s.as_str().cmp(series.as_str())).map_or(0, |i| self.index.series[i].1),
+            Nav::Search(id) => self.index.by_search.get(id).copied().unwrap_or(0),
+        }
+    }
+
+    /// Cached sorted indices of the books on screen, plus a version number that bumps whenever
+    /// the list changes.
+    pub fn shown_indices(&self) -> (Rc<Vec<usize>>, u64) {
+        let sort = if self.table { self.table_sort } else { self.grid_sort };
+        {
+            let cache = self.shown_cache.borrow();
+            if cache.data_rev == self.data_rev
+                && cache.nav.as_ref() == Some(&self.nav)
+                && cache.shelf == self.shelf
+                && cache.query == self.search.text
+                && cache.sort == Some(sort)
+            {
+                return (cache.indices.clone(), cache.rev);
+            }
+        }
+        let cx = Context { columns: &self.index.columns, now: self.time() };
+        let saved = match &self.nav {
             Nav::Search(id) => self.data.searches.iter().find(|s| s.id == *id).map(|s| Query::parse(&s.query)),
             _ => None,
         };
-        self.data.books.iter().filter(|b| match nav {
-            Nav::All | Nav::Highlights | Nav::Stats => true,
-            Nav::Reading => b.status == Status::Reading,
-            Nav::Want => b.status == Status::Want,
-            Nav::Finished => b.status == Status::Finished,
-            Nav::Shelf(shelf) => b.shelf() == shelf,
-            Nav::Series(series) => b.series == *series,
-            Nav::Search(_) => saved.as_ref().is_some_and(|q| q.matches(b, &cx)),
-        }).collect()
-    }
-
-    /// The books on screen: the open sidebar row, narrowed by the shelf filter and the search field, in order.
-    pub fn shown(&self) -> Vec<&BookRow> {
-        let (columns, now) = self.context();
-        let cx = Context { columns: &columns, now };
         let query = Query::parse(&self.search.text);
-        let on_shelf = |b: &BookRow| self.shelf.as_deref().is_none_or(|shelf| b.shelf() == shelf);
-        let mut books: Vec<&BookRow> = self.in_nav(&self.nav).into_iter().filter(|b| on_shelf(b) && query.matches(b, &cx)).collect();
-        let sort = if self.table { self.table_sort } else { self.grid_sort };
-        books.sort_by(|a, b| {
-            let order = compare(a, b, sort.by);
+        let shelf_filter = self.shelf.as_deref();
+        let mut indices: Vec<usize> = self
+            .data
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                let in_nav = match &self.nav {
+                    Nav::All | Nav::Highlights | Nav::Stats => true,
+                    Nav::Reading => b.status == Status::Reading,
+                    Nav::Want => b.status == Status::Want,
+                    Nav::Finished => b.status == Status::Finished,
+                    Nav::Shelf(shelf) => b.shelf() == shelf,
+                    Nav::Series(series) => b.series == *series,
+                    Nav::Search(_) => saved.as_ref().is_some_and(|q| q.matches(b, &cx)),
+                };
+                in_nav && shelf_filter.is_none_or(|s| b.shelf() == s) && (query.is_empty() || query.matches(b, &cx))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let books = &self.data.books;
+        indices.sort_by(|&ai, &bi| {
+            let order = compare(&books[ai], &books[bi], sort.by);
             if sort.down { order.reverse() } else { order }
         });
-        books
+        let mut cache = self.shown_cache.borrow_mut();
+        cache.data_rev = self.data_rev;
+        cache.nav = Some(self.nav.clone());
+        cache.shelf = self.shelf.clone();
+        cache.query.clear();
+        cache.query.push_str(&self.search.text);
+        cache.sort = Some(sort);
+        cache.indices = Rc::new(indices);
+        cache.rev += 1;
+        (cache.indices.clone(), cache.rev)
+    }
+
+    /// Filtered and grouped highlights for the Highlights screen, cached until the search or library changes.
+    pub fn highlights_view(&self) -> HighlightsView {
+        {
+            let cache = self.highlights_cache.borrow();
+            if cache.data_rev == self.data_rev && cache.query == self.highlight_search.text {
+                return HighlightsView {
+                    total_highlights: cache.total_highlights,
+                    total_notes: cache.total_notes,
+                    groups: cache.groups.clone(),
+                    rev: cache.rev,
+                };
+            }
+        }
+        let needle = self.highlight_search.text.trim().to_lowercase();
+        let ascii = needle.is_ascii();
+        let mut total_highlights = 0usize;
+        let mut total_notes = 0usize;
+        let mut by_book: HashMap<BookId, (i64, Vec<usize>)> = HashMap::new();
+        for (i, h) in self.data.highlights.iter().enumerate() {
+            if !needle.is_empty() && !contains_ci(&h.text, &needle, ascii) && !contains_ci(&h.note, &needle, ascii) {
+                continue;
+            }
+            total_highlights += 1;
+            if !h.note.is_empty() {
+                total_notes += 1;
+            }
+            let entry = by_book.entry(h.book).or_insert((i64::MIN, Vec::new()));
+            if h.created > entry.0 {
+                entry.0 = h.created;
+            }
+            entry.1.push(i);
+        }
+        let mut ranked: Vec<(i64, usize, Vec<usize>)> = Vec::with_capacity(by_book.len());
+        for (book_id, (newest, list)) in by_book {
+            if let Some(&book_idx) = self.index.book_pos.get(&book_id) {
+                ranked.push((newest, book_idx, list));
+            }
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let groups: Rc<Vec<(usize, Vec<usize>)>> = Rc::new(ranked.into_iter().map(|(_, book_idx, list)| (book_idx, list)).collect());
+        let mut cache = self.highlights_cache.borrow_mut();
+        cache.data_rev = self.data_rev;
+        cache.query.clear();
+        cache.query.push_str(&self.highlight_search.text);
+        cache.total_highlights = total_highlights;
+        cache.total_notes = total_notes;
+        cache.groups = groups.clone();
+        cache.rev += 1;
+        HighlightsView { total_highlights, total_notes, groups, rev: cache.rev }
+    }
+
+    /// Precomputed statistics for the Statistics page, cached until the library or calendar day changes.
+    pub fn stats_view(&self, today: i32) -> StatsView {
+        {
+            let cache = self.stats_cache.borrow();
+            if cache.data_rev == self.data_rev && cache.today == today {
+                return StatsView {
+                    total_seconds: cache.total_seconds,
+                    total_words: cache.total_words,
+                    total_days: cache.total_days,
+                    streak: cache.streak,
+                    today_seconds: cache.today_seconds,
+                    week_seconds: cache.week_seconds,
+                    finished: cache.finished,
+                    days_30: cache.days_30,
+                    books: cache.books.clone(),
+                    rev: cache.rev,
+                };
+            }
+        }
+        let mut total_seconds = 0i64;
+        let mut total_words = 0i64;
+        let mut all_days = BTreeSet::new();
+        let mut today_seconds = 0i64;
+        let mut week_seconds = 0i64;
+        let mut days_30 = [0i64; 30];
+        let mut per_book: HashMap<BookId, (i64, i64, BTreeSet<i32>)> = HashMap::new();
+        for read in &self.data.reading {
+            total_seconds += read.seconds;
+            total_words += read.words;
+            all_days.insert(read.day);
+            let ago = today - read.day;
+            if ago < 1 {
+                today_seconds += read.seconds;
+            }
+            if ago < 7 {
+                week_seconds += read.seconds;
+            }
+            if let Ok(ago) = usize::try_from(ago)
+                && let Some(slot) = 29usize.checked_sub(ago).and_then(|i| days_30.get_mut(i))
+            {
+                *slot += read.seconds;
+            }
+            let entry = per_book.entry(read.book).or_insert_with(|| (0, 0, BTreeSet::new()));
+            entry.0 += read.seconds;
+            entry.1 += read.words;
+            entry.2.insert(read.day);
+        }
+        let last = if all_days.contains(&today) { today } else { today - 1 };
+        let streak = (0..).take_while(|back| all_days.contains(&(last - back))).count();
+        let mut books: Vec<BookStat> = per_book
+            .into_iter()
+            .filter_map(|(id, (seconds, words, days))| {
+                if seconds <= 0 {
+                    return None;
+                }
+                let &book_idx = self.index.book_pos.get(&id)?;
+                Some(BookStat { book_idx, seconds, words, days: days.len(), last_day: days.last().copied() })
+            })
+            .collect();
+        books.sort_by(|a, b| b.seconds.cmp(&a.seconds).then(a.book_idx.cmp(&b.book_idx)));
+        let books = Rc::new(books);
+        let total_days = all_days.len();
+        let finished = self.index.finished;
+        let mut cache = self.stats_cache.borrow_mut();
+        cache.data_rev = self.data_rev;
+        cache.today = today;
+        cache.total_seconds = total_seconds;
+        cache.total_words = total_words;
+        cache.total_days = total_days;
+        cache.streak = streak;
+        cache.today_seconds = today_seconds;
+        cache.week_seconds = week_seconds;
+        cache.finished = finished;
+        cache.days_30 = days_30;
+        cache.books = books.clone();
+        cache.rev += 1;
+        StatsView { total_seconds, total_words, total_days, streak, today_seconds, week_seconds, finished, days_30, books, rev: cache.rev }
     }
 
     pub fn size(&self) -> u64 {
-        self.data.books.iter().map(|b| b.size).sum()
+        self.index.total_size
     }
 
     /// A path as a person writes it: `~/Books/Ribbon`.
@@ -531,7 +897,12 @@ impl App {
 
     /// Ticks every book on screen, or takes every tick off.
     pub fn tick_all(&mut self, on: bool) {
-        self.selected = if on { self.shown().iter().map(|b| b.id).collect() } else { BTreeSet::new() };
+        self.selected = if on {
+            let (indices, _) = self.shown_indices();
+            indices.iter().map(|&i| self.data.books[i].id).collect()
+        } else {
+            BTreeSet::new()
+        };
         self.anchor = None;
     }
 
@@ -545,30 +916,90 @@ impl App {
     /// Ticks a book or takes its tick off. With `range`, as a Shift-click asks, every book
     /// from the last one ticked to this one is ticked.
     pub fn tick(&mut self, id: BookId, range: bool) {
-        let shown: Vec<BookId> = self.shown().iter().map(|b| b.id).collect();
-        let ends = self.anchor.filter(|_| range).and_then(|anchor| Some((shown.iter().position(|b| *b == anchor)?, shown.iter().position(|b| *b == id)?)));
-        match ends {
-            Some((a, b)) => self.selected.extend(&shown[a.min(b)..=a.max(b)]),
-            None if !self.selected.remove(&id) => drop(self.selected.insert(id)),
-            None => {}
+        if range && let Some(anchor) = self.anchor {
+            let (indices, _) = self.shown_indices();
+            let a = indices.iter().position(|&i| self.data.books[i].id == anchor);
+            let b = indices.iter().position(|&i| self.data.books[i].id == id);
+            if let (Some(a), Some(b)) = (a, b) {
+                for &i in &indices[a.min(b)..=a.max(b)] {
+                    self.selected.insert(self.data.books[i].id);
+                }
+                self.anchor = Some(id);
+                return;
+            }
+        }
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
         }
         self.anchor = Some(id);
     }
 }
 
+fn spawn_cover_workers(db_path: PathBuf) -> Sender<(BookId, Pixels)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(BookId, Pixels)>();
+    let rx = Arc::new(Mutex::new(rx));
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
+    for _ in 0..workers {
+        let (rx, db_path) = (rx.clone(), db_path.clone());
+        std::thread::spawn(move || {
+            let Ok(conn) = Db::open_read_only(&db_path) else { return };
+            loop {
+                let job = {
+                    let Ok(guard) = rx.lock() else { return };
+                    guard.recv().ok()
+                };
+                let Some((id, target)) = job else { return };
+                let bytes: Option<Vec<u8>> = conn
+                    .prepare_cached("SELECT cover FROM books WHERE id = ?1")
+                    .ok()
+                    .and_then(|mut s| s.query_row([id], |r| r.get(0)).ok())
+                    .flatten();
+                let Some(bytes) = bytes else { continue };
+                let Ok(img) = image::load_from_memory(&bytes) else { continue };
+                let rgba = img.to_rgba8();
+                target.set(rgba.width(), rgba.height(), rgba.into_raw());
+            }
+        });
+    }
+    tx
+}
+
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let (ab, bb) = (a.as_bytes(), b.as_bytes());
+        for (&x, &y) in ab.iter().zip(bb.iter()) {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return ab.len().cmp(&bb.len());
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+fn cmp_tags(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = cmp_ignore_case(x, y);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 fn compare(a: &BookRow, b: &BookRow, by: SortBy) -> std::cmp::Ordering {
-    let text = |x: &str, y: &str| x.to_lowercase().cmp(&y.to_lowercase());
     match by {
         SortBy::Opened => a.opened.cmp(&b.opened).then(a.added.cmp(&b.added)).then(b.id.cmp(&a.id)),
         SortBy::Added => a.added.cmp(&b.added).then(b.id.cmp(&a.id)),
-        SortBy::Title => text(&a.title, &b.title),
-        SortBy::Author => text(&a.author, &b.author),
-        SortBy::Series => text(&a.series, &b.series).then(a.series_index.total_cmp(&b.series_index)),
-        SortBy::Tags => text(&a.tags.join(", "), &b.tags.join(", ")),
+        SortBy::Title => cmp_ignore_case(&a.title, &b.title),
+        SortBy::Author => cmp_ignore_case(&a.author, &b.author),
+        SortBy::Series => cmp_ignore_case(&a.series, &b.series).then(a.series_index.total_cmp(&b.series_index)),
+        SortBy::Tags => cmp_tags(&a.tags, &b.tags),
         SortBy::Rating => a.rating.cmp(&b.rating),
         SortBy::Format => a.format.cmp(&b.format),
         SortBy::Words => a.words.cmp(&b.words),
-        SortBy::Column(id) => text(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
+        SortBy::Column(id) => cmp_ignore_case(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
     }
 }
 

@@ -7,7 +7,7 @@ pub const RADIUS_COVER: f32 = 2.0;
 pub const RADIUS_CONTROL: f32 = 6.0;
 
 /// The colours of one surface: the library's white wall, or one of the reader's four papers.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 pub struct Palette {
     pub wall: Color,
     pub ink: Color,
@@ -50,7 +50,8 @@ fn white(alpha: f32) -> Color {
 }
 
 pub fn rgb(hex: u32) -> Color {
-    rune::color::hex(&format!("#{hex:06X}")).unwrap_or(oklch(0.0, 0.0, 0.0))
+    let channel = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xFF) as f32 / 255.0);
+    Color { r: channel(16), g: channel(8), b: channel(0), a: 1.0 }
 }
 
 impl Palette {

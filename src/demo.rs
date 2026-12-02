@@ -289,12 +289,15 @@ pub fn stats(s: &mut App) {
     covers(s);
     let Some(lib) = &s.lib else { return };
     let today = crate::library::db::day_of(NOW);
-    for (i, book) in s.data.books.iter().take(6).enumerate() {
-        for ago in (0..30).filter(|ago| (ago * 7 + i * 3) % 5 < 3 - i.min(2)) {
-            let seconds = (600 + ((ago * 37 + i * 11) % 9) * 420) as i64;
-            let _ = lib.db.add_reading(crate::library::db::Read { book: book.id, day: today - ago as i32, seconds, words: seconds * (215 + i as i64 * 12) / 60 });
+    let _ = lib.db.transaction(|db| {
+        for (i, book) in s.data.books.iter().take(6).enumerate() {
+            for ago in (0..30).filter(|ago| (ago * 7 + i * 3) % 5 < 3 - i.min(2)) {
+                let seconds = (600 + ((ago * 37 + i * 11) % 9) * 420) as i64;
+                db.add_reading(crate::library::db::Read { book: book.id, day: today - ago as i32, seconds, words: seconds * (215 + i as i64 * 12) / 60 })?;
+            }
         }
-    }
+        Ok(())
+    });
     s.refresh();
     s.nav = Nav::Stats;
 }
@@ -337,66 +340,68 @@ pub fn states(s: &mut App) {
 }
 
 fn stock(lib: &Library) {
-    let db = &lib.db;
-    let source = db.add_column("Source").unwrap_or_default();
-    for shelf in [SEA, RUSSIANS, PHILOSOPHY, STRANGE] {
-        let _ = lib.add_shelf(shelf);
-    }
-    let covers = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/covers"));
-    for (i, b) in BOOKS.iter().enumerate() {
-        let meta = Meta {
-            title: b.title.into(),
-            author: b.author.into(),
-            series: b.series.0.into(),
-            series_index: b.series.1,
-            tags: b.tags.split(", ").filter(|t| !t.is_empty()).map(String::from).collect(),
-            ..Meta::default()
-        };
-        let folder = if b.shelf.is_empty() { String::new() } else { format!("{}/", b.shelf) };
-        let path = format!("{folder}{}, {}.{}", b.title, b.author, b.format);
-        let cover = std::fs::read(covers.join(format!("{}.jpg", b.cover))).ok();
-        let size = if i == 0 { 2_580_000 } else { 2_540_000 };
-        // The three books with no metadata came in this week; the rest are older.
-        let added = NOW - if i < 3 { DAY } else { (40 + i as i64) * DAY };
-        let Ok(id) = db.add_book(&path, b.format, &meta, (size, size as usize / 6), cover.as_deref(), added) else { continue };
-        let _ = db.set_rating(id, b.rating);
-        let _ = db.set_cell(id, source, b.source);
-        if b.opened > 0 {
-            let reading = if b.title == "Moby-Dick" {
-                Reading {
-                    label: "Chapter 1, Loomings".into(),
-                    excerpt: "…whenever it is a damp, drizzly November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing up the rear of every funeral I meet".into(),
-                    page: 22,
-                    pages: 880,
-                    minutes_left: 840,
-                }
-            } else {
-                Reading::default()
-            };
-            let _ = db.save_place(id, Place::default(), b.progress, &reading, NOW - b.opened * DAY);
+    let _ = lib.db.transaction(|db| {
+        let source = db.add_column("Source").unwrap_or_default();
+        for shelf in [SEA, RUSSIANS, PHILOSOPHY, STRANGE] {
+            let _ = lib.add_shelf(shelf);
         }
-        let _ = db.set_status(id, b.status);
-        let total = COUNTS.iter().find(|c| c.0 == b.title).map_or(0, |c| c.1);
-        let known: Vec<_> = QUOTES.iter().filter(|q| q.0 == b.title).collect();
-        for n in 0..total {
-            let highlight = match known.get(n) {
-                Some((_, text, note, label, page, ago)) => Highlight { book: id, text: (*text).into(), note: (*note).into(), label: (*label).into(), page: *page, created: NOW - ago * DAY, ..Highlight::default() },
-                // The rest stand in for passages further down the list; thirteen of them carry a note.
-                None => Highlight {
-                    book: id,
-                    text: format!("A passage marked in {}.", b.title),
-                    note: if n % 6 == 3 { "A note on this passage.".into() } else { String::new() },
-                    label: format!("Chapter {}", n + 1),
-                    page: (n as u32 + 1) * 11,
-                    created: NOW - (60 + n as i64) * DAY,
-                    start: Place { chapter: n, block: 0, offset: 0 },
-                    ..Highlight::default()
-                },
+        let covers = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/covers"));
+        for (i, b) in BOOKS.iter().enumerate() {
+            let meta = Meta {
+                title: b.title.into(),
+                author: b.author.into(),
+                series: b.series.0.into(),
+                series_index: b.series.1,
+                tags: b.tags.split(", ").filter(|t| !t.is_empty()).map(String::from).collect(),
+                ..Meta::default()
             };
-            let _ = db.add_highlight(&highlight);
+            let folder = if b.shelf.is_empty() { String::new() } else { format!("{}/", b.shelf) };
+            let path = format!("{folder}{}, {}.{}", b.title, b.author, b.format);
+            let cover = std::fs::read(covers.join(format!("{}.jpg", b.cover))).ok();
+            let size = if i == 0 { 2_580_000 } else { 2_540_000 };
+            // The three books with no metadata came in this week; the rest are older.
+            let added = NOW - if i < 3 { DAY } else { (40 + i as i64) * DAY };
+            let Ok(id) = db.add_book(&path, b.format, &meta, (size, size as usize / 6), cover.as_deref(), added) else { continue };
+            let _ = db.set_rating(id, b.rating);
+            let _ = db.set_cell(id, source, b.source);
+            if b.opened > 0 {
+                let reading = if b.title == "Moby-Dick" {
+                    Reading {
+                        label: "Chapter 1, Loomings".into(),
+                        excerpt: "…whenever it is a damp, drizzly November in my soul; whenever I find myself involuntarily pausing before coffin warehouses, and bringing up the rear of every funeral I meet".into(),
+                        page: 22,
+                        pages: 880,
+                        minutes_left: 840,
+                    }
+                } else {
+                    Reading::default()
+                };
+                let _ = db.save_place(id, Place::default(), b.progress, &reading, NOW - b.opened * DAY);
+            }
+            let _ = db.set_status(id, b.status);
+            let total = COUNTS.iter().find(|c| c.0 == b.title).map_or(0, |c| c.1);
+            let known: Vec<_> = QUOTES.iter().filter(|q| q.0 == b.title).collect();
+            for n in 0..total {
+                let highlight = match known.get(n) {
+                    Some((_, text, note, label, page, ago)) => Highlight { book: id, text: (*text).into(), note: (*note).into(), label: (*label).into(), page: *page, created: NOW - ago * DAY, ..Highlight::default() },
+                    // The rest stand in for passages further down the list; thirteen of them carry a note.
+                    None => Highlight {
+                        book: id,
+                        text: format!("A passage marked in {}.", b.title),
+                        note: if n % 6 == 3 { "A note on this passage.".into() } else { String::new() },
+                        label: format!("Chapter {}", n + 1),
+                        page: (n as u32 + 1) * 11,
+                        created: NOW - (60 + n as i64) * DAY,
+                        start: Place { chapter: n, block: 0, offset: 0 },
+                        ..Highlight::default()
+                    },
+                };
+                let _ = db.add_highlight(&highlight);
+            }
         }
-    }
-    let _ = db.save_search("Unread classics", "is:unread -tag:modernism");
-    let _ = db.save_search("Five stars", "rating:5");
-    let _ = db.save_search("Added this month", "added:month");
+        let _ = db.save_search("Unread classics", "is:unread -tag:modernism");
+        let _ = db.save_search("Five stars", "rating:5");
+        let _ = db.save_search("Added this month", "added:month");
+        Ok(())
+    });
 }

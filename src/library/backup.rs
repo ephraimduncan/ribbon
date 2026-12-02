@@ -45,7 +45,7 @@ fn rows(lib: &Library, sql: &str) -> Result<Vec<Row>, String> {
 }
 
 fn write_if_changed(file: &Path, bytes: &[u8]) -> Result<(), String> {
-    if fs::read(file).is_ok_and(|old| old == bytes) {
+    if fs::metadata(file).is_ok_and(|m| m.len() == bytes.len() as u64) && fs::read(file).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
     fs::write(file, bytes).map_err(|e| format!("Could not write {}: {e}", file.display()))
@@ -84,20 +84,23 @@ pub fn export(lib: &Library) -> Result<(), String> {
             }
         }
         // The same order each time, so that git sees only what changed.
-        list.sort_by_cached_key(|row| Value::Object(row.clone()).to_string());
+        list.sort_by_cached_key(|row| serde_json::to_string(row).unwrap_or_default());
         records.insert(table.into(), json!(list));
     }
-    let text = serde_json::to_string_pretty(&records).map_err(fail)?;
-    write_if_changed(&lib.root.join(RECORDS), format!("{text}\n").as_bytes())?;
+    let mut text = serde_json::to_string_pretty(&records).map_err(fail)?;
+    text.push('\n');
+    write_if_changed(&lib.root.join(RECORDS), text.as_bytes())?;
 
     let folder = lib.root.join(COVERS);
     fs::create_dir_all(&folder).map_err(fail)?;
     let mut kept = BTreeSet::new();
-    for (id, path) in &paths {
-        if let Ok(Some(cover)) = lib.db.cover(*id) {
-            write_if_changed(&folder.join(cover_file(path)), &cover)?;
-            kept.insert(cover_file(path));
-        }
+    let mut stmt = lib.db.conn.prepare_cached("SELECT path, cover FROM books WHERE cover IS NOT NULL").map_err(fail)?;
+    let covers = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(fail)?;
+    for row in covers {
+        let (path, cover) = row.map_err(fail)?;
+        let file = cover_file(&path);
+        write_if_changed(&folder.join(&file), &cover)?;
+        kept.insert(file);
     }
     for old in fs::read_dir(&folder).into_iter().flatten().flatten().filter(|entry| !kept.contains(&*entry.file_name().to_string_lossy())) {
         let _ = fs::remove_file(old.path());
@@ -139,12 +142,21 @@ pub fn import(lib: &Library) -> Result<(), String> {
         let mut ids: HashMap<String, i64> = HashMap::new();
         for book in list("books") {
             let Some(path) = book["path"].as_str() else { continue };
-            let Ok(id) = conn.query_row("SELECT id FROM books WHERE path = ?1", [path], |row| row.get::<_, i64>(0)) else { continue };
+            let Ok(id) = conn.prepare_cached("SELECT id FROM books WHERE path = ?1")?.query_row([path], |row| row.get::<_, i64>(0)) else { continue };
+            let mut sets = Vec::new();
+            let mut values = Vec::new();
             for (field, value) in book.as_object().into_iter().flatten().filter(|(field, _)| *field != "path" && fields.contains(*field)) {
-                conn.execute(&format!("UPDATE books SET {field} = ?2 WHERE id = ?1"), rusqlite::params![id, sql(value)])?;
+                sets.push(format!("{field} = ?"));
+                values.push(sql(value));
             }
             if let Ok(cover) = fs::read(lib.root.join(COVERS).join(cover_file(path))) {
-                conn.execute("UPDATE books SET cover = ?2 WHERE id = ?1", rusqlite::params![id, cover])?;
+                sets.push("cover = ?".to_string());
+                values.push(Sql::Blob(cover));
+            }
+            if !sets.is_empty() {
+                values.push(Sql::Integer(id));
+                let query = format!("UPDATE books SET {} WHERE id = ?", sets.join(", "));
+                conn.prepare_cached(&query)?.execute(rusqlite::params_from_iter(values))?;
             }
             ids.insert(path.to_string(), id);
         }

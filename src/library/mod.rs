@@ -6,7 +6,7 @@ pub mod search;
 
 use crate::book::{self, Meta};
 use db::{BookId, BookRow, Db};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -101,21 +101,45 @@ impl Library {
     /// moved between shelves keeps its row, and a book file dropped in is taken in where it lies.
     pub fn sync(&self, now: i64) -> Result<(), String> {
         let books = self.db.books().map_err(|e| e.to_string())?;
-        let on_disk: BTreeSet<String> = self.files().iter().map(|f| self.relative(f)).collect();
-        let known: BTreeSet<&str> = books.iter().map(|b| b.path.as_str()).collect();
+        let on_disk: HashSet<String> = self.files().iter().map(|f| self.relative(f)).collect();
+        let known: HashSet<&str> = books.iter().map(|b| b.path.as_str()).collect();
         let mut strays: Vec<&String> = on_disk.iter().filter(|p| !known.contains(p.as_str())).collect();
+        strays.sort();
+        let mut moves = Vec::new();
         for book in books.iter().filter(|b| !on_disk.contains(&b.path)) {
             let name = book.path.rsplit('/').next().unwrap_or(&book.path);
             if let Some(at) = strays.iter().position(|p| p.rsplit('/').next() == Some(name)) {
-                self.db.set_path(book.id, strays.remove(at)).map_err(|e| e.to_string())?;
+                moves.push((book.id, strays.remove(at)));
             }
         }
-        for path in strays {
-            let file = path.split('/').fold(self.root.clone(), |p, part| p.join(part));
-            let Some(format) = book::format_of(&file) else { continue };
-            if let Ok(parsed) = book::open(&file) {
-                self.record(&file, format, &parsed, now)?;
-            }
+        if !moves.is_empty() {
+            self.db
+                .transaction(|db| {
+                    for (id, path) in &moves {
+                        db.set_path(*id, path)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        let to_add: Vec<(PathBuf, &'static str)> = strays
+            .into_iter()
+            .filter_map(|path| {
+                let file = path.split('/').fold(self.root.clone(), |p, part| p.join(part));
+                let format = book::format_of(&file)?;
+                Some((file, format))
+            })
+            .collect();
+        if !to_add.is_empty() {
+            let parsed = open_many(&to_add);
+            self.db
+                .transaction(|db| {
+                    for (file, format, parsed, size, cover) in &parsed {
+                        db.add_book(&self.relative(file), format, &parsed.meta, (*size, parsed.words()), cover.as_deref(), now)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
         }
         self.find_covers(&books)?;
         self.count_words(&books)
@@ -127,12 +151,16 @@ impl Library {
         if self.db.setting("words-counted").is_some() {
             return Ok(());
         }
-        for book in books.iter().filter(|b| b.words == 0) {
-            if let Ok(parsed) = book::open(&self.path_of(book)) {
-                self.db.set_words(book.id, parsed.words()).map_err(|e| e.to_string())?;
-            }
-        }
-        self.db.set_setting("words-counted", "1").map_err(|e| e.to_string())
+        let missing: Vec<(BookId, PathBuf)> = books.iter().filter(|b| b.words == 0).map(|b| (b.id, self.path_of(b))).collect();
+        let counts: Vec<(BookId, usize)> = par_map(&missing, |(id, path)| book::open(path).ok().map(|p| (*id, p.words())));
+        self.db
+            .transaction(|db| {
+                for (id, words) in counts {
+                    db.set_words(id, words)?;
+                }
+                db.set_setting("words-counted", "1")
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// Looks again in the files of the books that have no cover, once for each revision of the
@@ -141,22 +169,69 @@ impl Library {
         if self.db.setting("cover-rules").as_deref() == Some(COVER_RULES) {
             return Ok(());
         }
-        for book in books.iter().filter(|b| !b.has_cover) {
-            let cover = book::open(&self.path_of(book)).ok().and_then(|parsed| thumbnail(parsed.cover.as_deref()?));
-            if let Some(cover) = cover {
-                self.db.set_cover(book.id, &cover).map_err(|e| e.to_string())?;
-            }
-        }
-        self.db.set_setting("cover-rules", COVER_RULES).map_err(|e| e.to_string())
+        let missing: Vec<(BookId, PathBuf)> = books.iter().filter(|b| !b.has_cover).map(|b| (b.id, self.path_of(b))).collect();
+        let found: Vec<(BookId, Vec<u8>)> = par_map(&missing, |(id, path)| {
+            let cover = book::open(path).ok().and_then(|parsed| thumbnail(parsed.cover.as_deref()?))?;
+            Some((*id, cover))
+        });
+        self.db
+            .transaction(|db| {
+                for (id, cover) in found {
+                    db.set_cover(id, &cover)?;
+                }
+                db.set_setting("cover-rules", COVER_RULES)
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// Book files in the library folder and one level down.
     pub(crate) fn files(&self) -> Vec<PathBuf> {
-        let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
-        let top = list(&self.root);
-        let nested = top.iter().filter(|p| p.is_dir()).flat_map(|d| list(d));
-        top.iter().cloned().chain(nested).filter(|p| p.is_file() && book::format_of(p).is_some()).collect()
+        let mut out = Vec::new();
+        let mut dirs = Vec::new();
+        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    dirs.push(path);
+                }
+            } else if kind.is_file() && book::format_of(&path).is_some() {
+                out.push(path);
+            }
+        }
+        for dir in dirs {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|k| k.is_file()) {
+                    let path = entry.path();
+                    if book::format_of(&path).is_some() {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        out
     }
+}
+
+fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Option<U> + Sync) -> Vec<U> {
+    if items.len() <= 1 {
+        return items.iter().filter_map(f).collect();
+    }
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(items.len()).min(8);
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items.chunks(chunk).map(|part| scope.spawn(|| part.iter().filter_map(&f).collect::<Vec<_>>())).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
+fn open_many(files: &[(PathBuf, &'static str)]) -> Vec<(PathBuf, &'static str, book::Book, u64, Option<Vec<u8>>)> {
+    par_map(files, |(file, format)| {
+        let parsed = book::open(file).ok()?;
+        let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        let cover = parsed.cover.as_deref().and_then(thumbnail);
+        Some((file.clone(), *format, parsed, size, cover))
+    })
 }
 
 /// "Moby-Dick, Herman Melville": how a book's file is named inside the library.
@@ -185,7 +260,7 @@ const COVER_HEIGHT: u32 = 720;
 /// A cover small enough to keep in the database, as JPEG.
 pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     let image = image::load_from_memory(bytes).ok()?;
-    let small = if image.height() > COVER_HEIGHT { image.resize(COVER_HEIGHT * 2, COVER_HEIGHT, image::imageops::FilterType::Lanczos3) } else { image };
+    let small = if image.height() > COVER_HEIGHT { image.resize(COVER_HEIGHT * 2, COVER_HEIGHT, image::imageops::FilterType::CatmullRom) } else { image };
     let mut out = io::Cursor::new(Vec::new());
     small.to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
     Some(out.into_inner())

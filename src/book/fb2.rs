@@ -2,8 +2,10 @@
 //! base64 at the end.
 
 use super::html::{self, Token};
-use super::{Book, Chapter, Meta};
+use super::{Book, Chapter, ImageStore, Meta};
 use base64::Engine;
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let source = decode(bytes);
@@ -11,10 +13,11 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         return Err("Not a FictionBook file.".into());
     }
     let (meta, cover_id) = metadata(&source);
-    let mut book = Book { meta, indented: true, ..Book::default() };
-    let mut ids = std::collections::HashMap::new();
-    for section in sections(&source) {
-        let parsed = html::blocks_with(&retitled(section), &html::Styles::default(), |name| match name {
+    let binaries = binary_offsets(bytes);
+    let secs = sections(&source);
+    let parse_section = |section: &&str| {
+        let prepared: Cow<'_, str> = if section.contains("<title") { Cow::Owned(retitled(section)) } else { Cow::Borrowed(*section) };
+        html::blocks_with(&prepared, &html::Styles::default(), |name| match name {
             "emphasis" => "i",
             "strong" => "b",
             "subtitle" => "h3",
@@ -22,7 +25,22 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             "epigraph" | "cite" => "blockquote",
             "empty-line" => "hr",
             name => name,
-        });
+        })
+    };
+    let parsed_sections: Vec<html::Parsed> = if secs.len() >= 4 {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(secs.len()).min(8);
+        let chunk = secs.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = secs.chunks(chunk).map(|part| scope.spawn(|| part.iter().map(parse_section).collect::<Vec<_>>())).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        })
+    } else {
+        secs.iter().map(parse_section).collect()
+    };
+    let cover = cover_id.and_then(|id| binaries.get(&id).and_then(|&(start, len)| decode_base64(&bytes[start as usize..start as usize + len])));
+    let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
+    let mut ids = HashMap::new();
+    for parsed in parsed_sections {
         if parsed.blocks.is_empty() {
             continue;
         }
@@ -32,13 +50,46 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     for link in book.chapters.iter_mut().flat_map(|c| &mut c.blocks).flat_map(|b| &mut b.links) {
         link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).copied();
     }
-    book.cover = cover_id.and_then(|id| binary(&source, &id));
     Ok(book)
 }
 
 /// A picture by the id a block names it with, as `#id`.
 pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
-    binary(&decode(&std::fs::read(file).ok()?), name.strip_prefix('#')?)
+    let id = name.strip_prefix('#')?;
+    let bytes = std::fs::read(file).ok()?;
+    let &(start, len) = binary_offsets(&bytes).get(id)?;
+    decode_base64(&bytes[start as usize..start as usize + len])
+}
+
+fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut packed = Vec::with_capacity(raw.len());
+    packed.extend(raw.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+    base64::engine::general_purpose::STANDARD.decode(&packed).ok()
+}
+
+/// Byte offsets `(start, len)` of each `<binary id="...">` payload in the raw file.
+fn binary_offsets(bytes: &[u8]) -> HashMap<String, (u64, usize)> {
+    let mut out = HashMap::new();
+    let needle = b"<binary";
+    let close = b"</binary";
+    let mut pos = 0;
+    while pos + needle.len() < bytes.len() {
+        let Some(rel) = html::find_ascii_ci(&bytes[pos..], needle) else { break };
+        let tag_start = pos + rel;
+        let Some(gt) = bytes[tag_start..].iter().position(|&b| b == b'>') else { break };
+        let header_end = tag_start + gt + 1;
+        let header = String::from_utf8_lossy(&bytes[tag_start..header_end]);
+        let id = html::tokens(&header).next().and_then(|t| match t {
+            Token::Tag(tag) => tag.attr("id"),
+            _ => None,
+        });
+        let body_len = html::find_ascii_ci(&bytes[header_end..], close).unwrap_or(bytes.len() - header_end);
+        if let Some(id) = id {
+            out.insert(id, (header_end as u64, body_len));
+        }
+        pos = header_end + body_len;
+    }
+    out
 }
 
 /// FictionBook files from Russian libraries are often in windows-1251; the XML declaration says.
@@ -57,7 +108,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
     for token in html::tokens(source) {
         match token {
             Token::Tag(tag) if tag.close => {
-                if matches!(tag.name.as_str(), "author" | "translator") && path.iter().any(|p| p == "title-info") {
+                if matches!(tag.name.as_ref(), "author" | "translator") && path.iter().any(|p| p == "title-info") {
                     let name = person.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" ");
                     let field = if tag.name == "author" { &mut meta.author } else { &mut meta.translator };
                     if !name.is_empty() {
@@ -65,7 +116,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                     }
                     person = Default::default();
                 }
-                if let Some(at) = path.iter().rposition(|p| *p == tag.name) {
+                if let Some(at) = path.iter().rposition(|p| p.as_str() == tag.name.as_ref()) {
                     path.truncate(at);
                 }
                 if tag.name == "description" {
@@ -82,7 +133,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                     cover = tag.attr("l:href").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("href")).map(|h| h.trim_start_matches('#').to_string());
                 }
                 if !tag.empty {
-                    path.push(tag.name);
+                    path.push(tag.name.into_owned());
                 }
             }
             Token::Text(raw) => {
@@ -119,7 +170,7 @@ fn sections(source: &str) -> Vec<&str> {
     let (mut body, mut depth, mut start) = (None, 0, 0);
     for token in html::tokens(source) {
         let Token::Tag(tag) = token else { continue };
-        match (tag.name.as_str(), tag.close) {
+        match (tag.name.as_ref(), tag.close) {
             ("body", false) if body.is_none() => body = Some(tag.at),
             ("body", true) => {
                 if out.is_empty() {
@@ -152,7 +203,7 @@ fn retitled(section: &str) -> String {
     for token in html::tokens(section) {
         let Token::Tag(tag) = token else { continue };
         let end = tag.at + section[tag.at..].find('>').map_or(0, |i| i + 1);
-        let swap = match (tag.name.as_str(), tag.close) {
+        let swap = match (tag.name.as_ref(), tag.close) {
             ("title", close) => {
                 in_title = !close;
                 Some(if close { "</h2>" } else { "<h2>" })
@@ -169,21 +220,6 @@ fn retitled(section: &str) -> String {
     }
     out.push_str(&section[last..]);
     out
-}
-
-fn binary(source: &str, id: &str) -> Option<Vec<u8>> {
-    let mut found = false;
-    for token in html::tokens(source) {
-        match token {
-            Token::Tag(tag) if tag.name == "binary" => found = !tag.close && tag.attr("id").as_deref() == Some(id),
-            Token::Text(raw) if found => {
-                let packed: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-                return base64::engine::general_purpose::STANDARD.decode(packed).ok();
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 #[cfg(test)]

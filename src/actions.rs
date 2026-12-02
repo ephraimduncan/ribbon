@@ -137,7 +137,7 @@ fn report(s: &mut App, result: Result<(), String>) {
 
 fn set_status(s: &mut App, ids: &[BookId], status: Status) {
     let Some(lib) = &s.lib else { return };
-    let result = ids.iter().try_for_each(|id| lib.db.set_status(*id, status)).map_err(|e| e.to_string());
+    let result = lib.db.transaction(|db| ids.iter().try_for_each(|id| db.set_status(*id, status))).map_err(|e| e.to_string());
     report(s, result);
 }
 
@@ -209,7 +209,7 @@ pub fn remove(s: &mut App) {
     let Some(lib) = &s.lib else { return };
     let result = rows(s, &ids).iter().try_for_each(|row| lib.remove(row));
     for id in &ids {
-        s.covers.remove(id);
+        s.drop_cover(*id);
     }
     report(s, result);
 }
@@ -266,7 +266,8 @@ pub fn save_edit(s: &mut App) {
         }
         Ok(())
     };
-    let result = rows(s, &form.ids).iter().try_for_each(save).map_err(|e| e.to_string());
+    let books = rows(s, &form.ids);
+    let result = lib.db.transaction(|_| books.iter().try_for_each(save)).map_err(|e| e.to_string());
     report(s, result);
 }
 

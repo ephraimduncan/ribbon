@@ -2,7 +2,7 @@
 //! whose next records hold one long run of HTML, compressed a record at a time.
 
 use super::html::{self, Token};
-use super::{Book, Chapter, Meta, TocEntry};
+use super::{Book, Chapter, ImageStore, Meta, TocEntry};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -91,14 +91,14 @@ impl<'a> File<'a> {
     /// The book's markup: every text record without its trailing bytes, decompressed.
     fn text(&self) -> Result<Vec<u8>, String> {
         let mut huff = (self.compression == 17480).then(|| Huff::load(self)).transpose()?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.text_records.saturating_mul(4096));
         for i in 1..=self.text_records {
             let Some(record) = self.record(i) else { break };
             let record = &record[..record.len() - trailing(record, self.trailers).min(record.len())];
             match (self.compression, &mut huff) {
                 (1, _) => out.extend_from_slice(record),
                 (2, _) => unpack(record, &mut out),
-                (_, Some(huff)) => out.extend(huff.unpack(record, 0)),
+                (_, Some(huff)) => huff.unpack_into(record, 0, &mut out),
                 _ => return Err("This book is compressed in a way Ribbon does not know.".into()),
             }
         }
@@ -203,17 +203,21 @@ impl Huff {
         Ok(Huff { quick, least, most, phrases })
     }
 
-    fn unpack(&mut self, data: &[u8], depth: usize) -> Vec<u8> {
-        let mut out = Vec::new();
+    fn unpack_into(&mut self, data: &[u8], depth: usize, out: &mut Vec<u8>) {
         let mut left = data.len() as i64 * 8;
-        let mut padded = data.to_vec();
-        padded.extend([0; 8]);
-        let window = |at: usize| u64::from_be_bytes(padded[at..at + 8].try_into().unwrap_or([0; 8]));
-        let (mut at, mut bits, mut x) = (0, 32i64, window(0));
+        let window = |at: usize| -> u64 {
+            let mut buf = [0u8; 8];
+            let avail = data.len().saturating_sub(at).min(8);
+            if avail > 0 {
+                buf[..avail].copy_from_slice(&data[at..at + avail]);
+            }
+            u64::from_be_bytes(buf)
+        };
+        let (mut at, mut bits, mut x) = (0usize, 32i64, window(0));
         while depth < 32 {
             if bits <= 0 {
                 at += 4;
-                if at + 8 > padded.len() {
+                if at > data.len() {
                     break;
                 }
                 x = window(at);
@@ -233,14 +237,17 @@ impl Huff {
                 break;
             }
             let index = (most.wrapping_sub(code) >> (32 - length)) as usize;
-            let Some((phrase, plain)) = self.phrases.get(index).cloned() else { break };
-            let phrase = if plain { phrase } else { self.unpack(&phrase, depth + 1) };
-            if !plain {
-                self.phrases[index] = (phrase.clone(), true);
+            let Some((_, plain)) = self.phrases.get(index) else { break };
+            if *plain {
+                out.extend_from_slice(&self.phrases[index].0);
+            } else {
+                let raw = std::mem::take(&mut self.phrases[index].0);
+                let mut expanded = Vec::with_capacity(raw.len() * 2);
+                self.unpack_into(&raw, depth + 1, &mut expanded);
+                out.extend_from_slice(&expanded);
+                self.phrases[index] = (expanded, true);
             }
-            out.extend(phrase);
         }
-        out
     }
 }
 
@@ -265,10 +272,24 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         ..Meta::default()
     };
     let cover = file.exth.iter().find(|(kind, _)| *kind == EXTH_COVER).and_then(|(_, value)| be32(value, 0)).and_then(|at| file.record(file.first_image.checked_add(at)?));
-    let read: Vec<(usize, html::Parsed)> = parts(&text, kf8).into_iter().map(|(from, to)| (from, html::read_with(&text[from..to], &styles, |name| name))).collect();
+    let ranges = parts(&text, kf8);
+    let read: Vec<(usize, html::Parsed)> = if ranges.len() >= 4 {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(ranges.len()).min(8);
+        let chunk = ranges.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .chunks(chunk)
+                .map(|part| scope.spawn(|| part.iter().map(|&(from, to)| (from, html::read_with(&text[from..to], &styles, |name| name))).collect::<Vec<_>>()))
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        })
+    } else {
+        ranges.into_iter().map(|(from, to)| (from, html::read_with(&text[from..to], &styles, |name| name))).collect()
+    };
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
+    let images = ImageStore::mobi(file.first_image, file.starts.iter().map(|&s| s as u64).collect(), bytes.len() as u64);
     // An old file has no style sheet and indents its paragraphs, as Mobipocket did.
-    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), indented: !kf8 || usual.indented, ..Book::default() };
+    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), images, indented: !kf8 || usual.indented, ..Book::default() };
 
     // Where each block starts in the text, with its chapter.
     let mut placed: Vec<(usize, usize)> = Vec::new();
@@ -307,6 +328,20 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     Ok(book)
 }
 
+/// Extra UTF-8 bytes a Windows-1252 byte 0x80..=0xFF adds beyond 1.
+fn win1252_extra(byte: u8) -> usize {
+    if byte < 0x80 {
+        return 0;
+    }
+    // 0x80..=0x9F hold Euro, smart quotes, dashes, ellipsis, etc. (mostly 3-byte UTF-8, some 2-byte);
+    // 0xA0..=0xFF are U+00A0..=U+00FF (all 2-byte UTF-8 -> +1 byte).
+    const LOW: [u8; 32] = [
+        2, 1, 2, 1, 2, 2, 2, 2, 1, 2, 1, 2, 1, 1, 1, 1,
+        1, 2, 2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 1, 1, 1, 1,
+    ];
+    if byte < 0xA0 { LOW[(byte - 0x80) as usize] as usize } else { 1 }
+}
+
 /// Where byte positions of Windows-1252 text land once it is decoded: a byte above 0x7F
 /// becomes two or three.
 fn decoded_offsets(stored: &[u8], wanted: impl Iterator<Item = usize>) -> BTreeMap<usize, usize> {
@@ -314,7 +349,11 @@ fn decoded_offsets(stored: &[u8], wanted: impl Iterator<Item = usize>) -> BTreeM
     let (mut from, mut grown) = (0, 0);
     for (at, landed) in out.iter_mut() {
         let at = (*at).min(stored.len());
-        grown += encoding_rs::WINDOWS_1252.decode(&stored[from..at]).0.len() - (at - from);
+        for &b in &stored[from..at] {
+            if b >= 0x80 {
+                grown += win1252_extra(b);
+            }
+        }
         from = at;
         *landed = at + grown;
     }
@@ -467,5 +506,15 @@ mod tests {
         let guide = format!("{:<80}", format!("<guide><reference type=\"toc\" filepos={at:010} /></guide>"));
         let text = format!("{guide}{body}<p>after</p>");
         assert_eq!(toc_links(&text), [("Chapter One".to_string(), 9), ("Two".to_string(), 15)]);
+    }
+
+    #[test]
+    fn windows_1252_byte_growth_matches_the_decoder() {
+        for b in 0u8..=255 {
+            let raw = [b];
+            let decoded = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&raw).0;
+            let extra = if b >= 0x80 { win1252_extra(b) } else { 0 };
+            assert_eq!(1 + extra, decoded.len(), "byte 0x{b:02x}");
+        }
     }
 }

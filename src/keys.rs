@@ -60,9 +60,9 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             r.panel = Some(Panel::Search);
             r.retype();
         }
-        Key::Right | Key::PageDown if paged => view::turn(s, true),
-        Key::Left | Key::PageUp if paged => view::turn(s, false),
-        _ if space && paged => view::turn(s, !event.mods.shift),
+        Key::Right | Key::PageDown if paged => view::turn(s, true, tx),
+        Key::Left | Key::PageUp if paged => view::turn(s, false, tx),
+        _ if space && paged => view::turn(s, !event.mods.shift, tx),
         _ => return false,
     }
     true

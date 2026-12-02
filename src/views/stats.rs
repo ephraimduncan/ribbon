@@ -3,11 +3,13 @@
 
 use super::cover;
 use crate::actions;
-use crate::library::db::{BookId, BookRow, Read, Status, day_of};
+use crate::library::db::{BookId, BookRow, Read, day_of};
 use crate::state::{App, Sheet};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
 use crate::ui;
-use rune::{El, ScrollSpec, col, el, row, text};
+use rune::memo::memo;
+use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 /// What some days of reading add up to.
@@ -32,12 +34,6 @@ impl Tally {
     fn speed(&self) -> Option<i64> {
         (self.seconds >= 60 && self.words > 0).then(|| self.words * 60 / self.seconds)
     }
-
-    /// The days in a row with reading on them, up to today or yesterday.
-    fn streak(&self, today: i32) -> usize {
-        let last = if self.days.contains(&today) { today } else { today - 1 };
-        (0..).take_while(|back| self.days.contains(&(last - back))).count()
-    }
 }
 
 /// The words a minute that tell how long a book takes: the reader's own in that book once
@@ -47,20 +43,36 @@ pub struct Pace {
     library: i64,
 }
 
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace { books: HashMap::new(), library: 250 }
+    }
+}
+
 impl Pace {
     pub fn of(reading: &[Read]) -> Pace {
-        let mut by_book: HashMap<BookId, Vec<&Read>> = HashMap::new();
+        let mut total_seconds = 0i64;
+        let mut total_words = 0i64;
+        let mut by_book: HashMap<BookId, (i64, i64)> = HashMap::new();
         for read in reading {
-            by_book.entry(read.book).or_default().push(read);
+            total_seconds += read.seconds;
+            total_words += read.words;
+            let entry = by_book.entry(read.book).or_insert((0, 0));
+            entry.0 += read.seconds;
+            entry.1 += read.words;
         }
-        let steady = |read: Tally| read.speed().filter(|_| read.seconds >= 600);
-        Pace { books: by_book.into_iter().filter_map(|(book, rows)| Some((book, steady(tally(rows))?))).collect(), library: tally(reading).speed().unwrap_or(250) }
+        let library = if total_seconds >= 60 && total_words > 0 { total_words * 60 / total_seconds } else { 250 };
+        let books = by_book
+            .into_iter()
+            .filter_map(|(book, (seconds, words))| (seconds >= 600 && words > 0).then(|| (book, words * 60 / seconds)))
+            .collect();
+        Pace { books, library }
     }
 
     /// How long the whole book takes at that pace, where its words are counted.
     pub fn time_to_read(&self, book: &BookRow) -> Option<String> {
-        let speed = self.books.get(&book.id).copied().unwrap_or(self.library).max(1);
-        (book.words > 0).then(|| span(book.words as i64 * 60 / speed))
+        let speed = self.books.get(&book.id).copied().unwrap_or(self.library);
+        (book.words > 0).then(|| span(book.words as i64 * 60 / speed.max(1)))
     }
 }
 
@@ -75,8 +87,8 @@ fn span(seconds: i64) -> String {
 }
 
 /// The time read in all, short enough for the sidebar: "12 h" or "40 min".
-pub fn hours(reading: &[Read]) -> String {
-    match tally(reading).seconds / 60 {
+pub fn hours_from_seconds(seconds: i64) -> String {
+    match seconds / 60 {
         minutes if minutes < 60 => format!("{minutes} min"),
         minutes => format!("{} h", minutes / 60),
     }
@@ -126,14 +138,19 @@ fn brief(seconds: i64) -> String {
 /// other days step back.
 fn chart<'a>(reading: impl IntoIterator<Item = &'a Read>, today: i32, pointed: Option<i32>, p: &Palette) -> El {
     const DAYS: usize = 30;
-    const HEIGHT: f32 = 120.0;
-    const GUTTER: f32 = 56.0;
     let mut seconds = [0i64; DAYS];
     for read in reading {
         if let Some(day) = usize::try_from(today - read.day).ok().and_then(|ago| seconds.get_mut((DAYS - 1).checked_sub(ago)?)) {
             *day += read.seconds;
         }
     }
+    chart_days(&seconds, today, pointed, p)
+}
+
+fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette) -> El {
+    const DAYS: usize = 30;
+    const HEIGHT: f32 = 120.0;
+    const GUTTER: f32 = 56.0;
     let day_of = |i: usize| today - (DAYS - 1 - i) as i32;
     let most = seconds.iter().copied().max().unwrap_or(0);
     let top = [10, 20, 30, 60, 90, 120, 180, 240, 360, 480, 720, 1440].into_iter().map(|minutes| minutes * 60).find(|top| *top >= most).unwrap_or(most);
@@ -197,56 +214,86 @@ fn weekday(day: i32) -> String {
 /// The page of the whole library.
 pub fn page(s: &App, p: &Palette) -> El {
     let today = day_of(s.time());
-    let reading = &s.data.reading;
-    let all = tally(reading);
-    let since = |days: i32| span(tally(reading.iter().filter(|read| today - read.day < days)).seconds);
-    let finished = s.data.books.iter().filter(|b| b.status == Status::Finished).count();
-    let time = row().gap(48.0)
-        .child(figure("Time read", span(all.seconds), p))
-        .child(figure("Today", since(1), p))
-        .child(figure("Last 7 days", since(7), p))
-        .child(figure("Days in a row", all.streak(today).to_string(), p));
-    let pace = row().gap(48.0)
-        .child(figure("Words a minute", dash(all.speed()), p))
-        .child(figure("Words read", grouped(all.words), p))
-        .child(figure("Days read", all.days.len().to_string(), p))
-        .child(figure("Books finished", finished.to_string(), p));
-    let figures = col().gap(28.0).child(time).child(pace);
-    let mut books: Vec<(&BookRow, Tally)> = s.data.books.iter().map(|b| (b, tally(reading.iter().filter(|read| read.book == b.id)))).filter(|(_, read)| read.seconds > 0).collect();
-    books.sort_by_key(|(_, read)| std::cmp::Reverse(read.seconds));
-    let head = |name: &str, width: f32| text(name).font(italic(13.0, 16.0)).color(p.label).w(width);
-    let header = row().h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .child(text("Book").font(italic(13.0, 16.0)).color(p.label).grow(1.0).min_w(0.0))
-        .child(head("Time", 120.0))
-        .child(head("Words a minute", 130.0))
-        .child(head("Words", 100.0))
-        .child(head("Days", 64.0))
-        .child(head("Progress", 84.0))
-        .child(head("Last read", 84.0));
-    let lines = books.iter().map(|(book, read)| {
-        let id = book.id;
+    let st = s.stats_view(today);
+    let total_rows = 1 + st.books.len();
+    let list = col()
+        .key("stats-rows")
+        .w_full()
+        .pb(56.0)
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.5, 0.25)
+        .virtual_rows_version(st.rev)
+        .virtual_rows(
+            total_rows,
+            44.0,
+            move |s: &App, i| {
+                if i == 0 {
+                    return Cow::Borrowed("stats-head");
+                }
+                let st = s.stats_view(day_of(s.time()));
+                let id = st.books.get(i - 1).and_then(|b| s.data.books.get(b.book_idx)).map_or(i as i64, |b| b.id);
+                Cow::Owned(format!("stats-{id}"))
+            },
+            |s: &App, i| stats_row(s, i),
+        );
+    super::library::main("stats", 28.0)
+        .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 600.0, 20.0)).color(p.ink)))
+        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()))
+}
+
+fn stats_row(s: &App, i: usize) -> El {
+    let p = Palette::day();
+    let today = day_of(s.time());
+    let st = s.stats_view(today);
+    if i == 0 {
+        let figures = memo("stats-figures", st.rev, || {
+            let speed = (st.total_seconds >= 60 && st.total_words > 0).then(|| st.total_words * 60 / st.total_seconds);
+            let time = row().gap(48.0)
+                .child(figure("Time read", span(st.total_seconds), &p))
+                .child(figure("Today", span(st.today_seconds), &p))
+                .child(figure("Last 7 days", span(st.week_seconds), &p))
+                .child(figure("Days in a row", st.streak.to_string(), &p));
+            let pace = row().gap(48.0)
+                .child(figure("Words a minute", dash(speed), &p))
+                .child(figure("Words read", grouped(st.total_words), &p))
+                .child(figure("Days read", st.total_days.to_string(), &p))
+                .child(figure("Books finished", st.finished.to_string(), &p));
+            col().gap(28.0).child(time).child(pace)
+        });
+        let foot = memo("stats-table-head", st.books.is_empty(), || {
+            if st.books.is_empty() {
+                return text("Ribbon counts the time from one page turn to the next. Read for a while, and the figures of each book show here.").font(face(13.0, 400.0, 19.0)).color(p.label).w(520.0).wrap();
+            }
+            let head = |name: &str, width: f32| text(name).font(italic(13.0, 16.0)).color(p.label).w(width);
+            row().h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+                .child(text("Book").font(italic(13.0, 16.0)).color(p.label).grow(1.0).min_w(0.0))
+                .child(head("Time", 120.0))
+                .child(head("Words a minute", 130.0))
+                .child(head("Words", 100.0))
+                .child(head("Days", 64.0))
+                .child(head("Progress", 84.0))
+                .child(head("Last read", 84.0))
+        });
+        return col().w_full().gap(40.0).child(figures).child(chart_days(&st.days_30, today, s.pointed, &p)).child(foot);
+    }
+    let Some(stat) = st.books.get(i - 1) else { return el() };
+    let book = &s.data.books[stat.book_idx];
+    let id = book.id;
+    memo(format!("stats-{id}"), st.rev, || {
+        let speed = (stat.seconds >= 60 && stat.words > 0).then(|| stat.words * 60 / stat.seconds);
         let cell = |value: String, width: f32| text(value).font(tabular(face(13.0, 400.0, 16.0))).color(p.label).w(width);
         row().key(format!("stats-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).hover_fill(p.hover())
             .child(row().grow(1.0).min_w(0.0).gap(12.0).pr(12.0).center_y()
                 .child(cover(s, book, 20.0, 30.0, false))
                 .child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
-            .child(cell(span(read.seconds), 120.0))
-            .child(cell(dash(read.speed()), 130.0))
-            .child(cell(grouped(read.words), 100.0))
-            .child(cell(read.days.len().to_string(), 64.0))
+            .child(cell(span(stat.seconds), 120.0))
+            .child(cell(dash(speed), 130.0))
+            .child(cell(grouped(stat.words), 100.0))
+            .child(cell(stat.days.to_string(), 64.0))
             .child(cell(format!("{:.0}%", book.progress * 100.0), 84.0))
-            .child(cell(read.days.last().map(|day| date(*day)).unwrap_or_default(), 84.0))
+            .child(cell(stat.last_day.map(date).unwrap_or_default(), 84.0))
             .on_press(move |s: &mut App| s.sheet = Some(Sheet::Stats(id)))
-    });
-    let mut body = col().w_full().gap(40.0).pb(56.0).child(figures).child(chart(reading, today, s.pointed, p));
-    body = if books.is_empty() {
-        body.child(text("Ribbon counts the time from one page turn to the next. Read for a while, and the figures of each book show here.").font(face(13.0, 400.0, 19.0)).color(p.label).w(520.0).wrap())
-    } else {
-        body.child(col().w_full().child(header).children(lines))
-    };
-    super::library::main("stats", 28.0)
-        .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 600.0, 20.0)).color(p.ink)))
-        .child(body.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+    })
 }
 
 /// The sheet of one book.
@@ -273,7 +320,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
         .child(figure("First read", days(read.days.first()), &p))
         .child(figure("Last read", days(read.days.last()), &p))
         .child(figure("Time left at your speed", dash(left), &p))
-        .child(figure("The whole book", dash(Pace::of(&s.data.reading).time_to_read(book)), &p));
+        .child(figure("The whole book", dash(s.index.pace.time_to_read(book)), &p));
     let close = ui::button("close-stats", "Close", s).on_press(|s: &mut App| s.sheet = None);
     // Over the reader, the book is open already.
     let buttons = if s.reader.is_some() {

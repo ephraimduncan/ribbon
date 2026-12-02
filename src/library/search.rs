@@ -14,10 +14,44 @@ pub struct Query {
     any: Vec<Vec<Term>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cmp {
+    Le,
+    Ge,
+    Lt,
+    Gt,
+    Eq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StatusAsk {
+    Unread,
+    Reading,
+    Want,
+    Finished,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Field {
+    Any,
+    Title,
+    Author,
+    Series,
+    Tag,
+    Format,
+    Shelf,
+    Translator,
+    Rating(Option<(Cmp, f64)>),
+    Status(Option<StatusAsk>),
+    Added(Option<i64>),
+    Custom(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Term {
-    field: Option<String>,
+    field: Field,
     value: String,
+    ascii: bool,
     exact: bool,
     negate: bool,
 }
@@ -31,35 +65,62 @@ pub struct Context<'a> {
 
 impl Query {
     pub fn parse(input: &str) -> Query {
+        if input.trim().is_empty() {
+            return Query { any: Vec::new() };
+        }
         let mut any = vec![Vec::new()];
         let mut negate = false;
         for word in words(input) {
-            match word.to_ascii_lowercase().as_str() {
-                "or" => {
-                    any.push(Vec::new());
-                    continue;
-                }
-                "and" => continue,
-                "not" => {
-                    negate = true;
-                    continue;
-                }
-                _ => {}
+            if word.eq_ignore_ascii_case("or") {
+                any.push(Vec::new());
+                continue;
+            }
+            if word.eq_ignore_ascii_case("and") {
+                continue;
+            }
+            if word.eq_ignore_ascii_case("not") {
+                negate = true;
+                continue;
             }
             let (minus, word) = word.strip_prefix('-').filter(|w| !w.is_empty()).map_or((false, word.as_str()), |w| (true, w));
-            let (field, value) = match word.split_once(':') {
+            let (field_name, value) = match word.split_once(':') {
                 Some((field, value)) if !field.is_empty() && !field.contains('"') => (Some(field.to_lowercase()), value),
                 _ => (None, word),
             };
             let (exact, value) = value.strip_prefix('=').map_or((false, value), |v| (true, v));
             let value = value.trim_matches('"').to_lowercase();
+            let ascii = value.is_ascii();
+            let field = match field_name.as_deref() {
+                None => Field::Any,
+                Some("title") => Field::Title,
+                Some("author" | "authors") => Field::Author,
+                Some("series") => Field::Series,
+                Some("tag" | "tags") => Field::Tag,
+                Some("format") => Field::Format,
+                Some("shelf") => Field::Shelf,
+                Some("translator") => Field::Translator,
+                Some("rating") => Field::Rating(parse_cmp(&value)),
+                Some("is" | "status") => Field::Status(match value.as_str() {
+                    "unread" => Some(StatusAsk::Unread),
+                    "reading" => Some(StatusAsk::Reading),
+                    "want" => Some(StatusAsk::Want),
+                    "finished" | "read" => Some(StatusAsk::Finished),
+                    _ => None,
+                }),
+                Some("added") => Field::Added(since(&value)),
+                Some(_) => Field::Custom(field_name.unwrap()),
+            };
             if let Some(terms) = any.last_mut() {
-                terms.push(Term { field, value, exact, negate: negate || minus });
+                terms.push(Term { field, value, ascii, exact, negate: negate || minus });
             }
             negate = false;
         }
         any.retain(|terms| !terms.is_empty());
         Query { any }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.any.is_empty()
     }
 
     pub fn matches(&self, book: &BookRow, cx: &Context) -> bool {
@@ -69,36 +130,82 @@ impl Query {
 
 impl Term {
     fn matches(&self, book: &BookRow, cx: &Context) -> bool {
-        let text = |field: &str| self.text(field);
-        let Some(field) = self.field.as_deref() else {
-            let custom = book.custom.values().any(|v| text(v));
-            return text(&book.title) || text(&book.author) || text(&book.series) || book.tags.iter().any(|t| text(t)) || custom;
-        };
-        match field {
-            "title" => text(&book.title),
-            "author" | "authors" => text(&book.author),
-            "series" => text(&book.series),
-            "tag" | "tags" => book.tags.iter().any(|t| text(t)),
-            "format" => text(&book.format),
-            "shelf" => text(book.shelf()),
-            "translator" => text(&book.translator),
-            "rating" => compare(&self.value, f64::from(book.rating)),
-            "is" | "status" => match self.value.as_str() {
-                "unread" => book.status != Status::Finished && book.progress == 0.0,
-                "reading" => book.status == Status::Reading,
-                "want" => book.status == Status::Want,
-                "finished" | "read" => book.status == Status::Finished,
-                _ => false,
+        match &self.field {
+            Field::Any => {
+                self.text(&book.title)
+                    || self.text(&book.author)
+                    || self.text(&book.series)
+                    || book.tags.iter().any(|t| self.text(t))
+                    || book.custom.values().any(|v| self.text(v))
+            }
+            Field::Title => self.text(&book.title),
+            Field::Author => self.text(&book.author),
+            Field::Series => self.text(&book.series),
+            Field::Tag => book.tags.iter().any(|t| self.text(t)),
+            Field::Format => self.text(&book.format),
+            Field::Shelf => self.text(book.shelf()),
+            Field::Translator => self.text(&book.translator),
+            Field::Rating(cmp) => cmp.is_some_and(|(op, wanted)| {
+                let actual = f64::from(book.rating);
+                match op {
+                    Cmp::Le => actual <= wanted,
+                    Cmp::Ge => actual >= wanted,
+                    Cmp::Lt => actual < wanted,
+                    Cmp::Gt => actual > wanted,
+                    Cmp::Eq => actual == wanted,
+                }
+            }),
+            Field::Status(ask) => match ask {
+                Some(StatusAsk::Unread) => book.status != Status::Finished && book.progress == 0.0,
+                Some(StatusAsk::Reading) => book.status == Status::Reading,
+                Some(StatusAsk::Want) => book.status == Status::Want,
+                Some(StatusAsk::Finished) => book.status == Status::Finished,
+                None => false,
             },
-            "added" => since(&self.value).is_some_and(|span| cx.now - book.added <= span),
-            name => cx.columns.iter().find(|(_, column)| column == name).is_some_and(|(id, _)| book.custom.get(id).is_some_and(|v| text(v))),
+            Field::Added(span) => span.is_some_and(|span| cx.now - book.added <= span),
+            Field::Custom(name) => cx.columns.iter().find(|(_, column)| column == name).is_some_and(|(id, _)| book.custom.get(id).is_some_and(|v| self.text(v))),
         }
     }
 
     fn text(&self, field: &str) -> bool {
-        let field = field.to_lowercase();
-        if self.exact { field == self.value } else { field.contains(&self.value) }
+        if self.exact {
+            if self.ascii && field.is_ascii() {
+                field.eq_ignore_ascii_case(&self.value)
+            } else {
+                field.to_lowercase() == self.value
+            }
+        } else {
+            contains_ci(field, &self.value, self.ascii)
+        }
     }
+}
+
+/// Case-insensitive substring check where `needle` is already lowercased.
+/// Zero allocations when `needle` is ASCII (or both strings are ASCII).
+pub fn contains_ci(haystack: &str, needle: &str, needle_ascii: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle_ascii {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if h.len() < n.len() {
+            return false;
+        }
+        let first_lo = n[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        let limit = h.len() - n.len();
+        let mut i = 0;
+        while i <= limit {
+            let b = h[i];
+            if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(needle)
 }
 
 /// Splits on spaces, keeping a quoted run (with any `field:` before it) as one word.
@@ -126,16 +233,21 @@ fn words(input: &str) -> Vec<String> {
     out
 }
 
-fn compare(value: &str, actual: f64) -> bool {
-    let (op, number) = ["<=", ">=", "<", ">", "="].iter().find_map(|op| Some((*op, value.strip_prefix(op)?))).unwrap_or(("=", value));
-    let Ok(wanted) = number.trim().parse::<f64>() else { return false };
-    match op {
-        "<=" => actual <= wanted,
-        ">=" => actual >= wanted,
-        "<" => actual < wanted,
-        ">" => actual > wanted,
-        _ => actual == wanted,
-    }
+fn parse_cmp(value: &str) -> Option<(Cmp, f64)> {
+    let (op, number) = if let Some(rest) = value.strip_prefix("<=") {
+        (Cmp::Le, rest)
+    } else if let Some(rest) = value.strip_prefix(">=") {
+        (Cmp::Ge, rest)
+    } else if let Some(rest) = value.strip_prefix('<') {
+        (Cmp::Lt, rest)
+    } else if let Some(rest) = value.strip_prefix('>') {
+        (Cmp::Gt, rest)
+    } else if let Some(rest) = value.strip_prefix('=') {
+        (Cmp::Eq, rest)
+    } else {
+        (Cmp::Eq, value)
+    };
+    Some((op, number.trim().parse::<f64>().ok()?))
 }
 
 const DAY: i64 = 86_400;
@@ -207,5 +319,15 @@ mod tests {
         assert!(hit("rating:5") && hit("rating:>=4") && hit("rating:>4") && !hit("rating:<5"));
         assert!(hit("is:unread") && !hit("is:finished"));
         assert!(hit("added:month") && hit("added:10d") && !hit("added:week"));
+    }
+
+    #[test]
+    fn case_insensitive_contains_handles_ascii_and_unicode() {
+        assert!(contains_ci("Herman Melville", "melville", true));
+        assert!(contains_ci("Moby-Dick", "", true));
+        assert!(!contains_ci("short", "longer than haystack", true));
+        assert!(contains_ci("aaab", "aab", true));
+        assert!(contains_ci("Charlotte Brontë", "brontë", false));
+        assert!(contains_ci("Über", "über", false));
     }
 }

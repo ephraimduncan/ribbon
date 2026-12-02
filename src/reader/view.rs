@@ -2,15 +2,18 @@
 
 use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
 use super::lines::Face;
-use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, numbered, parse_key};
+use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
 use crate::book::html::Align as Side;
 use crate::library::Library;
 use crate::library::db::{Highlight, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
 use crate::theme::{self, Palette, RADIUS_CONTROL, face, family, old_style, tabular, tracked};
 use crate::ui;
+use rune::memo::memo;
+use rune::shape::{Area, FillRule, Path};
 use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 pub fn block_key(prefix: &str, chapter: usize, block: usize) -> String {
     format!("{prefix}b{chapter}-{block}")
@@ -41,7 +44,9 @@ pub fn close(s: &mut App) {
     s.refresh();
 }
 
-pub fn turn(s: &mut App, forward: bool) {
+pub fn turn(s: &mut App, forward: bool, tx: &mut Tx) {
+    // A page turn cuts straight to the next spread instead of stacking crossfading pages.
+    tx.instant();
     act(s, |r, lib, now| {
         r.turn(forward);
         r.save(lib, now);
@@ -157,7 +162,7 @@ fn paged(r: &Reader, p: &Palette) -> El {
     let first = r.local_page(r.place);
     let (before, _) = r.page_counts(chapter);
     let two = spread.pages == 2;
-    let name = r.toc_at(r.place).map(|i| numbered(&r.book.toc[i].title)).map(|(_, name)| name).unwrap_or_default();
+    let name = r.toc_at(r.place).and_then(|i| r.toc_parsed.get(i)).map(|(_, name)| name.as_str()).unwrap_or_default();
     let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() { 0.0 } else { 1.0 })
         .child(running_head(&r.row.title, p).w(spread.column).truncate());
     let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap)
@@ -170,15 +175,17 @@ fn paged(r: &Reader, p: &Palette) -> El {
         pages = pages.child(page(r, p, &column, chapter, first + 1, "right-"));
     }
     let edge = |key: &'static str, forward: bool| {
-        let strip = el().key(key).role("button").label(if forward { "Next page" } else { "Previous page" }).w(spread.margin).h(spread.height).on_press(move |s: &mut App| turn(s, forward));
+        let strip = el().key(key).role("button").label(if forward { "Next page" } else { "Previous page" }).w(spread.margin).h(spread.height).on_press_tx(move |s: &mut App, tx: &mut Tx| turn(s, forward, tx));
         if forward { strip.pin(None, Some(HEAD + BODY_TOP), Some(0.0), None) } else { strip.absolute(0.0, HEAD + BODY_TOP) }
     };
     let mut sheet = col().key("spread").grow(1.0).min_w(0.0).h_full().child(heads).child(pages.offset(r.swipe, 0.0)).child(numbers)
         .child(edge("previous", false))
         .child(edge("next", true))
-        .on_wheel(|s: &mut App, wheel, _| swipe(s, wheel.dx, wheel.dy, wheel.phase));
+        .on_wheel(|s: &mut App, wheel, tx: &mut Tx| swipe(s, wheel.dx, wheel.dy, wheel.phase, tx));
     if r.bookmark_here().is_some() {
-        let ribbon = Drawing::new().view_box(14.0, 52.0).fill_svg("M0 0h14v52l-7-6-7 6z", theme::ribbon());
+        static RIBBON: OnceLock<Area> = OnceLock::new();
+        let area = RIBBON.get_or_init(|| Area::new(&Path::from_svg("M0 0h14v52l-7-6-7 6z"), FillRule::NonZero));
+        let ribbon = Drawing::new().view_box(14.0, 52.0).fill_area(area, theme::ribbon());
         sheet = sheet.child(canvas(ribbon).key("bookmark").size(14.0, 52.0).pin(None, Some(0.0), Some(110.0), None));
     }
     match r.panel {
@@ -189,14 +196,14 @@ fn paged(r: &Reader, p: &Palette) -> El {
 
 /// A swipe drags the page with the fingers. Let go past a quarter of the width and it turns;
 /// short of that it comes back.
-fn swipe(s: &mut App, dx: f32, dy: f32, phase: rune::GesturePhase) -> bool {
+fn swipe(s: &mut App, dx: f32, dy: f32, phase: rune::GesturePhase, tx: &mut Tx) -> bool {
     let Some(r) = &mut s.reader else { return false };
     let width = r.window.get().0;
     match phase {
         rune::GesturePhase::Ended => {
             let pulled = std::mem::take(&mut r.swipe);
             if pulled.abs() > width * 0.25 {
-                turn(s, pulled < 0.0);
+                turn(s, pulled < 0.0, tx);
             }
             true
         }
@@ -212,10 +219,16 @@ fn swipe(s: &mut App, dx: f32, dy: f32, phase: rune::GesturePhase) -> bool {
 fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize, prefix: &'static str) -> El {
     let spread = r.spread();
     let top = number as f32 * spread.height;
+    let bottom = top + spread.height;
     let mut frame = el().w(spread.column).h(spread.height).clip_soft(0.0);
-    for (i, laid) in column.blocks.iter().enumerate() {
+    let first_block = column.tops.partition_point(|&y| y <= top).saturating_sub(1);
+    for i in first_block..column.blocks.len() {
         let y = column.tops[i];
-        if y + laid.height > top && y < top + spread.height {
+        if y >= bottom {
+            break;
+        }
+        let laid = &column.blocks[i];
+        if y + laid.height > top {
             frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
         }
     }
@@ -456,16 +469,21 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             let rules = laid.links.iter().filter(|_| !heading).map(|(range, _)| Span::new(range.start, range.end).underline(p.leader));
             // The part of each highlight that is in this block, as a range of the text on screen.
             let source = &r.book.chapters[chapter].blocks[index].text;
-            let marked: Vec<(std::ops::Range<usize>, &Highlight)> = r.highlights.iter().filter(|h| h.start.chapter == chapter && h.start.block <= index && index <= h.end.block).filter_map(|h| {
-                let from = if h.start.block == index { h.start.offset } else { 0 };
-                let to = if h.end.block == index { h.end.offset } else { source.len() };
-                let range = laid.display_at(from)..laid.display_at(to);
-                (range.start < range.end).then_some((range, h))
-            }).collect();
+            let chapter_marks = r.chapter_highlights(chapter);
+            let marked: Vec<(std::ops::Range<usize>, &Highlight)> = if chapter_marks.is_empty() {
+                Vec::new()
+            } else {
+                chapter_marks.iter().filter(|h| h.start.block <= index && index <= h.end.block).filter_map(|h| {
+                    let from = if h.start.block == index { h.start.offset } else { 0 };
+                    let to = if h.end.block == index { h.end.offset } else { source.len() };
+                    let range = laid.display_at(from)..laid.display_at(to);
+                    (range.start < range.end).then_some((range, h))
+                }).collect()
+            };
             let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
             let underlines = with(Stroke::Underline).map(|(range, h)| Span::new(range.start, range.end).underline(theme::tint(h.tint).1));
             let inset = if quote { ty.indent() } else { 0.0 };
-            let mut words = rich(laid.display.clone(), spans.chain(rules).chain(underlines).collect()).key(key).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
+            let mut words = rich(laid.display.clone(), spans.chain(rules).chain(underlines).collect()).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
                 .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
             words = match laid.align {
                 Side::Center => words.align(Align::Center),
@@ -494,11 +512,11 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink));
             let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
             if heading {
-                el().w(width).pt(ty.line).child(words)
+                el().key(key).w(width).pt(ty.line).child(words.key("words"))
             } else if quote {
-                el().w(width).px(inset).child(words)
+                el().key(key).w(width).px(inset).child(words.key("words"))
             } else {
-                words
+                words.key(key)
             }
         }
     }
@@ -520,16 +538,22 @@ fn follow(s: &mut App, target: &str, tx: &mut Tx) {
     }
     let place = target.strip_prefix("to:").and_then(|to| to.split_once(':')).and_then(|(chapter, block)| Some(Place { chapter: chapter.parse().ok()?, block: block.parse().ok()?, offset: 0 }));
     if let Some(place) = place {
-        go_to(place)(s);
+        go_to(place)(s, tx);
         tx.request_poll();
     }
 }
 
 fn scrolled(r: &Reader, p: &Palette) -> El {
     let offset = r.scroll.clone();
+    let total = r.rows();
     let rows = selectable(col().key("rows").w_full().growth(GrowthSpec::default()))
-        .virtual_rows(r.rows(), r.look.line() * 4.0, |s: &App, i| {
-            let (chapter, block) = s.reader.as_ref().map_or((0, i), |r| r.block_of(i));
+        .virtual_rows_version(r.row.id)
+        .virtual_rows(total + 1, r.look.line() * 4.0, move |s: &App, i| {
+            let Some(r) = &s.reader else { return Cow::Owned(block_key("", 0, i)) };
+            if i == r.rows() {
+                return Cow::Borrowed("end");
+            }
+            let (chapter, block) = r.block_of(i);
             Cow::Owned(block_key("", chapter, block))
         }, scroll_row)
         .on_visible_rows(|s: &mut App, visible| {
@@ -545,18 +569,14 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             // A block the reader was sent to stays the place while it is in view, though the
             // end of the block before it shows above.
             if !visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
-                let (chapter, block) = r.block_of(visible.start);
+                let (chapter, block) = r.block_of(visible.start.min(r.rows().saturating_sub(1)));
                 r.place = Place { chapter, block, offset: 0 };
                 // Each move through the scroll counts as reading. The place is kept when the book closes.
                 r.log(lib, r.through(), now);
             }
             before != (r.place.chapter, r.standing())
         });
-    // Under the last line of the book are a short rule and room, so that the end can come up
-    // from the foot of the window.
-    let line = r.look.line();
-    let end = col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).items_center().child(el().w(40.0).h(1.0).fill(p.leader));
-    let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).child(rows).child(end).scroll(ScrollSpec::default())
+    let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).child(rows).scroll(ScrollSpec::default())
         .on_scroll_offset(move |at: ScrollPos| offset.set(at.offset[1]))
         .on_wheel(|s: &mut App, _, tx: &mut Tx| {
             match s.reader.as_mut().filter(|r| r.auto) {
@@ -583,16 +603,21 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
 fn scroll_row(s: &App, i: usize) -> El {
     let Some(r) = &s.reader else { return el() };
     let p = r.look.palette();
+    let line = r.look.line();
+    if i == r.rows() {
+        // Under the last line of the book are a short rule and room, so that the end can come up
+        // from the foot of the window.
+        return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).items_center().child(el().w(40.0).h(1.0).fill(p.leader));
+    }
     let (chapter, index) = r.block_of(i);
     let column = r.column(chapter);
     let Some(laid) = column.blocks.get(index) else { return el() };
-    let line = r.look.line();
     let width = r.flow.borrow().ty.column;
     // The block's height holds the air under a paragraph or a caption, which the text alone does not.
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
-        for mark in r.highlights.iter().filter(|h| !h.note.is_empty() && h.start.chapter == chapter && h.start.block == index) {
+        for mark in r.chapter_highlights(chapter).iter().filter(|h| !h.note.is_empty() && h.start.block == index) {
             let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, laid.line_top(mark.start.offset, line) + 5.0).w(192.0).pl(12.0).gap(6.0)
                 .border_sides([0.0, 0.0, 0.0, 3.0], theme::tint(mark.tint).1)
                 .child(text(&mark.note).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
@@ -622,8 +647,8 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
     let list = match r.panel {
         Some(Panel::Bookmarks) => bookmarks(r, p),
         Some(Panel::Highlights) => marked(r, p),
-        Some(Panel::Search) => found(r, p),
-        _ => contents(r, p),
+        Some(Panel::Search) => found(r),
+        _ => contents(r),
     };
     let mut side = col().key("side").w(SIDE).h_full().px(12.0).pt(16.0).gap(12.0).border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
     if r.panel != Some(Panel::Search) {
@@ -632,15 +657,20 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
             .child(tab("tab-bookmarks", "Bookmarks", Panel::Bookmarks))
             .child(tab("tab-highlights", "Highlights", Panel::Highlights)));
     }
-    let side = side.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    let side = side.child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()));
     if r.look.pages() { el().h_full().pt(BAR_HEIGHT).child(side) } else { side }
 }
 
-fn go_to(place: Place) -> impl Fn(&mut App) {
-    move |s: &mut App| act(s, |r, lib, now| {
-        r.go(place);
-        r.save(lib, now);
-    })
+fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
+    move |s: &mut App, tx: &mut Tx| {
+        if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
+            tx.instant();
+        }
+        act(s, |r, lib, now| {
+            r.go(place);
+            r.save(lib, now);
+        });
+    }
 }
 
 /// A row of a side list: a number where the list has a column of them, a name, the leader
@@ -658,19 +688,33 @@ fn side_row(key: String, number: Option<String>, name: &str, page: Option<usize>
     line
 }
 
-fn contents(r: &Reader, p: &Palette) -> El {
-    let here = r.toc_at(r.place);
-    let laid = |chapter: usize| r.flow.borrow().laid(chapter);
-    // A book whose chapters have no numbers has no column for them.
-    let numbers = r.book.toc.iter().any(|entry| numbered(&entry.title).0.is_some());
-    col().key("contents").w_full().children(r.book.toc.iter().enumerate().map(|(i, entry)| {
-        let (number, name) = numbered(&entry.title);
-        let number = numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
-        let name = if name.is_empty() { entry.title.clone() } else { name };
-        let place = Place { chapter: entry.chapter, block: entry.block, offset: 0 };
-        let page = laid(entry.chapter).map(|_| r.page_number(place));
-        side_row(format!("toc-{i}"), number, &name, page, here == Some(i), p).on_press(go_to(place))
-    }))
+fn contents(r: &Reader) -> El {
+    col()
+        .key("contents")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.5, 0.25)
+        .virtual_rows_version(r.row.id)
+        .virtual_rows(
+            r.book.toc.len(),
+            32.0,
+            |_: &App, i| Cow::Owned(format!("toc-{i}")),
+            |s: &App, i| {
+                let Some(r) = &s.reader else { return el() };
+                let Some(entry) = r.book.toc.get(i) else { return el() };
+                let p = r.look.palette();
+                let here = r.toc_at(r.place) == Some(i);
+                let place = Place { chapter: entry.chapter, block: entry.block, offset: 0 };
+                let is_laid = r.flow.borrow().laid(entry.chapter).is_some();
+                let page = is_laid.then(|| r.page_number(place));
+                memo(format!("toc-{i}"), (r.row.id, page, here, p), || {
+                    let (number, parsed_name) = &r.toc_parsed[i];
+                    let number = r.toc_has_numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
+                    let name = if parsed_name.is_empty() { entry.title.as_str() } else { parsed_name.as_str() };
+                    side_row(format!("toc-{i}"), number, name, page, here, &p).on_press_tx(go_to(place))
+                })
+            },
+        )
 }
 
 fn empty_list(words: &str, p: &Palette) -> El {
@@ -683,7 +727,7 @@ fn bookmarks(r: &Reader, p: &Palette) -> El {
     }
     col().key("bookmarks").w_full().children(r.bookmarks.iter().map(|mark| {
         let id = mark.id;
-        side_row(format!("bookmark-{id}"), None, &mark.label, Some(mark.page as usize), false, p).on_press(go_to(mark.place))
+        side_row(format!("bookmark-{id}"), None, &mark.label, Some(mark.page as usize), false, p).on_press_tx(go_to(mark.place))
             .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
                 tx.popup_menu(PopupMenu::new().item(PopupItem::new("remove", "Remove bookmark")), press, move |s: &mut App, picked, _| {
                     if picked.is_some() {
@@ -702,65 +746,96 @@ fn marked(r: &Reader, p: &Palette) -> El {
     if r.highlights.is_empty() {
         return col().w_full().child(empty_list("No highlights yet. Select some text to make one.", p));
     }
-    col().key("marked").w_full().children(r.highlights.iter().map(|mark| {
-        let id = mark.id;
-        let mut cell = col().key(format!("mark-{id}")).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
-            .child(text(&mark.text).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3));
-        if !mark.note.is_empty() {
-            cell = cell.child(text(&mark.note).font(face(12.0, 400.0, 17.0).italic()).color(p.label).w_full().wrap().max_lines(2));
-        }
-        let pen = (mark.tint, mark.stroke);
-        let place = row().gap(6.0).center_y()
-            .child(el().size(8.0, 8.0).radius(4.0).fill(theme::tint(mark.tint).1))
-            .child(text(format!("{} · page {}", mark.label, mark.page)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).grow(1.0).min_w(0.0).truncate());
-        cell.child(place)
-            .on_press(go_to(mark.start))
-            .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
-                let colours = Tint::ALL.into_iter().fold(PopupMenu::new(), |menu, t| menu.item(PopupItem::new(format!("tint:{}", t as u8), t.name()).checked(t == pen.0)));
-                let strokes = Stroke::ALL.into_iter().fold(PopupMenu::new(), |menu, st| menu.item(PopupItem::new(format!("stroke:{}", st as u8), st.name()).checked(st == pen.1)));
-                let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).submenu("Colour", colours).submenu("Style", strokes).separator().item(PopupItem::new("remove", "Remove highlight"));
-                tx.popup_menu(menu, press, move |s: &mut App, picked, _| act(s, |r, lib, _| match picked.as_deref().map(|picked| picked.split_once(':').unwrap_or((picked, ""))) {
-                    Some(("remove", _)) => r.remove_highlight(lib, id),
-                    Some(("tint", n)) => r.repen(lib, id, (n.parse().ok().and_then(|n: usize| Tint::ALL.get(n).copied()).unwrap_or(pen.0), pen.1)),
-                    Some(("stroke", n)) => r.repen(lib, id, (pen.0, n.parse().ok().and_then(|n: usize| Stroke::ALL.get(n).copied()).unwrap_or(pen.1))),
-                    Some(_) => {
-                        if let Some(mark) = r.highlights.iter().find(|h| h.id == id) {
-                            r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new(mark.note.clone()) });
-                            let start = mark.start;
-                            r.go(start);
-                        }
-                    }
-                    None => {}
-                }));
-            })
-    }))
+    col()
+        .key("marked")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.5, 0.25)
+        .virtual_rows(
+            r.highlights.len(),
+            84.0,
+            |s: &App, i| {
+                let id = s.reader.as_ref().and_then(|r| r.highlights.get(i)).map_or(i as i64, |m| m.id);
+                Cow::Owned(format!("mark-{id}"))
+            },
+            |s: &App, i| {
+                let Some(r) = &s.reader else { return el() };
+                let Some(mark) = r.highlights.get(i) else { return el() };
+                let p = r.look.palette();
+                let id = mark.id;
+                let mut cell = col().key(format!("mark-{id}")).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+                    .child(text(&mark.text).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3));
+                if !mark.note.is_empty() {
+                    cell = cell.child(text(&mark.note).font(face(12.0, 400.0, 17.0).italic()).color(p.label).w_full().wrap().max_lines(2));
+                }
+                let pen = (mark.tint, mark.stroke);
+                let place = row().gap(6.0).center_y()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(theme::tint(mark.tint).1))
+                    .child(text(format!("{} · page {}", mark.label, mark.page)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).grow(1.0).min_w(0.0).truncate());
+                cell.child(place)
+                    .on_press_tx(go_to(mark.start))
+                    .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
+                        let colours = Tint::ALL.into_iter().fold(PopupMenu::new(), |menu, t| menu.item(PopupItem::new(format!("tint:{}", t as u8), t.name()).checked(t == pen.0)));
+                        let strokes = Stroke::ALL.into_iter().fold(PopupMenu::new(), |menu, st| menu.item(PopupItem::new(format!("stroke:{}", st as u8), st.name()).checked(st == pen.1)));
+                        let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).submenu("Colour", colours).submenu("Style", strokes).separator().item(PopupItem::new("remove", "Remove highlight"));
+                        tx.popup_menu(menu, press, move |s: &mut App, picked, _| act(s, |r, lib, _| match picked.as_deref().map(|picked| picked.split_once(':').unwrap_or((picked, ""))) {
+                            Some(("remove", _)) => r.remove_highlight(lib, id),
+                            Some(("tint", n)) => r.repen(lib, id, (n.parse().ok().and_then(|n: usize| Tint::ALL.get(n).copied()).unwrap_or(pen.0), pen.1)),
+                            Some(("stroke", n)) => r.repen(lib, id, (pen.0, n.parse().ok().and_then(|n: usize| Stroke::ALL.get(n).copied()).unwrap_or(pen.1))),
+                            Some(_) => {
+                                if let Some(mark) = r.highlights.iter().find(|h| h.id == id) {
+                                    r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new(mark.note.clone()) });
+                                    let start = mark.start;
+                                    r.go(start);
+                                }
+                            }
+                            None => {}
+                        }));
+                    })
+            },
+        )
 }
 
-fn found(r: &Reader, p: &Palette) -> El {
-    let input = rune::text_input(&r.find, face(13.0, 400.0, 16.0)).key("find").label("Search in this book").placeholder("Search in this book", p.label).color(p.ink)
-        .grow(1.0).min_w(0.0).single_line().autofocus()
-        .on_edit(|s: &mut App| match &mut s.reader {
-            Some(r) => &mut r.find,
-            None => &mut s.search,
-        })
-        .on_submit(|s: &mut App, _| {
-            if let Some(r) = &mut s.reader {
-                r.search();
-            }
-        });
-    let field = row().h(32.0).mx(8.0).pl(34.0).pr(10.0).center_y().radius(RADIUS_CONTROL).box_shadow(theme::inner_edge(p.field_edge())).child(input).child(ui::search_icon(p.label).absolute(10.0, 8.0));
-    let count = match (r.found.len(), r.find.text.trim().is_empty()) {
-        (_, true) => "Press Return to search.".to_string(),
-        (0, false) => "Nothing found.".to_string(),
-        (n, false) => crate::views::plural(n, "place", "places"),
-    };
-    col().key("found").w_full().gap(8.0).child(field).child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).px(8.0))
-        .children(r.found.iter().enumerate().map(|(i, hit)| {
-            col().key(format!("found-{i}")).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
-                .child(text(&hit.snippet).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3))
-                .child(text(&hit.label).font(face(12.0, 400.0, 16.0)).color(p.label).w_full().truncate())
-                .on_press(go_to(hit.place))
-        }))
+fn found(r: &Reader) -> El {
+    col()
+        .key("found")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.5, 0.25)
+        .virtual_rows(
+            1 + r.found.len(),
+            76.0,
+            |_: &App, i| if i == 0 { Cow::Borrowed("found-head") } else { Cow::Owned(format!("found-{}", i - 1)) },
+            |s: &App, i| {
+                let Some(r) = &s.reader else { return el() };
+                let p = r.look.palette();
+                if i == 0 {
+                    let input = rune::text_input(&r.find, face(13.0, 400.0, 16.0)).key("find").label("Search in this book").placeholder("Search in this book", p.label).color(p.ink)
+                        .grow(1.0).min_w(0.0).single_line().autofocus()
+                        .on_edit(|s: &mut App| match &mut s.reader {
+                            Some(r) => &mut r.find,
+                            None => &mut s.search,
+                        })
+                        .on_submit(|s: &mut App, _| {
+                            if let Some(r) = &mut s.reader {
+                                r.search();
+                            }
+                        });
+                    let field = row().h(32.0).mx(8.0).pl(34.0).pr(10.0).center_y().radius(RADIUS_CONTROL).box_shadow(theme::inner_edge(p.field_edge())).child(input).child(ui::search_icon(p.label).absolute(10.0, 8.0));
+                    let count = match (r.found.len(), r.find.text.trim().is_empty()) {
+                        (_, true) => "Press Return to search.".to_string(),
+                        (0, false) => "Nothing found.".to_string(),
+                        (n, false) => crate::views::plural(n, "place", "places"),
+                    };
+                    return col().w_full().gap(8.0).pb(8.0).child(field).child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).px(8.0));
+                }
+                let Some(hit) = r.found.get(i - 1) else { return el() };
+                col().key(format!("found-{}", i - 1)).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+                    .child(text(&hit.snippet).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3))
+                    .child(text(&hit.label).font(face(12.0, 400.0, 16.0)).color(p.label).w_full().truncate())
+                    .on_press_tx(go_to(hit.place))
+            },
+        )
 }
 
 /// The panel the Aa button opens: paper, typeface, size, spacing, margins and layout.

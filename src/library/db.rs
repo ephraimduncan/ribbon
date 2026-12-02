@@ -2,7 +2,7 @@
 
 use crate::book::Meta;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 pub type BookId = i64;
@@ -202,6 +202,9 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     block INTEGER NOT NULL, offset INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, query TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_highlights_book ON highlights(book, chapter, start_block, start_offset);
+CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book, chapter, block, offset);
+CREATE INDEX IF NOT EXISTS idx_reading_book ON reading(book);
 ";
 
 impl Db {
@@ -209,153 +212,201 @@ impl Db {
         Db::prepare(Connection::open(path)?)
     }
 
+    pub fn open_read_only(path: &Path) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA mmap_size = 67108864;");
+        Ok(conn)
+    }
+
     fn prepare(conn: Connection) -> Result<Db> {
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;",
+        )?;
         conn.execute_batch(SCHEMA)?;
-        // A library made before these columns were there gets them.
-        for (table, column) in [("highlights", "tint"), ("highlights", "stroke"), ("books", "words")] {
-            let known: i64 = conn.query_row(&format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| r.get(0))?;
-            if known == 0 {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            // A library made before these columns were there gets them.
+            for (table, column) in [("highlights", "tint"), ("highlights", "stroke"), ("books", "words")] {
+                let known: i64 = conn.query_row(&format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| r.get(0))?;
+                if known == 0 {
+                    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"))?;
+                }
             }
+            conn.execute_batch("PRAGMA user_version = 1;")?;
         }
         Ok(Db { conn })
+    }
+
+    /// Runs `f` inside one transaction so a batch of writes commits once.
+    pub fn transaction<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("SAVEPOINT batch")?;
+        match f(self) {
+            Ok(out) => {
+                self.conn.execute_batch("RELEASE SAVEPOINT batch")?;
+                Ok(out)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO SAVEPOINT batch; RELEASE SAVEPOINT batch");
+                Err(e)
+            }
+        }
     }
 
     pub fn books(&self) -> Result<Vec<BookRow>> {
         let mut books = self
             .conn
-            .prepare("SELECT id, path, title, author, series, series_index, rating, format, description, published, translator, added, opened, status, progress, chapter, block, offset, label, excerpt, page, pages, minutes_left, size, cover IS NOT NULL, words FROM books ORDER BY title COLLATE NOCASE")?
+            .prepare_cached("SELECT id, path, title, author, series, series_index, rating, format, description, published, translator, added, opened, status, progress, chapter, block, offset, label, excerpt, page, pages, minutes_left, size, cover IS NOT NULL, words FROM books ORDER BY title COLLATE NOCASE")?
             .query_map([], book_row)?
             .collect::<Result<Vec<_>>>()?;
-        let mut tags = self.conn.prepare("SELECT book, tag FROM tags ORDER BY rowid")?;
-        let mut cells = self.conn.prepare("SELECT book, col, value FROM cells")?;
-        let by_id: BTreeMap<BookId, usize> = books.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let mut tags = self.conn.prepare_cached("SELECT book, tag FROM tags ORDER BY rowid")?;
+        let mut cells = self.conn.prepare_cached("SELECT book, col, value FROM cells")?;
+        let mut by_id: HashMap<BookId, usize> = HashMap::with_capacity(books.len());
+        for (i, b) in books.iter().enumerate() {
+            by_id.insert(b.id, i);
+        }
         for row in tags.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
             let (book, tag) = row?;
-            books[by_id[&book]].tags.push(tag);
+            if let Some(&i) = by_id.get(&book) {
+                books[i].tags.push(tag);
+            }
         }
         for row in cells.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
             let (book, column, value) = row?;
-            books[by_id[&book]].custom.insert(column, value);
+            if let Some(&i) = by_id.get(&book) {
+                books[i].custom.insert(column, value);
+            }
         }
         Ok(books)
     }
 
     pub fn add_book(&self, path: &str, format: &str, meta: &Meta, (size, words): (u64, usize), cover: Option<&[u8]>, now: i64) -> Result<BookId> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO books (path, title, author, series, series_index, format, description, published, translator, added, size, cover, words) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![path, meta.title, meta.author, meta.series, meta.series_index, format, meta.description, meta.published, meta.translator, now, size as i64, cover, words as i64],
         )?;
+        stmt.execute(params![path, meta.title, meta.author, meta.series, meta.series_index, format, meta.description, meta.published, meta.translator, now, size as i64, cover, words as i64])?;
         let id = self.conn.last_insert_rowid();
         self.set_tags(id, &meta.tags)?;
         Ok(id)
     }
 
     pub fn set_meta(&self, id: BookId, meta: &Meta) -> Result<()> {
-        self.conn.execute(
-            "UPDATE books SET title = ?2, author = ?3, series = ?4, series_index = ?5, description = ?6, published = ?7, translator = ?8 WHERE id = ?1",
-            params![id, meta.title, meta.author, meta.series, meta.series_index, meta.description, meta.published, meta.translator],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE books SET title = ?2, author = ?3, series = ?4, series_index = ?5, description = ?6, published = ?7, translator = ?8 WHERE id = ?1")?
+            .execute(params![id, meta.title, meta.author, meta.series, meta.series_index, meta.description, meta.published, meta.translator])?;
         self.set_tags(id, &meta.tags)
     }
 
     pub fn set_tags(&self, id: BookId, tags: &[String]) -> Result<()> {
-        self.conn.execute("DELETE FROM tags WHERE book = ?1", [id])?;
+        self.conn.prepare_cached("DELETE FROM tags WHERE book = ?1")?.execute([id])?;
+        let mut insert = self.conn.prepare_cached("INSERT OR IGNORE INTO tags (book, tag) VALUES (?1, ?2)")?;
         for tag in tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
-            self.conn.execute("INSERT OR IGNORE INTO tags (book, tag) VALUES (?1, ?2)", params![id, tag])?;
+            insert.execute(params![id, tag])?;
         }
         Ok(())
     }
 
     pub fn set_rating(&self, id: BookId, rating: u8) -> Result<()> {
-        self.conn.execute("UPDATE books SET rating = ?2 WHERE id = ?1", params![id, rating.min(5)]).map(drop)
+        self.conn.prepare_cached("UPDATE books SET rating = ?2 WHERE id = ?1")?.execute(params![id, rating.min(5)]).map(drop)
     }
 
     pub fn set_status(&self, id: BookId, status: Status) -> Result<()> {
-        self.conn.execute("UPDATE books SET status = ?2 WHERE id = ?1", params![id, status as i64]).map(drop)
+        self.conn.prepare_cached("UPDATE books SET status = ?2 WHERE id = ?1")?.execute(params![id, status as i64]).map(drop)
     }
 
     pub fn set_path(&self, id: BookId, path: &str) -> Result<()> {
-        self.conn.execute("UPDATE books SET path = ?2 WHERE id = ?1", params![id, path]).map(drop)
+        self.conn.prepare_cached("UPDATE books SET path = ?2 WHERE id = ?1")?.execute(params![id, path]).map(drop)
     }
 
     pub fn set_words(&self, id: BookId, words: usize) -> Result<()> {
-        self.conn.execute("UPDATE books SET words = ?2 WHERE id = ?1", params![id, words as i64]).map(drop)
+        self.conn.prepare_cached("UPDATE books SET words = ?2 WHERE id = ?1")?.execute(params![id, words as i64]).map(drop)
     }
 
     pub fn set_cover(&self, id: BookId, cover: &[u8]) -> Result<()> {
-        self.conn.execute("UPDATE books SET cover = ?2 WHERE id = ?1", params![id, cover]).map(drop)
+        self.conn.prepare_cached("UPDATE books SET cover = ?2 WHERE id = ?1")?.execute(params![id, cover]).map(drop)
     }
 
     pub fn cover(&self, id: BookId) -> Result<Option<Vec<u8>>> {
-        Ok(self.conn.query_row("SELECT cover FROM books WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+        Ok(self.conn.prepare_cached("SELECT cover FROM books WHERE id = ?1")?.query_row([id], |r| r.get(0)).optional()?.flatten())
     }
 
     pub fn delete_book(&self, id: BookId) -> Result<()> {
-        self.conn.execute("DELETE FROM books WHERE id = ?1", [id]).map(drop)
+        self.conn.prepare_cached("DELETE FROM books WHERE id = ?1")?.execute([id]).map(drop)
     }
 
     /// Records where the reader is. A book that has been opened is being read until it ends.
     pub fn save_place(&self, id: BookId, place: Place, progress: f64, reading: &Reading, now: i64) -> Result<()> {
         let status = if progress >= 0.999 { Status::Finished } else { Status::Reading };
         self.conn
-            .execute(
-                "UPDATE books SET chapter = ?2, block = ?3, offset = ?4, progress = ?5, label = ?6, excerpt = ?7, page = ?8, pages = ?9, minutes_left = ?10, opened = ?11, status = ?12 WHERE id = ?1",
-                params![id, place.chapter as i64, place.block as i64, place.offset as i64, progress, reading.label, reading.excerpt, reading.page, reading.pages, reading.minutes_left, now, status as i64],
-            )
+            .prepare_cached("UPDATE books SET chapter = ?2, block = ?3, offset = ?4, progress = ?5, label = ?6, excerpt = ?7, page = ?8, pages = ?9, minutes_left = ?10, opened = ?11, status = ?12 WHERE id = ?1")?
+            .execute(params![id, place.chapter as i64, place.block as i64, place.offset as i64, progress, reading.label, reading.excerpt, reading.page, reading.pages, reading.minutes_left, now, status as i64])
             .map(drop)
     }
 
     pub fn highlights(&self, book: Option<BookId>) -> Result<Vec<Highlight>> {
-        self.conn
-            .prepare("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke FROM highlights WHERE ?1 IS NULL OR book = ?1 ORDER BY book, chapter, start_block, start_offset")?
-            .query_map([book], |r| {
-                let chapter = r.get::<_, i64>(2)? as usize;
-                let place = |block: usize, offset: usize| Ok::<_, rusqlite::Error>(Place { chapter, block: r.get::<_, i64>(block)? as usize, offset: r.get::<_, i64>(offset)? as usize });
-                let (tint, stroke) = pen_from_db(r.get(12)?, r.get(13)?);
-                Ok(Highlight { id: r.get(0)?, book: r.get(1)?, start: place(3, 4)?, end: place(5, 6)?, text: r.get(7)?, note: r.get(8)?, created: r.get(9)?, label: r.get(10)?, page: r.get(11)?, tint, stroke })
-            })?
-            .collect()
+        let map_row = |r: &Row| {
+            let chapter = r.get::<_, i64>(2)? as usize;
+            let place = |block: usize, offset: usize| Ok::<_, rusqlite::Error>(Place { chapter, block: r.get::<_, i64>(block)? as usize, offset: r.get::<_, i64>(offset)? as usize });
+            let (tint, stroke) = pen_from_db(r.get(12)?, r.get(13)?);
+            Ok(Highlight { id: r.get(0)?, book: r.get(1)?, start: place(3, 4)?, end: place(5, 6)?, text: r.get(7)?, note: r.get(8)?, created: r.get(9)?, label: r.get(10)?, page: r.get(11)?, tint, stroke })
+        };
+        match book {
+            Some(id) => self
+                .conn
+                .prepare_cached("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke FROM highlights WHERE book = ?1 ORDER BY chapter, start_block, start_offset")?
+                .query_map([id], map_row)?
+                .collect(),
+            None => self
+                .conn
+                .prepare_cached("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke FROM highlights ORDER BY book, chapter, start_block, start_offset")?
+                .query_map([], map_row)?
+                .collect(),
+        }
     }
 
     pub fn add_highlight(&self, h: &Highlight) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO highlights (book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![h.book, h.start.chapter as i64, h.start.block as i64, h.start.offset as i64, h.end.block as i64, h.end.offset as i64, h.text, h.note, h.created, h.label, h.page, h.tint as i64, h.stroke as i64],
-        )?;
+        self.conn
+            .prepare_cached("INSERT INTO highlights (book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")?
+            .execute(params![h.book, h.start.chapter as i64, h.start.block as i64, h.start.offset as i64, h.end.block as i64, h.end.offset as i64, h.text, h.note, h.created, h.label, h.page, h.tint as i64, h.stroke as i64])?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn set_note(&self, id: i64, note: &str) -> Result<()> {
-        self.conn.execute("UPDATE highlights SET note = ?2 WHERE id = ?1", params![id, note]).map(drop)
+        self.conn.prepare_cached("UPDATE highlights SET note = ?2 WHERE id = ?1")?.execute(params![id, note]).map(drop)
     }
 
     pub fn set_pen(&self, id: i64, (tint, stroke): Pen) -> Result<()> {
-        self.conn.execute("UPDATE highlights SET tint = ?2, stroke = ?3 WHERE id = ?1", params![id, tint as i64, stroke as i64]).map(drop)
+        self.conn.prepare_cached("UPDATE highlights SET tint = ?2, stroke = ?3 WHERE id = ?1")?.execute(params![id, tint as i64, stroke as i64]).map(drop)
     }
 
     /// Adds time and words to what was read of a book on a day.
     pub fn add_reading(&self, read: Read) -> Result<()> {
         self.conn
-            .execute(
-                "INSERT INTO reading (book, day, seconds, words) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(book, day) DO UPDATE SET seconds = seconds + ?3, words = words + ?4",
-                params![read.book, read.day, read.seconds, read.words],
-            )
+            .prepare_cached("INSERT INTO reading (book, day, seconds, words) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(book, day) DO UPDATE SET seconds = seconds + ?3, words = words + ?4")?
+            .execute(params![read.book, read.day, read.seconds, read.words])
             .map(drop)
     }
 
     pub fn reading(&self) -> Result<Vec<Read>> {
-        self.conn.prepare("SELECT book, day, seconds, words FROM reading ORDER BY day")?.query_map([], |r| Ok(Read { book: r.get(0)?, day: r.get(1)?, seconds: r.get(2)?, words: r.get(3)? }))?.collect()
+        self.conn.prepare_cached("SELECT book, day, seconds, words FROM reading ORDER BY day")?.query_map([], |r| Ok(Read { book: r.get(0)?, day: r.get(1)?, seconds: r.get(2)?, words: r.get(3)? }))?.collect()
     }
 
     pub fn delete_highlight(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM highlights WHERE id = ?1", [id]).map(drop)
+        self.conn.prepare_cached("DELETE FROM highlights WHERE id = ?1")?.execute([id]).map(drop)
     }
 
     pub fn bookmarks(&self, book: BookId) -> Result<Vec<Bookmark>> {
         self.conn
-            .prepare("SELECT id, book, chapter, block, offset, label, page, created FROM bookmarks WHERE book = ?1 ORDER BY chapter, block, offset")?
+            .prepare_cached("SELECT id, book, chapter, block, offset, label, page, created FROM bookmarks WHERE book = ?1 ORDER BY chapter, block, offset")?
             .query_map([book], |r| {
                 let place = Place { chapter: r.get::<_, i64>(2)? as usize, block: r.get::<_, i64>(3)? as usize, offset: r.get::<_, i64>(4)? as usize };
                 Ok(Bookmark { id: r.get(0)?, book: r.get(1)?, place, label: r.get(5)?, page: r.get(6)?, created: r.get(7)? })
@@ -364,15 +415,14 @@ impl Db {
     }
 
     pub fn add_bookmark(&self, b: &Bookmark) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO bookmarks (book, chapter, block, offset, label, page, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![b.book, b.place.chapter as i64, b.place.block as i64, b.place.offset as i64, b.label, b.page, b.created],
-        )?;
+        self.conn
+            .prepare_cached("INSERT INTO bookmarks (book, chapter, block, offset, label, page, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+            .execute(params![b.book, b.place.chapter as i64, b.place.block as i64, b.place.offset as i64, b.label, b.page, b.created])?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn delete_bookmark(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM bookmarks WHERE id = ?1", [id]).map(drop)
+        self.conn.prepare_cached("DELETE FROM bookmarks WHERE id = ?1")?.execute([id]).map(drop)
     }
 
     pub fn searches(&self) -> Result<Vec<Named>> {
@@ -380,11 +430,11 @@ impl Db {
     }
 
     pub fn save_search(&self, name: &str, query: &str) -> Result<()> {
-        self.conn.execute("INSERT INTO searches (name, query) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET query = ?2", params![name, query]).map(drop)
+        self.conn.prepare_cached("INSERT INTO searches (name, query) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET query = ?2")?.execute(params![name, query]).map(drop)
     }
 
     pub fn delete_search(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM searches WHERE id = ?1", [id]).map(drop)
+        self.conn.prepare_cached("DELETE FROM searches WHERE id = ?1")?.execute([id]).map(drop)
     }
 
     pub fn columns(&self) -> Result<Vec<Named>> {
@@ -392,31 +442,32 @@ impl Db {
     }
 
     pub fn add_column(&self, name: &str) -> Result<i64> {
-        self.conn.execute("INSERT OR IGNORE INTO columns (name) VALUES (?1)", [name])?;
-        self.conn.query_row("SELECT id FROM columns WHERE name = ?1", [name], |r| r.get(0))
+        self.conn.prepare_cached("INSERT OR IGNORE INTO columns (name) VALUES (?1)")?.execute([name])?;
+        self.conn.prepare_cached("SELECT id FROM columns WHERE name = ?1")?.query_row([name], |r| r.get(0))
     }
 
     pub fn delete_column(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM columns WHERE id = ?1", [id]).map(drop)
+        self.conn.prepare_cached("DELETE FROM columns WHERE id = ?1")?.execute([id]).map(drop)
     }
 
     pub fn set_cell(&self, book: BookId, column: i64, value: &str) -> Result<()> {
-        if value.trim().is_empty() {
-            return self.conn.execute("DELETE FROM cells WHERE book = ?1 AND col = ?2", params![book, column]).map(drop);
+        let value = value.trim();
+        if value.is_empty() {
+            return self.conn.prepare_cached("DELETE FROM cells WHERE book = ?1 AND col = ?2")?.execute(params![book, column]).map(drop);
         }
-        self.conn.execute("INSERT INTO cells (book, col, value) VALUES (?1, ?2, ?3) ON CONFLICT(book, col) DO UPDATE SET value = ?3", params![book, column, value.trim()]).map(drop)
+        self.conn.prepare_cached("INSERT INTO cells (book, col, value) VALUES (?1, ?2, ?3) ON CONFLICT(book, col) DO UPDATE SET value = ?3")?.execute(params![book, column, value]).map(drop)
     }
 
     fn named(&self, sql: &str) -> Result<Vec<Named>> {
-        self.conn.prepare(sql)?.query_map([], |r| Ok(Named { id: r.get(0)?, name: r.get(1)?, query: r.get(2)? }))?.collect()
+        self.conn.prepare_cached(sql)?.query_map([], |r| Ok(Named { id: r.get(0)?, name: r.get(1)?, query: r.get(2)? }))?.collect()
     }
 
     pub fn setting(&self, key: &str) -> Option<String> {
-        self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+        self.conn.prepare_cached("SELECT value FROM settings WHERE key = ?1").ok()?.query_row([key], |r| r.get(0)).ok()
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![key, value]).map(drop)
+        self.conn.prepare_cached("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2")?.execute(params![key, value]).map(drop)
     }
 }
 

@@ -24,13 +24,30 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut placed: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
-    let mut read = Vec::new();
-    for path in &package.spine {
-        let Some(source) = text(&mut zip, path) else { continue };
+    let base_styles = html::Styles::parse(&css);
+    let sources: Vec<(&String, String)> = package.spine.iter().filter_map(|path| Some((path, text(&mut zip, path)?))).collect();
+    let parse_one = |source: &str| -> html::Parsed {
         // A document may carry rules of its own beside the book's style sheets.
-        let own = html::embedded(&source);
-        read.push((path, html::read_with(&source, &html::Styles::parse(&format!("{css}\n{own}")), |name| name)));
-    }
+        let own = html::embedded(source);
+        if own.is_empty() {
+            html::read_with(source, &base_styles, |name| name)
+        } else {
+            let mut merged = base_styles.clone();
+            merged.parse_into(&own);
+            html::read_with(source, &merged, |name| name)
+        }
+    };
+    let parsed_list: Vec<html::Parsed> = if sources.len() >= 4 {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(sources.len()).min(8);
+        let chunk = sources.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = sources.chunks(chunk).map(|part| scope.spawn(|| part.iter().map(|(_, src)| parse_one(src)).collect::<Vec<_>>())).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        })
+    } else {
+        sources.iter().map(|(_, src)| parse_one(src)).collect()
+    };
+    let read: Vec<(&String, html::Parsed)> = sources.iter().map(|(p, _)| *p).zip(parsed_list).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
     for (path, mut parsed) in read {
@@ -102,7 +119,7 @@ impl Package {
         for token in html::tokens(opf) {
             match token {
                 Token::Tag(tag) if tag.close => field = None,
-                Token::Tag(tag) => match tag.name.as_str() {
+                Token::Tag(tag) => match tag.name.as_ref() {
                     "item" => {
                         let href = tag.attr("href").unwrap_or_default();
                         manifest.insert(tag.attr("id").unwrap_or_default(), (
@@ -199,7 +216,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
     let (mut depth, mut in_toc, mut label, mut href) = (0usize, ncx, None::<String>, None::<String>);
     for token in html::tokens(source) {
         match token {
-            Token::Tag(tag) => match (tag.name.as_str(), tag.close) {
+            Token::Tag(tag) => match (tag.name.as_ref(), tag.close) {
                 ("navpoint", false) => depth += 1,
                 ("navpoint", true) => depth = depth.saturating_sub(1),
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
@@ -268,14 +285,14 @@ fn percent_decode(s: &str) -> String {
 pub fn image(file: &std::path::Path, path: &str) -> Option<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(file).ok()?).ok()?;
     let mut entry = zip.by_name(path).ok()?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(entry.size() as usize);
     entry.read_to_end(&mut out).ok()?;
     Some(out)
 }
 
 fn bytes_of(zip: &mut Zip, path: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(path).ok()?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(file.size() as usize);
     file.read_to_end(&mut out).ok()?;
     Some(out)
 }

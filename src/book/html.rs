@@ -1,6 +1,7 @@
 //! A lenient reader for the markup inside ebooks: XHTML chapters, old Mobipocket HTML, OPF and
 //! NCX files, and FictionBook XML. Books in the wild are often malformed, so nothing here fails.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -10,7 +11,7 @@ pub enum Token<'a> {
 }
 
 pub struct Tag<'a> {
-    pub name: String,
+    pub name: Cow<'a, str>,
     pub close: bool,
     pub empty: bool,
     /// Byte offset of the tag's `<` in the source.
@@ -18,15 +19,22 @@ pub struct Tag<'a> {
     attrs: &'a str,
 }
 
-impl Tag<'_> {
-    pub fn attr(&self, name: &str) -> Option<String> {
+impl<'a> Tag<'a> {
+    pub fn attr_raw(&self, name: &str) -> Option<&'a str> {
         let mut rest = self.attrs;
+        if rest.is_empty() {
+            return None;
+        }
         loop {
             rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
             if rest.is_empty() {
                 return None;
             }
-            let end = rest.find(|c: char| c == '=' || c.is_whitespace()).unwrap_or(rest.len());
+            let bytes = rest.as_bytes();
+            let mut end = 0;
+            while end < bytes.len() && bytes[end] != b'=' && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
             let (key, after) = rest.split_at(end);
             let after = after.trim_start();
             let Some(after) = after.strip_prefix('=') else {
@@ -34,22 +42,35 @@ impl Tag<'_> {
                 continue;
             };
             let after = after.trim_start();
-            let (value, tail) = match after.chars().next() {
-                Some(q @ ('"' | '\'')) => {
+            let (value, tail) = match after.as_bytes().first().copied() {
+                Some(q @ (b'"' | b'\'')) => {
                     let body = &after[1..];
-                    let close = body.find(q).unwrap_or(body.len());
+                    let close = body.as_bytes().iter().position(|&b| b == q).unwrap_or(body.len());
                     (&body[..close], body.get(close + 1..).unwrap_or(""))
                 }
                 _ => {
-                    let close = after.find(char::is_whitespace).unwrap_or(after.len());
+                    let close = after.as_bytes().iter().position(|b| b.is_ascii_whitespace()).unwrap_or(after.len());
                     after.split_at(close)
                 }
             };
             if key.eq_ignore_ascii_case(name) {
-                return Some(html_escape::decode_html_entities(value).into_owned());
+                return Some(value);
             }
             rest = tail;
         }
+    }
+
+    pub fn attr_cow(&self, name: &str) -> Option<Cow<'a, str>> {
+        let value = self.attr_raw(name)?;
+        if value.as_bytes().contains(&b'&') {
+            Some(html_escape::decode_html_entities(value))
+        } else {
+            Some(Cow::Borrowed(value))
+        }
+    }
+
+    pub fn attr(&self, name: &str) -> Option<String> {
+        self.attr_cow(name).map(Cow::into_owned)
     }
 }
 
@@ -62,6 +83,25 @@ pub fn tokens(src: &str) -> Tokens<'_> {
     Tokens { src, at: 0 }
 }
 
+/// Finds `needle` (already lowercase ASCII) inside `haystack` without allocating.
+pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first_lo = needle[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi) && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl<'a> Iterator for Tokens<'a> {
     type Item = Token<'a>;
 
@@ -71,9 +111,10 @@ impl<'a> Iterator for Tokens<'a> {
             if rest.is_empty() {
                 return None;
             }
-            if !rest.starts_with('<') || !starts_markup(rest) {
-                let first = rest.chars().next().map_or(1, char::len_utf8);
-                let end = rest[first..].find('<').map_or(rest.len(), |i| i + first);
+            let bytes = rest.as_bytes();
+            if bytes[0] != b'<' || !starts_markup(bytes) {
+                let first = if bytes[0] < 0x80 { 1 } else { rest.chars().next().map_or(1, char::len_utf8) };
+                let end = bytes[first..].iter().position(|&b| b == b'<').map_or(rest.len(), |i| i + first);
                 self.at += end;
                 return Some(Token::Text(&rest[..end]));
             }
@@ -87,49 +128,68 @@ impl<'a> Iterator for Tokens<'a> {
                 continue;
             }
             let at = self.at;
-            let end = tag_end(rest);
+            let end = tag_end(bytes);
             self.at += end;
-            if rest.starts_with("<!") || rest.starts_with("<?") {
+            if bytes.len() >= 2 && matches!(bytes[1], b'!' | b'?') {
                 continue;
             }
             let inner = rest[1..end].trim_end_matches('>');
             let close = inner.starts_with('/');
             let inner = inner.trim_start_matches('/');
-            let name_end = inner.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(inner.len());
-            let name = inner[..name_end].to_ascii_lowercase();
-            if !close && matches!(name.as_str(), "script" | "style") {
-                let lower = self.src[self.at..].to_ascii_lowercase();
-                let skip = lower.find(&format!("</{name}")).unwrap_or(lower.len());
-                self.at += skip;
+            let inner_bytes = inner.as_bytes();
+            let mut name_end = 0;
+            while name_end < inner_bytes.len() && inner_bytes[name_end] != b'/' && !inner_bytes[name_end].is_ascii_whitespace() {
+                name_end += 1;
+            }
+            let raw_name = &inner[..name_end];
+            let name = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(raw_name.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(raw_name)
+            };
+            if !close {
+                let close_needle: Option<&[u8]> = match name.as_ref() {
+                    "script" => Some(b"</script"),
+                    "style" => Some(b"</style"),
+                    _ => None,
+                };
+                if let Some(needle) = close_needle {
+                    let tail = self.src.as_bytes().get(self.at..).unwrap_or(&[]);
+                    let skip = find_ascii_ci(tail, needle).unwrap_or(tail.len());
+                    self.at += skip;
+                }
             }
             let attrs = &inner[name_end..];
-            return Some(Token::Tag(Tag { name, close, empty: attrs.trim_end().ends_with('/'), at, attrs }));
+            let empty = attrs.trim_end().ends_with('/');
+            return Some(Token::Tag(Tag { name, close, empty, at, attrs }));
         }
     }
 }
 
-fn starts_markup(rest: &str) -> bool {
-    matches!(rest.as_bytes().get(1), Some(b) if b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
+fn starts_markup(bytes: &[u8]) -> bool {
+    matches!(bytes.get(1), Some(&b) if b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
 }
 
 /// The length of the tag at the start of `rest`, its `>` included. A `>` inside a quoted
 /// attribute does not end the tag.
-fn tag_end(rest: &str) -> usize {
-    let mut quote = None;
-    let mut before = ' ';
-    for (i, c) in rest.char_indices() {
-        match (quote, c) {
-            // A quote opens a value only after `=`. A stray one, as in `class="a""`, is only a character.
-            (None, '"' | '\'') if before == '=' => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, '>') => return i + 1,
-            _ => {}
+fn tag_end(bytes: &[u8]) -> usize {
+    let mut quote = 0u8;
+    let mut before = b' ';
+    for (i, &b) in bytes.iter().enumerate() {
+        if quote == 0 {
+            if (b == b'"' || b == b'\'') && before == b'=' {
+                quote = b;
+            } else if b == b'>' {
+                return i + 1;
+            }
+        } else if b == quote {
+            quote = 0;
         }
-        if !c.is_whitespace() {
-            before = c;
+        if !b.is_ascii_whitespace() {
+            before = b;
         }
     }
-    rest.len()
+    bytes.len()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,14 +342,17 @@ impl Style {
 }
 
 /// The rules of a book's style sheets.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Styles {
     rules: Vec<Rule>,
-    /// The rules that end on a class or on a bare tag, by `.class` or by the tag.
-    ending: HashMap<String, Vec<usize>>,
+    /// Rules that end on a bare tag (no classes on the last step), keyed by tag name.
+    by_tag: HashMap<String, Vec<usize>>,
+    /// Rules whose last step names at least one class, keyed by its first class.
+    by_class: HashMap<String, Vec<usize>>,
 }
 
 /// One selector with what it declares.
+#[derive(Clone)]
 struct Rule {
     /// The elements the selector names, outermost first: two for `div.poem p`.
     steps: Vec<Step>,
@@ -298,6 +361,7 @@ struct Rule {
     weight: (usize, usize),
 }
 
+#[derive(Clone)]
 struct Step {
     /// Empty for any tag.
     tag: String,
@@ -322,19 +386,33 @@ impl Step {
 }
 
 /// An element the text is inside.
-struct Open {
-    name: String,
-    classes: String,
-    style: Style,
+struct Open<'a> {
+    name: Cow<'a, str>,
+    classes: Cow<'a, str>,
+    display: Option<Display>,
+    /// The cascaded style of text inside this element.
+    computed: Style,
 }
 
 impl Styles {
     pub fn parse(css: &str) -> Styles {
         let mut styles = Styles::default();
-        let plain: String = css.split("/*").enumerate().map(|(i, part)| if i == 0 { part } else { part.split_once("*/").map_or("", |(_, after)| after) }).collect();
-        let mut rest = plain.as_str();
+        styles.parse_into(css);
+        styles
+    }
+
+    pub fn parse_into(&mut self, css: &str) {
+        if css.trim().is_empty() {
+            return;
+        }
+        let plain: Cow<'_, str> = if css.contains("/*") {
+            Cow::Owned(css.split("/*").enumerate().map(|(i, part)| if i == 0 { part } else { part.split_once("*/").map_or("", |(_, after)| after) }).collect())
+        } else {
+            Cow::Borrowed(css)
+        };
+        let mut rest = plain.as_ref();
         while let Some(open) = rest.find('{') {
-            let selectors = rest[..open].rsplit(['}', ';']).next().unwrap_or("").to_string();
+            let selectors = rest[..open].rsplit(['}', ';']).next().unwrap_or("");
             rest = &rest[open + 1..];
             // A media query holds rules of its own: read on into it.
             if selectors.trim_start().starts_with('@') && !selectors.contains("font-face") && !selectors.contains("page") {
@@ -345,28 +423,66 @@ impl Styles {
             rest = rest.get(close + 1..).unwrap_or("");
             // `p + p` and `h2 ~ p` are about the element before, which this reader does not keep.
             for selector in selectors.split(',').filter(|selector| !selector.contains(['+', '~'])) {
-                let Some(steps) = selector.replace('>', " ").split_whitespace().map(Step::parse).collect::<Option<Vec<_>>>() else { continue };
+                let steps: Option<Vec<Step>> = if selector.contains('>') {
+                    selector.replace('>', " ").split_whitespace().map(Step::parse).collect()
+                } else {
+                    selector.split_whitespace().map(Step::parse).collect()
+                };
+                let Some(steps) = steps else { continue };
                 let Some(last) = steps.last() else { continue };
-                let key = last.classes.first().map_or(last.tag.clone(), |class| format!(".{class}"));
                 let weight = (steps.iter().map(|step| step.classes.len()).sum(), steps.iter().filter(|step| !step.tag.is_empty()).count());
-                styles.ending.entry(key).or_default().push(styles.rules.len());
-                styles.rules.push(Rule { steps, style, weight });
+                let idx = self.rules.len();
+                if let Some(class) = last.classes.first() {
+                    self.by_class.entry(class.clone()).or_default().push(idx);
+                } else {
+                    self.by_tag.entry(last.tag.clone()).or_default().push(idx);
+                }
+                self.rules.push(Rule { steps, style, weight });
             }
         }
-        styles
     }
 
     /// What the rules say of an element inside the elements `open`. A rule that names more
     /// goes over one that names less, and a later rule over an earlier one.
-    fn of(&self, tag: &str, classes: &str, open: &[Open]) -> Style {
-        let keys = std::iter::once(tag.to_string()).chain(classes.split_whitespace().map(|class| format!(".{class}")));
-        let mut rules: Vec<usize> = keys.filter_map(|key| self.ending.get(&key)).flatten().copied().filter(|i| {
-            let (last, outer) = self.rules[*i].steps.split_last().expect("a rule has a step");
-            let mut around = open.iter();
-            last.fits(tag, classes) && outer.iter().all(|step| around.any(|el| step.fits(&el.name, &el.classes)))
-        }).collect();
-        rules.sort_by_key(|i| (self.rules[*i].weight, *i));
-        rules.into_iter().fold(Style::default(), |all, i| all.over(self.rules[i].style))
+    fn of(&self, tag: &str, classes: &str, open: &[Open<'_>], scratch: &mut Vec<usize>) -> Style {
+        if self.rules.is_empty() {
+            return Style::default();
+        }
+        scratch.clear();
+        let check = |indices: &[usize], scratch: &mut Vec<usize>| {
+            for &i in indices {
+                let (last, outer) = self.rules[i].steps.split_last().expect("a rule has a step");
+                if !last.fits(tag, classes) {
+                    continue;
+                }
+                if outer.is_empty() {
+                    scratch.push(i);
+                } else {
+                    let mut around = open.iter();
+                    if outer.iter().all(|step| around.any(|el| step.fits(&el.name, &el.classes))) {
+                        scratch.push(i);
+                    }
+                }
+            }
+        };
+        if let Some(list) = self.by_tag.get(tag) {
+            check(list, scratch);
+        }
+        if !classes.is_empty() {
+            for class in classes.split_whitespace() {
+                if let Some(list) = self.by_class.get(class) {
+                    check(list, scratch);
+                }
+            }
+        }
+        if scratch.is_empty() {
+            return Style::default();
+        }
+        if scratch.len() == 1 {
+            return self.rules[scratch[0]].style;
+        }
+        scratch.sort_unstable_by_key(|&i| (self.rules[i].weight, i));
+        scratch.iter().fold(Style::default(), |all, &i| all.over(self.rules[i].style))
     }
 }
 
@@ -387,11 +503,25 @@ pub fn embedded(src: &str) -> String {
 /// The style a rule's declarations give.
 fn declared(body: &str) -> Style {
     let mut style = Style::default();
+    if body.is_empty() {
+        return style;
+    }
     for declaration in body.split(';') {
         let Some((name, value)) = declaration.split_once(':') else { continue };
-        let value = value.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
-        let value = value.as_str();
-        match name.trim().to_ascii_lowercase().as_str() {
+        let value = value.trim().trim_end_matches("!important").trim();
+        let value_cow: Cow<'_, str> = if value.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(value.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(value)
+        };
+        let value = value_cow.as_ref();
+        let name = name.trim();
+        let name_cow: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        match name_cow.as_ref() {
             "font-style" => style.italic = Some(matches!(value, "italic" | "oblique")),
             "font-weight" => style.bold = Some(matches!(value, "bold" | "bolder") || value.parse::<f32>().is_ok_and(|w| w >= 600.0)),
             "text-align" => {
@@ -526,7 +656,12 @@ pub fn usual<'a>(parts: impl IntoIterator<Item = &'a Parsed>) -> Usual {
 
 /// The value in the middle of the text: half of the text has a smaller one.
 fn middle(mut values: Vec<(f32, usize)>) -> Option<f32> {
-    values.sort_by(|a, b| a.0.total_cmp(&b.0));
+    match values.len() {
+        0 => return None,
+        1 => return (values[0].1 > 0).then_some(values[0].0),
+        _ => {}
+    }
+    values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let half = values.iter().map(|(_, weight)| weight).sum::<usize>() / 2;
     let mut seen = 0;
     values.into_iter().find(|(_, weight)| {
@@ -570,13 +705,40 @@ pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) ->
 /// As `blocks_with`, for one document of several: `settle` the result with the `usual` style
 /// of them all.
 pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
-    let mut b = Builder { styles, out: Parsed::default(), text: String::new(), marks: Vec::new(), kind: None, start: 0, sizes: Vec::new(), holder: String::new(), open: Vec::new(), quote: 0, skip: 0, hidden: 0, in_title: false, grouped: false, lists: Vec::new(), marker: String::new(), waiting: Vec::new(), links: Vec::new(), href: None };
+    let mut b = Builder {
+        styles,
+        out: Parsed::default(),
+        text: String::new(),
+        marks: Vec::new(),
+        kind: None,
+        start: 0,
+        sizes: Vec::new(),
+        in_para: false,
+        open: Vec::new(),
+        scratch: Vec::new(),
+        quote: 0,
+        skip: 0,
+        hidden: 0,
+        in_title: false,
+        grouped: false,
+        lists: Vec::new(),
+        marker: String::new(),
+        waiting: Vec::new(),
+        links: Vec::new(),
+        href: None,
+    };
     for token in tokens(src) {
         match token {
             Token::Text(text) => b.text(text),
             Token::Tag(tag) => {
-                let name = rename(&tag.name).to_string();
-                b.tag(&name, &tag);
+                let renamed = match &tag.name {
+                    Cow::Borrowed(s) => Cow::Borrowed(rename(s)),
+                    Cow::Owned(s) => {
+                        let r = rename(s);
+                        if r == s.as_str() { Cow::Owned(s.clone()) } else { Cow::Owned(r.to_string()) }
+                    }
+                };
+                b.tag(renamed, &tag);
             }
         }
     }
@@ -588,8 +750,8 @@ pub fn blocks(src: &str) -> Parsed {
     blocks_with(src, &Styles::default(), |name| name)
 }
 
-struct Builder<'a> {
-    styles: &'a Styles,
+struct Builder<'a, 's> {
+    styles: &'s Styles,
     out: Parsed,
     text: String,
     marks: Vec<Mark>,
@@ -598,10 +760,11 @@ struct Builder<'a> {
     /// The type sizes of the block's text, each with how many bytes of the text have it. A
     /// large first letter or a small note number is not the size of the block.
     sizes: Vec<(f32, usize)>,
-    /// The block element the text is in: `p`, `div`, and so on.
-    holder: String,
+    /// Whether the block element the text is in is a paragraph or blockquote.
+    in_para: bool,
     /// The elements the text is inside, outermost first.
-    open: Vec<Open>,
+    open: Vec<Open<'a>>,
+    scratch: Vec<usize>,
     quote: u32,
     /// Depth inside elements whose text is not book text.
     skip: u32,
@@ -630,13 +793,16 @@ fn is_void(name: &str) -> bool {
 
 const SUPERSCRIPTS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
 
-impl Builder<'_> {
+impl<'a> Builder<'a, '_> {
     fn style(&self) -> Style {
-        self.open.iter().fold(Style::default(), |outer, el| el.style.inside(outer))
+        self.open.last().map_or(Style::default(), |el| el.computed)
     }
 
-    fn tag(&mut self, name: &str, tag: &Tag) {
-        if let Some(id) = tag.attr("id").or_else(|| if name == "a" { tag.attr("name") } else { None }) {
+    fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>) {
+        let name = name_cow.as_ref();
+        if !tag.attrs.is_empty()
+            && let Some(id) = tag.attr("id").or_else(|| if name == "a" { tag.attr("name") } else { None })
+        {
             self.waiting.push(id);
         }
         if tag.close {
@@ -650,7 +816,7 @@ impl Builder<'_> {
             "title" => self.in_title = true,
             "a" => {
                 self.close_link();
-                let href = tag.attr("href").or_else(|| tag.attr("l:href")).or_else(|| tag.attr("xlink:href")).or_else(|| Some(format!("filepos:{}", tag.attr("filepos")?.trim())));
+                let href = tag.attr("href").or_else(|| tag.attr("l:href")).or_else(|| tag.attr("xlink:href")).or_else(|| Some(format!("filepos:{}", tag.attr_cow("filepos")?.trim())));
                 self.href = href.map(|href| (self.text.len(), href));
             }
             "br" => self.push_raw('\n'),
@@ -661,10 +827,11 @@ impl Builder<'_> {
                 }
             }
             "img" | "image" if self.hidden == 0 => {
-                let src = tag.attr("src").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("l:href")).or_else(|| tag.attr("href")).or_else(|| Some(format!("recindex:{}", tag.attr("recindex")?.trim())));
+                let src = tag.attr("src").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("l:href")).or_else(|| tag.attr("href")).or_else(|| Some(format!("recindex:{}", tag.attr_cow("recindex")?.trim())));
                 if let Some(src) = src {
                     self.flush();
-                    let wide = self.styles.of(name, &tag.attr("class").unwrap_or_default(), &self.open).wide == Some(true) || tag.attr("width").as_deref() == Some("100%");
+                    let classes = tag.attr_cow("class").unwrap_or(Cow::Borrowed(""));
+                    let wide = self.styles.of(name, &classes, &self.open, &mut self.scratch).wide == Some(true) || tag.attr_raw("width") == Some("100%");
                     self.place(tag.at, Block { kind: Kind::Image, text: tag.attr("alt").unwrap_or_default(), align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                 }
             }
@@ -680,7 +847,7 @@ impl Builder<'_> {
         } else if is_block(name) {
             self.flush();
             self.start = tag.at;
-            self.holder = name.to_string();
+            self.in_para = matches!(name, "p" | "blockquote");
             match name.as_bytes() {
                 [b'h', level @ b'1'..=b'6'] => self.kind = Some(Kind::Heading(level - b'0')),
                 b"blockquote" => self.quote += 1,
@@ -706,19 +873,22 @@ impl Builder<'_> {
                 "small" => Style { size: Some(Size::Times(0.83)), ..Style::default() },
                 "center" => Style { align: Some(Align::Center), ..Style::default() },
                 // Old Mobipocket files size their headings with `<font size="5">`.
-                "font" => Style { size: tag.attr("size").and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
-                _ => Style { align: tag.attr("align").filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
+                "font" => Style { size: tag.attr_cow("size").and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
+                _ => Style { align: tag.attr_raw("align").filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
             };
-            let classes = tag.attr("class").unwrap_or_default();
-            let style = own.over(self.styles.of(name, &classes, &self.open)).over(declared(&tag.attr("style").unwrap_or_default()));
+            let classes = tag.attr_cow("class").unwrap_or(Cow::Borrowed(""));
+            let inline = tag.attr_cow("style").map_or_else(Style::default, |s| declared(&s));
+            let style = own.over(self.styles.of(name, &classes, &self.open, &mut self.scratch)).over(inline);
             match style.display {
                 Some(Display::None) => self.hidden += 1,
                 // A span set as a block stands on a line of its own.
                 Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
                 _ => {}
             }
+            let outer = self.style();
+            let computed = style.inside(outer);
             self.close_mark();
-            self.open.push(Open { name: name.to_string(), classes, style });
+            self.open.push(Open { name: name_cow, classes, display: style.display, computed });
             self.open_mark();
         }
     }
@@ -752,12 +922,17 @@ impl Builder<'_> {
         }
         if let Some(at) = self.open.iter().rposition(|open| open.name == name) {
             self.close_mark();
-            for closed in self.open.split_off(at) {
-                match closed.style.display {
+            let mut breaks = 0usize;
+            for closed in &self.open[at..] {
+                match closed.display {
                     Some(Display::None) => self.hidden = self.hidden.saturating_sub(1),
-                    Some(Display::Block) if !is_block(&closed.name) => self.push_raw('\n'),
+                    Some(Display::Block) if !is_block(&closed.name) => breaks += 1,
                     _ => {}
                 }
+            }
+            self.open.truncate(at);
+            for _ in 0..breaks {
+                self.push_raw('\n');
             }
             self.open_mark();
         }
@@ -775,16 +950,20 @@ impl Builder<'_> {
     fn close_mark(&mut self) {
         let at = self.text.len();
         if let Some(mark) = self.marks.last_mut().filter(|m| m.range.end == m.range.start) {
-            mark.range.end = at;
+            if at > mark.range.start {
+                mark.range.end = at;
+            } else {
+                self.marks.pop();
+            }
         }
-        self.marks.retain(|m| m.range.start < m.range.end);
     }
 
     fn text(&mut self, raw: &str) {
         if self.in_title {
-            let title = html_escape::decode_html_entities(raw).trim().to_string();
+            let decoded = if raw.as_bytes().contains(&b'&') { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
+            let title = decoded.trim();
             if !title.is_empty() {
-                self.out.title = Some(title);
+                self.out.title = Some(title.to_string());
             }
             return;
         }
@@ -792,11 +971,35 @@ impl Builder<'_> {
             return;
         }
         let style = self.style();
-        self.sizes.push((style.scale(), raw.trim().len()));
+        let trimmed_len = raw.trim().len();
+        if trimmed_len > 0 {
+            self.sizes.push((style.scale(), trimmed_len));
+        }
         let (upper, raised) = (style.upper == Some(true), style.raised == Some(true));
+        let decoded = if raw.as_bytes().contains(&b'&') { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
+        let s = decoded.as_ref();
+        // Fast ASCII path when there are no soft hyphens, superscripts, uppercase transform, or list markers pending.
+        if s.is_ascii() && !upper && !raised && self.marker.is_empty() {
+            for &b in s.as_bytes() {
+                let c = b as char;
+                if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
+                    self.mend(c);
+                }
+                if b.is_ascii_whitespace() {
+                    if !self.text.is_empty() && !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
+                        self.text.push(' ');
+                    }
+                    continue;
+                }
+                self.text.push(c);
+            }
+            return;
+        }
         // Ribbon hyphenates for itself, so the book's own soft hyphens go.
-        for c in html_escape::decode_html_entities(raw).chars().filter(|c| *c != '\u{ad}') {
-            self.mend(c);
+        for c in s.chars().filter(|c| *c != '\u{ad}') {
+            if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
+                self.mend(c);
+            }
             // A no-break space is a space here: files pad sentences with them, and the reader
             // chooses its own line ends.
             if c.is_whitespace() {
@@ -835,8 +1038,11 @@ impl Builder<'_> {
             before = back.next();
         }
         let sentence_ends = matches!(before, Some('.' | '!' | '?')) && back.next().is_some_and(char::is_lowercase);
+        if !sentence_ends {
+            return;
+        }
         let word = self.text.rsplit([' ', '\n']).next().unwrap_or_default();
-        if sentence_ends && !word.contains(['/', '@']) && !word.starts_with("www.") {
+        if !word.contains(['/', '@']) && !word.starts_with("www.") {
             let at = self.text.len() - capital.len_utf8();
             self.text.insert(at, ' ');
             self.shift(at, 1);
@@ -915,7 +1121,7 @@ impl Builder<'_> {
         let raw = Raw { size: middle(std::mem::take(&mut self.sizes)).unwrap_or(1.0), inset: style.inset(), indented: style.indent.is_some_and(|indent| indent > 0.2), bold_line, tagged: self.kind.is_some() };
         let kind = self.kind.take().unwrap_or(if self.quote > 0 { Kind::Quote } else { Kind::Para });
         let links = std::mem::take(&mut self.links);
-        let paragraph = matches!(self.holder.as_str(), "p" | "blockquote");
+        let paragraph = self.in_para;
         self.place(self.start, Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, ..Block::default() }, raw);
     }
 

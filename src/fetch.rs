@@ -61,7 +61,7 @@ pub struct Job {
 pub struct Fetch {
     pub jobs: Vec<Job>,
     pub at: usize,
-    answers: Receiver<(i64, Result<Vec<Match>, String>)>,
+    answers: Receiver<(i64, Result<(Vec<Match>, Vec<Option<Pixels>>), String>)>,
 }
 
 impl Match {
@@ -95,8 +95,14 @@ impl Job {
         Job { book, search: Search::Searching, pick: 0, take: [true; 7], take_cover: true, covers: Vec::new() }
     }
 
+    #[cfg(debug_assertions)]
     pub fn found(&mut self, matches: Vec<Match>) {
-        self.covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
+        let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
+        self.found_decoded(matches, covers);
+    }
+
+    fn found_decoded(&mut self, matches: Vec<Match>, covers: Vec<Option<Pixels>>) {
+        self.covers = covers;
         self.search = Search::Found(matches);
         self.pick = 0;
     }
@@ -141,7 +147,11 @@ impl Fetch {
         for book in books.iter().filter(|_| !demo) {
             let (send, waker, id, title, author) = (send.clone(), waker.clone(), book.id, book.title.clone(), book.author.clone());
             std::thread::spawn(move || {
-                let _ = send.send((id, search(&title, &author)));
+                let result = search(&title, &author).map(|matches| {
+                    let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
+                    (matches, covers)
+                });
+                let _ = send.send((id, result));
                 if let Some(wake) = waker {
                     wake();
                 }
@@ -158,7 +168,7 @@ pub fn poll(s: &mut App) -> bool {
     while let Ok((id, answer)) = fetch.answers.try_recv() {
         if let Some(job) = fetch.jobs.iter_mut().find(|j| j.book.id == id) {
             match answer {
-                Ok(matches) => job.found(matches),
+                Ok((matches, covers)) => job.found_decoded(matches, covers),
                 Err(e) => job.search = Search::Failed(e),
             }
             changed = true;
@@ -190,24 +200,30 @@ fn step_match(s: &mut App, by: isize) {
 }
 
 /// Writes one job's ticked fields into the library.
-fn write(s: &App, job: &Job) -> Result<(), String> {
-    let (Some(lib), Some((meta, cover))) = (&s.lib, job.merged()) else { return Ok(()) };
-    lib.db.set_meta(job.book.id, &meta).map_err(|e| e.to_string())?;
+fn write(db: &crate::library::db::Db, job: &Job) -> rusqlite::Result<()> {
+    let Some((meta, cover)) = job.merged() else { return Ok(()) };
+    db.set_meta(job.book.id, &meta)?;
     if let Some(cover) = cover.and_then(crate::library::thumbnail) {
-        lib.db.set_cover(job.book.id, &cover).map_err(|e| e.to_string())?;
+        db.set_cover(job.book.id, &cover)?;
     }
     Ok(())
 }
 
 /// Drops the job on screen and moves to the next; with none left, closes the dialog.
 fn next(s: &mut App) {
-    let Some(fetch) = &mut s.fetch else { return };
-    if fetch.at < fetch.jobs.len() {
-        let done = fetch.jobs.remove(fetch.at);
-        s.covers.remove(&done.book.id);
+    let mut removed = None;
+    let mut empty = false;
+    if let Some(fetch) = &mut s.fetch {
+        if fetch.at < fetch.jobs.len() {
+            removed = Some(fetch.jobs.remove(fetch.at).book.id);
+        }
+        fetch.at = fetch.at.min(fetch.jobs.len().saturating_sub(1));
+        empty = fetch.jobs.is_empty();
     }
-    fetch.at = fetch.at.min(fetch.jobs.len().saturating_sub(1));
-    if fetch.jobs.is_empty() {
+    if let Some(id) = removed {
+        s.drop_cover(id);
+    }
+    if empty {
         leave(s);
     }
 }
@@ -215,12 +231,17 @@ fn next(s: &mut App) {
 fn apply(s: &mut App, all: bool) {
     let Some(fetch) = &s.fetch else { return };
     let chosen: Vec<&Job> = if all { fetch.jobs.iter().collect() } else { fetch.jobs.get(fetch.at).into_iter().collect() };
-    if let Err(e) = chosen.into_iter().try_for_each(|job| write(s, job)) {
+    let result = if let Some(lib) = &s.lib {
+        lib.db.transaction(|db| chosen.into_iter().try_for_each(|job| write(db, job))).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    };
+    if let Err(e) = result {
         s.notice = Some(e);
     }
     if all {
         for job in s.fetch.iter().flat_map(|f| &f.jobs) {
-            s.covers.remove(&job.book.id);
+            s.drop_cover(job.book.id);
         }
         leave(s);
     } else {
@@ -314,7 +335,7 @@ fn covers(s: &App, job: &Job, found: &Match, p: &Palette) -> El {
         let picture = el().size(96.0, 144.0).pixels_fit(pixels, rune::SurfaceFit::Fill).clip_rounded(RADIUS_COVER);
         choices = choices.child(tile("cover-found", picture, found.source, job.take_cover, true));
     }
-    let has = s.covers.contains_key(&job.book.id);
+    let has = job.book.has_cover;
     let mine = views::cover(s, &job.book, 96.0, 144.0, false);
     let kept = !job.take_cover || !matches!(job.covers.get(job.pick), Some(Some(_)));
     choices = choices.child(tile("cover-kept", mine, if has { "In your library" } else { "None in the file" }, kept, false));
@@ -507,7 +528,7 @@ fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
     let (mut in_cell, mut aside) = (false, 0u32);
     for token in html::tokens(page) {
         match token {
-            Token::Tag(tag) => match (tag.name.as_str(), tag.close) {
+            Token::Tag(tag) => match (tag.name.as_ref(), tag.close) {
                 ("tr", false) => (cells, cover) = (Vec::new(), None),
                 ("td", false) => {
                     cells.push(String::new());

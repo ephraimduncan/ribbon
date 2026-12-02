@@ -30,20 +30,50 @@ pub struct Breaker<'a> {
     pub indent: f32,
     /// The width of a piece of text set in a face.
     pub measure: &'a mut dyn FnMut(&str, Face) -> f32,
-    /// Byte offsets inside a word where it may be split with a hyphen.
-    pub hyphenate: &'a dyn Fn(&str) -> Vec<usize>,
+    /// Appends byte offsets inside a word where it may be split with a hyphen.
+    pub hyphenate: &'a mut dyn FnMut(&str, &mut Vec<usize>),
 }
 
 /// The face of each byte range of `text`, in order and without gaps.
 pub fn faces(text: &str, marks: &[Mark], caps: usize) -> Vec<(Range<usize>, Face)> {
-    let mut cuts: Vec<usize> = marks.iter().flat_map(|m| [m.range.start, m.range.end]).chain([0, caps, text.len()]).filter(|c| *c <= text.len()).collect();
+    let len = text.len();
+    if marks.is_empty() {
+        let caps = caps.min(len);
+        if caps == 0 {
+            return vec![(0..len, Face::Regular)];
+        }
+        if caps == len {
+            return vec![(0..len, Face::Caps)];
+        }
+        return vec![(0..caps, Face::Caps), (caps..len, Face::Regular)];
+    }
+    let mut cuts: Vec<usize> = Vec::with_capacity(marks.len() * 2 + 3);
+    cuts.push(0);
+    if caps <= len {
+        cuts.push(caps);
+    }
+    cuts.push(len);
+    for m in marks {
+        if m.range.start <= len {
+            cuts.push(m.range.start);
+        }
+        if m.range.end <= len {
+            cuts.push(m.range.end);
+        }
+    }
     cuts.sort_unstable();
     cuts.dedup();
     let face_at = |at: usize| {
         if at < caps {
             return Face::Caps;
         }
-        let (italic, bold) = marks.iter().filter(|m| m.range.contains(&at)).fold((false, false), |(i, b), m| (i || m.italic, b || m.bold));
+        let (mut italic, mut bold) = (false, false);
+        for m in marks {
+            if m.range.start <= at && at < m.range.end {
+                italic |= m.italic;
+                bold |= m.bold;
+            }
+        }
         match (italic, bold) {
             (true, true) => Face::BoldItalic,
             (true, false) => Face::Italic,
@@ -51,7 +81,7 @@ pub fn faces(text: &str, marks: &[Mark], caps: usize) -> Vec<(Range<usize>, Face
             (false, false) => Face::Regular,
         }
     };
-    let mut out: Vec<(Range<usize>, Face)> = Vec::new();
+    let mut out: Vec<(Range<usize>, Face)> = Vec::with_capacity(cuts.len());
     for pair in cuts.windows(2) {
         let face = face_at(pair[0]);
         match out.last_mut() {
@@ -64,30 +94,62 @@ pub fn faces(text: &str, marks: &[Mark], caps: usize) -> Vec<(Range<usize>, Face
 
 impl Breaker<'_> {
     pub fn lines(&mut self, text: &str, faces: &[(Range<usize>, Face)]) -> Vec<Line> {
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity((text.len() / 56).max(1));
+        let single_face = (faces.len() == 1).then(|| faces[0].1);
+        let single_space = single_face.map(|f| (self.measure)(" ", f));
+        let mut hyphen_width: Option<f32> = None;
+        let mut cuts_buf: Vec<(usize, bool)> = Vec::new();
+        let mut raw_cuts: Vec<usize> = Vec::new();
+        let mut face_cursor = 0usize;
+
         let mut start = 0;
         // Width of the line so far, and where its last word ends.
         let (mut used, mut end) = (0.0, 0);
         let mut at = 0;
-        while at < text.len() {
-            let rest = &text[at..];
-            let stop = rest.find([' ', '\n']).map_or(text.len(), |i| at + i);
-            let hard = text[stop..].starts_with('\n');
+        let bytes = text.as_bytes();
+        while at < bytes.len() {
+            let mut stop = at;
+            while stop < bytes.len() && bytes[stop] != b' ' && bytes[stop] != b'\n' {
+                stop += 1;
+            }
+            let hard = stop < bytes.len() && bytes[stop] == b'\n';
             let mut word = at..stop;
             loop {
                 let limit = self.width - if lines.is_empty() { self.indent } else { 0.0 };
-                let gap = if end > start { self.span(text, end..word.start, faces) } else { 0.0 };
-                let whole = self.span(text, word.clone(), faces);
-                if used + gap + whole <= limit || (end == start && !self.splits(text, &word)) {
+                let gap = if end > start {
+                    if let (Some(sw), true) = (single_space, word.start == end + 1 && bytes[end] == b' ') {
+                        sw
+                    } else {
+                        self.span_from(text, end..word.start, faces, single_face, &mut face_cursor)
+                    }
+                } else {
+                    0.0
+                };
+                let whole = self.span_from(text, word.clone(), faces, single_face, &mut face_cursor);
+                if used + gap + whole <= limit {
+                    used += gap + whole;
+                    end = word.end;
+                    break;
+                }
+                cuts_into(&text[word.clone()], self.hyphenate, &mut raw_cuts, &mut cuts_buf);
+                if end == start && cuts_buf.is_empty() {
                     used += gap + whole;
                     end = word.end;
                     break;
                 }
                 let room = limit - used - gap;
-                match self.split(text, &word, faces, room) {
+                let hw = *hyphen_width.get_or_insert_with(|| (self.measure)("-", Face::Regular));
+                let split = self.pick_split(text, &word, faces, single_face, face_cursor, &cuts_buf, room, hw);
+                match split {
                     Some((cut, hyphen)) => {
                         lines.push(Line { range: start..cut, hyphen });
                         word = cut..word.end;
+                    }
+                    None if end == start => {
+                        // Even the shortest syllable didn't fit on an empty line; place the word whole.
+                        used += gap + whole;
+                        end = word.end;
+                        break;
                     }
                     None => {
                         lines.push(Line { range: start..end, hyphen: false });
@@ -109,49 +171,87 @@ impl Breaker<'_> {
         lines
     }
 
-    fn span(&mut self, text: &str, range: Range<usize>, faces: &[(Range<usize>, Face)]) -> f32 {
-        faces
-            .iter()
-            .filter(|(r, _)| r.start < range.end && range.start < r.end)
-            .map(|(r, face)| (self.measure)(&text[r.start.max(range.start)..r.end.min(range.end)], *face))
-            .sum()
-    }
-
-    fn splits(&self, text: &str, word: &Range<usize>) -> bool {
-        !cuts(&text[word.clone()], self.hyphenate).is_empty()
+    fn span_from(&mut self, text: &str, range: Range<usize>, faces: &[(Range<usize>, Face)], single: Option<Face>, cursor: &mut usize) -> f32 {
+        if let Some(face) = single {
+            return (self.measure)(&text[range], face);
+        }
+        while *cursor < faces.len() && faces[*cursor].0.end <= range.start {
+            *cursor += 1;
+        }
+        let mut total = 0.0;
+        let mut i = *cursor;
+        while i < faces.len() && faces[i].0.start < range.end {
+            let (r, face) = &faces[i];
+            total += (self.measure)(&text[r.start.max(range.start)..r.end.min(range.end)], *face);
+            i += 1;
+        }
+        total
     }
 
     /// The latest point in `word` that still fits in `room`, and whether it needs a hyphen.
-    fn split(&mut self, text: &str, word: &Range<usize>, faces: &[(Range<usize>, Face)], room: f32) -> Option<(usize, bool)> {
-        let hyphen_width = (self.measure)("-", Face::Regular);
-        cuts(&text[word.clone()], self.hyphenate).into_iter().rev().map(|(cut, hyphen)| (word.start + cut, hyphen)).find(|(cut, hyphen)| {
-            let extra = if *hyphen { hyphen_width } else { 0.0 };
-            self.span(text, word.start..*cut, faces) + extra <= room
-        })
+    #[allow(clippy::too_many_arguments)]
+    fn pick_split(
+        &mut self,
+        text: &str,
+        word: &Range<usize>,
+        faces: &[(Range<usize>, Face)],
+        single: Option<Face>,
+        cursor: usize,
+        cuts: &[(usize, bool)],
+        room: f32,
+        hyphen_width: f32,
+    ) -> Option<(usize, bool)> {
+        for &(rel, hyphen) in cuts.iter().rev() {
+            let cut = word.start + rel;
+            let extra = if hyphen { hyphen_width } else { 0.0 };
+            let mut c = cursor;
+            if self.span_from(text, word.start..cut, faces, single, &mut c) + extra <= room {
+                return Some((cut, hyphen));
+            }
+        }
+        None
     }
 }
 
 /// Where a word may break: after a hyphen or dash it already has, and at its syllables.
-fn cuts(word: &str, hyphenate: &dyn Fn(&str) -> Vec<usize>) -> Vec<(usize, bool)> {
-    let mut out = Vec::new();
+fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usize>), raw: &mut Vec<usize>, out: &mut Vec<(usize, bool)>) {
+    out.clear();
     let mut run = 0;
-    let letters = |from: usize, to: usize, out: &mut Vec<(usize, bool)>| {
-        if word[from..to].chars().count() >= 5 {
-            out.extend(hyphenate(&word[from..to]).into_iter().map(|cut| (from + cut, true)));
+    let mut letters = |from: usize, to: usize, out: &mut Vec<(usize, bool)>| {
+        let slice = &word[from..to];
+        if slice.len() >= 5 && (slice.is_ascii() || slice.chars().count() >= 5) {
+            raw.clear();
+            hyphenate(slice, raw);
+            for &cut in raw.iter() {
+                out.push((from + cut, true));
+            }
         }
     };
+    if word.is_ascii() {
+        for (i, &b) in word.as_bytes().iter().enumerate() {
+            if b.is_ascii_alphabetic() {
+                continue;
+            }
+            letters(run, i, out);
+            run = i + 1;
+            if b == b'-' && i > 0 && run < word.len() {
+                out.push((run, false));
+            }
+        }
+        letters(run, word.len(), out);
+        return;
+    }
     for (i, c) in word.char_indices() {
         if c.is_alphabetic() {
             continue;
         }
-        letters(run, i, &mut out);
+        letters(run, i, out);
         run = i + c.len_utf8();
         if matches!(c, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}') && i > 0 && run < word.len() {
             out.push((run, false));
         }
     }
-    letters(run, word.len(), &mut out);
-    out
+    letters(run, word.len(), out);
 }
 
 #[cfg(test)]
@@ -161,9 +261,13 @@ mod tests {
     /// Every character is ten wide, so widths count characters.
     fn lines(text: &str, width: f32, indent: f32) -> Vec<String> {
         let mut measure = |s: &str, _: Face| s.chars().count() as f32 * 10.0;
-        let hyphenate = |word: &str| if word == "sentinels" { vec![3, 5] } else { Vec::new() };
+        let mut hyphenate = |word: &str, out: &mut Vec<usize>| {
+            if word == "sentinels" {
+                out.extend([3, 5]);
+            }
+        };
         let faces = faces(text, &[], 0);
-        let mut breaker = Breaker { width, indent, measure: &mut measure, hyphenate: &hyphenate };
+        let mut breaker = Breaker { width, indent, measure: &mut measure, hyphenate: &mut hyphenate };
         breaker.lines(text, &faces).into_iter().map(|l| format!("{}{}", &text[l.range], if l.hyphen { "-" } else { "" })).collect()
     }
 

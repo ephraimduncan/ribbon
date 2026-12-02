@@ -6,7 +6,11 @@ pub mod html;
 pub mod mobi;
 
 pub use html::{Block, Kind, Mark};
+use base64::Engine;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const EXTENSIONS: [&str; 4] = ["epub", "mobi", "azw3", "fb2"];
 
@@ -48,9 +52,105 @@ pub struct Book {
     pub fonts: Vec<Vec<u8>>,
     /// The file the book was read from, which keeps its pictures.
     pub file: PathBuf,
+    /// Indexed access to the book's pictures so reading one never re-reads the whole file.
+    pub images: Arc<ImageStore>,
     /// The book indents the first line of its paragraphs. One that does not sets them apart
     /// with space.
     pub indented: bool,
+}
+
+#[derive(Default)]
+pub struct ImageStore {
+    inner: Mutex<ImageSource>,
+}
+
+impl std::fmt::Debug for ImageStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ImageStore")
+    }
+}
+
+#[derive(Default)]
+enum ImageSource {
+    #[default]
+    None,
+    Epub { path: PathBuf, archive: Option<zip::ZipArchive<std::fs::File>> },
+    Mobi { path: PathBuf, file: Option<std::fs::File>, first_image: usize, starts: Vec<u64>, len: u64 },
+    Fb2 { path: PathBuf, file: Option<std::fs::File>, offsets: HashMap<String, (u64, usize)> },
+}
+
+impl ImageStore {
+    pub(crate) fn epub(path: PathBuf) -> Arc<ImageStore> {
+        Arc::new(ImageStore { inner: Mutex::new(ImageSource::Epub { path, archive: None }) })
+    }
+
+    pub(crate) fn mobi(first_image: usize, starts: Vec<u64>, len: u64) -> Arc<ImageStore> {
+        Arc::new(ImageStore { inner: Mutex::new(ImageSource::Mobi { path: PathBuf::new(), file: None, first_image, starts, len }) })
+    }
+
+    pub(crate) fn fb2(offsets: HashMap<String, (u64, usize)>) -> Arc<ImageStore> {
+        Arc::new(ImageStore { inner: Mutex::new(ImageSource::Fb2 { path: PathBuf::new(), file: None, offsets }) })
+    }
+
+    fn bind(&self, path: &Path) {
+        if let Ok(mut guard) = self.inner.lock() {
+            match &mut *guard {
+                ImageSource::Epub { path: p, .. }
+                | ImageSource::Mobi { path: p, .. }
+                | ImageSource::Fb2 { path: p, .. } => *p = path.to_path_buf(),
+                ImageSource::None => {}
+            }
+        }
+    }
+
+    pub fn read(&self, fallback_file: &Path, name: &str) -> Option<Vec<u8>> {
+        let mut guard = self.inner.lock().ok()?;
+        match &mut *guard {
+            ImageSource::Epub { path, archive } => {
+                if archive.is_none() {
+                    let target = if path.as_os_str().is_empty() { fallback_file } else { path.as_path() };
+                    *archive = zip::ZipArchive::new(std::fs::File::open(target).ok()?).ok();
+                }
+                let zip = archive.as_mut()?;
+                let mut entry = zip.by_name(name).ok()?;
+                let mut out = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut out).ok()?;
+                Some(out)
+            }
+            ImageSource::Mobi { path, file, first_image, starts, len } => {
+                let number: usize = name.strip_prefix("recindex:")?.parse().ok()?;
+                let record = first_image.checked_add(number.checked_sub(1)?)?;
+                let start = *starts.get(record)?;
+                let end = starts.get(record + 1).copied().unwrap_or(*len);
+                if end < start {
+                    return None;
+                }
+                if file.is_none() {
+                    let target = if path.as_os_str().is_empty() { fallback_file } else { path.as_path() };
+                    *file = std::fs::File::open(target).ok();
+                }
+                let f = file.as_mut()?;
+                f.seek(SeekFrom::Start(start)).ok()?;
+                let mut out = vec![0u8; (end - start) as usize];
+                f.read_exact(&mut out).ok()?;
+                Some(out)
+            }
+            ImageSource::Fb2 { path, file, offsets } => {
+                let &(start, size) = offsets.get(name.strip_prefix('#')?)?;
+                if file.is_none() {
+                    let target = if path.as_os_str().is_empty() { fallback_file } else { path.as_path() };
+                    *file = std::fs::File::open(target).ok();
+                }
+                let f = file.as_mut()?;
+                f.seek(SeekFrom::Start(start)).ok()?;
+                let mut raw = vec![0u8; size];
+                f.read_exact(&mut raw).ok()?;
+                raw.retain(|b| !b.is_ascii_whitespace());
+                base64::engine::general_purpose::STANDARD.decode(&raw).ok()
+            }
+            ImageSource::None => image(fallback_file, name),
+        }
+    }
 }
 
 pub fn format_of(path: &Path) -> Option<&'static str> {
@@ -68,6 +168,11 @@ pub fn open(path: &Path) -> Result<Book, String> {
     }?;
     book.finish(path);
     book.file = path.to_path_buf();
+    if format == "epub" {
+        book.images = ImageStore::epub(path.to_path_buf());
+    } else {
+        book.images.bind(path);
+    }
     Ok(book)
 }
 

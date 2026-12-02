@@ -198,6 +198,18 @@ pub struct Reader {
     pub jump: Option<Place>,
     /// The first row of each chapter in the scroll layout, which lists every block of the book.
     pub starts: Vec<usize>,
+    total_rows: usize,
+    /// Prefix sums of text bytes by chapter (`len = chapters.len() + 1`).
+    chapter_byte_prefix: Vec<usize>,
+    /// Prefix sums of text bytes within each chapter (`len = blocks.len() + 1`).
+    block_byte_prefix: Vec<Vec<usize>>,
+    /// Words from each block to the end of its chapter (`len = blocks.len() + 1`).
+    chapter_words_after: Vec<Vec<usize>>,
+    /// Pre-parsed `(number, name)` for every TOC entry, plus formatted labels.
+    pub toc_parsed: Vec<(Option<u32>, String)>,
+    pub toc_has_numbers: bool,
+    toc_labels: Vec<String>,
+    toc_sorted: bool,
     publisher: Option<&'static str>,
     /// The words in the book, counted once.
     words: usize,
@@ -236,11 +248,47 @@ impl Reader {
         let look: Look = lib.db.setting("look").and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
         let publisher = book.fonts.iter().flat_map(|bytes| rune::text::add_font(bytes.clone())).next().map(family_name);
         let mut starts = Vec::with_capacity(book.chapters.len());
-        let mut rows = 0;
+        let mut chapter_byte_prefix = Vec::with_capacity(book.chapters.len() + 1);
+        let mut block_byte_prefix = Vec::with_capacity(book.chapters.len());
+        let mut chapter_words_after = Vec::with_capacity(book.chapters.len());
+        let mut total_rows = 0usize;
+        let mut total_bytes = 0usize;
+        let mut total_words = 0usize;
+        chapter_byte_prefix.push(0);
         for chapter in &book.chapters {
-            starts.push(rows);
-            rows += chapter.blocks.len();
+            starts.push(total_rows);
+            total_rows += chapter.blocks.len();
+            let mut b_bytes = Vec::with_capacity(chapter.blocks.len() + 1);
+            let mut b_words = Vec::with_capacity(chapter.blocks.len() + 1);
+            let mut c_bytes = 0usize;
+            b_bytes.push(0);
+            for b in &chapter.blocks {
+                c_bytes += b.text.len();
+                b_bytes.push(c_bytes);
+                b_words.push(b.text.split_whitespace().count());
+            }
+            // Convert block word counts into suffix sums so words remaining from block `i` is O(1).
+            b_words.push(0);
+            for i in (0..chapter.blocks.len()).rev() {
+                b_words[i] += b_words[i + 1];
+            }
+            total_words += b_words[0];
+            total_bytes += c_bytes;
+            chapter_byte_prefix.push(total_bytes);
+            block_byte_prefix.push(b_bytes);
+            chapter_words_after.push(b_words);
         }
+        let toc_parsed: Vec<(Option<u32>, String)> = book.toc.iter().map(|entry| numbered(&entry.title)).collect();
+        let toc_has_numbers = toc_parsed.iter().any(|(n, _)| n.is_some());
+        let toc_labels: Vec<String> = toc_parsed
+            .iter()
+            .map(|(n, rest)| match n {
+                Some(n) if rest.is_empty() => format!("Chapter {n}"),
+                Some(n) => format!("Chapter {n}, {rest}"),
+                None => rest.clone(),
+            })
+            .collect();
+        let toc_sorted = book.toc.windows(2).all(|w| (w[0].chapter, w[0].block) <= (w[1].chapter, w[1].block));
         let pen = lib.db.setting("pen").and_then(|pen| {
             let (tint, stroke) = pen.split_once(',')?;
             Some((*Tint::ALL.get(tint.parse::<usize>().ok()?)?, *Stroke::ALL.get(stroke.parse::<usize>().ok()?)?))
@@ -248,7 +296,7 @@ impl Reader {
         let mut reader = Reader {
             highlights: lib.db.highlights(Some(row.id)).unwrap_or_default(),
             pen: pen.unwrap_or_default(),
-            words: book.words(),
+            words: total_words,
             moved: Cell::new((crate::state::now(), row.progress)),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
             flow: RefCell::new(Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 0.0, tallest: 720.0 }, &book)),
@@ -273,6 +321,14 @@ impl Reader {
             scroll: Rc::new(Cell::new(0.0)),
             jump: Some(place),
             starts,
+            total_rows,
+            chapter_byte_prefix,
+            block_byte_prefix,
+            chapter_words_after,
+            toc_parsed,
+            toc_has_numbers,
+            toc_labels,
+            toc_sorted,
             publisher,
             last_tick: 0.0,
             pictures: RefCell::default(),
@@ -332,7 +388,7 @@ impl Reader {
         if let Some(known) = self.pictures.borrow().sizes.get(name) {
             return *known;
         }
-        let size = crate::book::image(&self.book.file, name)
+        let size = self.book.images.read(&self.book.file, name)
             .and_then(|bytes| image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok())
             .map(|(w, h)| (w as f32, h as f32));
         self.pictures.borrow_mut().sizes.insert(name.to_string(), size);
@@ -356,9 +412,9 @@ impl Reader {
         if pictures.shown.len() > PICTURES_KEPT {
             pictures.shown.remove(0);
         }
-        let (file, name, target, waker) = (self.book.file.clone(), name.to_string(), pixels.clone(), self.waker.clone());
+        let (images, file, name, target, waker) = (self.book.images.clone(), self.book.file.clone(), name.to_string(), pixels.clone(), self.waker.clone());
         let load = move || {
-            let Some(decoded) = crate::book::image(&file, &name).and_then(|bytes| image::load_from_memory(&bytes).ok()) else { return };
+            let Some(decoded) = images.read(&file, &name).and_then(|bytes| image::load_from_memory(&bytes).ok()) else { return };
             let decoded = if decoded.width() > limit { decoded.resize(limit, u32::MAX, image::imageops::FilterType::Triangle) } else { decoded };
             let rgba = decoded.to_rgba8();
             target.set(rgba.width(), rgba.height(), rgba.into_raw());
@@ -378,17 +434,17 @@ impl Reader {
     /// What the foot of the scroll layout says: how far through the book the reader is, and how
     /// long the rest of the chapter takes at 250 words a minute.
     pub fn standing(&self) -> (String, String) {
-        if self.through() >= 1.0 {
+        let through = self.through();
+        if through >= 1.0 {
             return ("100% of the book".into(), "the end of the book".into());
         }
-        let chapter = &self.book.chapters[self.place.chapter];
-        let words: usize = chapter.blocks.iter().skip(self.place.block).map(|b| b.text.split_whitespace().count()).sum();
+        let words = self.chapter_words_after.get(self.place.chapter).and_then(|w| w.get(self.place.block)).copied().unwrap_or(0);
         let left = match words / 250 {
             0 => "less than a minute left in the chapter".to_string(),
             1 => "about 1 minute left in the chapter".to_string(),
             minutes => format!("about {minutes} minutes left in the chapter"),
         };
-        (format!("{:.0}% of the book", self.through() * 100.0), left)
+        (format!("{:.0}% of the book", through * 100.0), left)
     }
 
     /// How far through the book the reader is, from 0 to 1. A scroll counts from the top of
@@ -401,27 +457,16 @@ impl Reader {
     fn lay_more(&mut self) -> bool {
         let began = std::time::Instant::now();
         while began.elapsed().as_millis() < 6 {
-            let Some(chapter) = self.flow.borrow().pending() else { return false };
+            let Some(chapter) = self.flow.borrow_mut().pending() else { return false };
             self.column(chapter);
         }
         true
     }
 
-    /// Pages in a chapter: counted when it is laid out, else judged from its length.
-    fn pages_in(&self, chapter: usize, height: f32) -> usize {
-        if let Some(column) = self.flow.borrow().laid(chapter) {
-            return column.pages(height);
-        }
-        let letters: usize = self.book.chapters[chapter].blocks.iter().map(|b| b.text.len()).sum();
-        let per_page = (self.spread().column * height / (self.look.size * self.look.size * 0.75)).max(200.0);
-        ((letters as f32 / per_page).ceil() as usize).max(1)
-    }
-
     /// The pages before a chapter, and the pages in the whole book.
     pub fn page_counts(&self, chapter: usize) -> (usize, usize) {
-        let height = self.spread().height;
-        let counts: Vec<usize> = (0..self.book.chapters.len()).map(|c| self.pages_in(c, height)).collect();
-        (counts[..chapter.min(counts.len())].iter().sum(), counts.iter().sum())
+        let spread = self.spread();
+        self.flow.borrow_mut().page_counts(chapter, spread.column, spread.height, self.look.size)
     }
 
     /// The page of the current chapter that holds a place, counted from 0. In a spread of two
@@ -480,32 +525,40 @@ impl Reader {
     }
 
     pub fn rows(&self) -> usize {
-        self.book.chapters.iter().map(|c| c.blocks.len()).sum()
+        self.total_rows
+    }
+
+    /// The highlights belonging to `chapter`, in place order.
+    pub fn chapter_highlights(&self, chapter: usize) -> &[Highlight] {
+        let start = self.highlights.partition_point(|h| h.start.chapter < chapter);
+        let len = self.highlights[start..].partition_point(|h| h.start.chapter == chapter);
+        &self.highlights[start..start + len]
     }
 
     /// The contents entry the place falls under.
     pub fn toc_at(&self, place: Place) -> Option<usize> {
-        self.book.toc.iter().rposition(|t| (t.chapter, t.block) <= (place.chapter, place.block))
+        let target = (place.chapter, place.block);
+        if self.toc_sorted {
+            self.book.toc.partition_point(|t| (t.chapter, t.block) <= target).checked_sub(1)
+        } else {
+            self.book.toc.iter().rposition(|t| (t.chapter, t.block) <= target)
+        }
     }
 
     /// "Chapter 1, Loomings": where a place is, as the library and the highlights say it.
     pub fn label_at(&self, place: Place) -> String {
-        let Some(entry) = self.toc_at(place).map(|i| &self.book.toc[i]) else { return String::new() };
-        match numbered(&entry.title) {
-            (Some(n), rest) if rest.is_empty() => format!("Chapter {n}"),
-            (Some(n), rest) => format!("Chapter {n}, {rest}"),
-            (None, title) => title,
-        }
+        self.toc_at(place).and_then(|i| self.toc_labels.get(i)).cloned().unwrap_or_default()
     }
 
     /// How far through the book a place is, from 0 to 1, by its text.
     fn progress(&self, place: Place) -> f64 {
-        let sizes: Vec<usize> = self.book.chapters.iter().map(|c| c.blocks.iter().map(|b| b.text.len()).sum()).collect();
-        let total: usize = sizes.iter().sum();
-        let chapter = &self.book.chapters[place.chapter];
-        let inside: usize = chapter.blocks.iter().take(place.block).map(|b| b.text.len()).sum::<usize>() + place.offset;
-        let before: usize = sizes[..place.chapter].iter().sum();
-        if total == 0 { 0.0 } else { ((before + inside) as f64 / total as f64).min(1.0) }
+        let total = *self.chapter_byte_prefix.last().unwrap_or(&0);
+        if total == 0 {
+            return 0.0;
+        }
+        let before = self.chapter_byte_prefix.get(place.chapter).copied().unwrap_or(total);
+        let inside = self.block_byte_prefix.get(place.chapter).and_then(|b| b.get(place.block).or_else(|| b.last())).copied().unwrap_or(0) + place.offset;
+        ((before + inside) as f64 / total as f64).min(1.0)
     }
 
     /// What the library shows for the book: the chapter, the page, the time left and a line of the text.
@@ -533,20 +586,27 @@ impl Reader {
 
     pub fn save(&self, lib: &Library, now: i64) {
         let (progress, reading) = self.reading();
-        let _ = lib.db.save_place(self.row.id, self.place, progress, &reading, now);
-        self.log(lib, progress, now);
+        let _ = lib.db.transaction(|db| {
+            db.save_place(self.row.id, self.place, progress, &reading, now)?;
+            self.log_into(db, progress, now);
+            Ok(())
+        });
     }
 
     /// Adds the time since the reader last moved through the book, and the words passed in
     /// it, to the day's reading. A long pause is not reading, and a jump is not words read.
     pub fn log(&self, lib: &Library, progress: f64, now: i64) {
+        self.log_into(&lib.db, progress, now);
+    }
+
+    fn log_into(&self, db: &db::Db, progress: f64, now: i64) {
         const IDLE: i64 = 300;
         const FASTEST_WORDS_A_SECOND: f64 = 15.0;
         let (then, from) = self.moved.replace((now, progress));
         let seconds = now - then;
         if (1..=IDLE).contains(&seconds) {
             let words = ((progress - from).max(0.0) * self.words as f64).min(seconds as f64 * FASTEST_WORDS_A_SECOND) as i64;
-            let _ = lib.db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words });
+            let _ = db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words });
         }
     }
 
@@ -665,13 +725,16 @@ impl Reader {
         if needle.len() < 2 {
             return;
         }
-        for (chapter, c) in self.book.chapters.iter().enumerate() {
+        let mut found = Vec::new();
+        let ascii = needle.is_ascii();
+        let needle_bytes = needle.as_bytes();
+        let first_lo = needle_bytes[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        'chapters: for (chapter, c) in self.book.chapters.iter().enumerate() {
             for (block, b) in c.blocks.iter().enumerate() {
-                let lower = b.text.to_lowercase();
-                // A lowered text can differ in length, so only offsets that are still boundaries are used.
-                for (offset, _) in lower.match_indices(&needle).take(3) {
-                    if self.found.len() >= 300 || !b.text.is_char_boundary(offset) {
-                        continue;
+                let mut push_hit = |offset: usize| -> bool {
+                    if !b.text.is_char_boundary(offset) {
+                        return false;
                     }
                     let mut from = offset.saturating_sub(40);
                     while !b.text.is_char_boundary(from) {
@@ -679,10 +742,41 @@ impl Reader {
                     }
                     let snippet: String = b.text[from..].chars().take(110).collect();
                     let place = Place { chapter, block, offset };
-                    self.found.push(Found { place, label: self.label_at(place), snippet: snippet.replace('\n', " ") });
+                    found.push(Found { place, label: self.label_at(place), snippet: snippet.replace('\n', " ") });
+                    found.len() >= 300
+                };
+                if ascii {
+                    let hay = b.text.as_bytes();
+                    if hay.len() < needle_bytes.len() {
+                        continue;
+                    }
+                    let mut hits = 0usize;
+                    let mut i = 0usize;
+                    let limit = hay.len() - needle_bytes.len();
+                    while i <= limit && hits < 3 {
+                        let byte = hay[i];
+                        if (byte == first_lo || byte == first_hi) && hay[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes) {
+                            if push_hit(i) {
+                                break 'chapters;
+                            }
+                            hits += 1;
+                            i += needle_bytes.len();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    let lower = b.text.to_lowercase();
+                    // A lowered text can differ in length, so only offsets that are still boundaries are used.
+                    for (offset, _) in lower.match_indices(&needle).take(3) {
+                        if push_hit(offset) {
+                            break 'chapters;
+                        }
+                    }
                 }
             }
         }
+        self.found = found;
     }
 
     /// Any key, click or scroll pauses auto-scroll; Space starts it again.
@@ -798,5 +892,35 @@ mod tests {
         assert_eq!(parse_key("b3-17"), Some((3, 17)));
         assert_eq!(parse_key("right-b0-2"), Some((0, 2)));
         assert_eq!(parse_key("toolbar"), None);
+    }
+
+    #[test]
+    fn reader_indexes_progress_highlights_and_search() {
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        let block = |text: &str| crate::book::html::Block { text: text.into(), ..crate::book::html::Block::default() };
+        let chapters: Vec<_> = (0..4)
+            .map(|c| crate::book::Chapter { title: format!("Chapter {c}"), blocks: (0..100).map(|i| block(&format!("Whale chapter {c} line {i} whale"))).collect() })
+            .collect();
+        let book = Book { chapters, ..Book::default() };
+        let id = lib.db.add_book("whale.epub", "epub", &book.meta, (1000, book.words()), None, 1_000_000).unwrap();
+        let _ = lib.db.add_highlight(&Highlight { book: id, start: Place { chapter: 2, block: 5, offset: 0 }, end: Place { chapter: 2, block: 5, offset: 5 }, ..Highlight::default() });
+        let _ = lib.db.add_highlight(&Highlight { book: id, start: Place { chapter: 0, block: 1, offset: 0 }, end: Place { chapter: 0, block: 1, offset: 5 }, ..Highlight::default() });
+        let row = lib.db.books().unwrap().remove(0);
+
+        let mut r = Reader::new(&lib, row, book, Place::default(), None);
+        assert_eq!(r.rows(), 400);
+        assert_eq!(r.chapter_highlights(0).len(), 1);
+        assert_eq!(r.chapter_highlights(1).len(), 0);
+        assert_eq!(r.chapter_highlights(2).len(), 1);
+        assert_eq!(r.progress(r.place), 0.0);
+        r.place = Place { chapter: 2, block: 0, offset: 0 };
+        assert!((r.progress(r.place) - 0.5).abs() < 0.05);
+
+        r.find = TextEdit::new("WHALE");
+        r.search();
+        assert_eq!(r.found.len(), 300);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

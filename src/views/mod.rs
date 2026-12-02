@@ -6,6 +6,8 @@ mod sheets;
 mod states;
 mod stats;
 
+pub use stats::Pace;
+
 use crate::library::db::BookRow;
 use crate::state::{App, Screen};
 use crate::theme::{self, Palette, RADIUS_COVER, face, italic};
@@ -38,10 +40,10 @@ pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
         frame = theme::cover_shadow().into_iter().fold(frame, El::box_shadow);
     }
     let edge = el().absolute(0.0, 0.0).size(w, h).radius(RADIUS_COVER).box_shadow(theme::cover_edge());
-    let Some(pixels) = s.covers.get(&book.id) else {
+    let Some(pixels) = s.cover(book) else {
         return frame.fill(p.plinth).child(stand_in(&book.title, &book.author, w, h)).child(edge);
     };
-    frame.child(el().size(w, h).pixels_fit(pixels, SurfaceFit::Fill).clip_rounded(RADIUS_COVER)).child(edge)
+    frame.child(el().size(w, h).pixels_fit(&pixels, SurfaceFit::Fill).clip_rounded(RADIUS_COVER)).child(edge)
 }
 
 /// The cover of a book that has none: its title at the top and its author at the foot.
@@ -71,7 +73,24 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// "12 March": the day a highlight was made.
 pub fn day(seconds: i64) -> String {
-    chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local).format("%-d %B").to_string()).unwrap_or_default()
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static DAYS: RefCell<HashMap<i64, String>> = RefCell::new(HashMap::new());
+    }
+    DAYS.with_borrow_mut(|cache| {
+        if let Some(s) = cache.get(&seconds) {
+            return s.clone();
+        }
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        let s = chrono::DateTime::from_timestamp(seconds, 0)
+            .map(|t| t.with_timezone(&chrono::Local).format("%-d %B").to_string())
+            .unwrap_or_default();
+        cache.insert(seconds, s.clone());
+        s
+    })
 }
 
 /// When something happened, short: "14:05" for a time today, and "1 Dec" for a day before.
