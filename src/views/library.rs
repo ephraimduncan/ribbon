@@ -187,7 +187,7 @@ fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> E
 
 fn layout_and_add(s: &App) -> El {
     let layout = ui::segments("layout", ["Covers", "Table"], usize::from(s.table), |s, i| s.set_table(i == 1));
-    row().gap(12.0).center_y().child(layout).child(add_books(s))
+    row().gap(12.0).center_y().child(layout).child(add_books(s)).child(ui::button("find-books", "Find books…", s).on_press(actions::find_books))
 }
 
 pub(super) fn main(key: &'static str, gap: f32) -> El {

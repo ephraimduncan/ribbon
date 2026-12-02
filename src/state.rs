@@ -2,6 +2,7 @@
 
 use crate::book;
 use crate::fetch::Fetch;
+use crate::find::Find;
 use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
@@ -257,6 +258,7 @@ pub struct App {
     pub sheet: Option<Sheet>,
     pub reader: Option<Reader>,
     pub fetch: Option<Fetch>,
+    pub find: Option<Find>,
     /// Books waiting to be copied in, and how many there were when the copying began.
     pub incoming: VecDeque<PathBuf>,
     pub incoming_total: usize,
@@ -314,6 +316,7 @@ impl App {
             sheet: None,
             reader: None,
             fetch: None,
+            find: None,
             incoming: VecDeque::new(),
             incoming_total: 0,
             notice: None,

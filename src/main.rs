@@ -5,6 +5,7 @@ mod book;
 #[cfg(debug_assertions)]
 mod demo;
 mod fetch;
+mod find;
 mod keys;
 mod library;
 mod reader;
@@ -62,8 +63,9 @@ fn main() {
             }
             let read = s.reader.as_mut().is_some_and(|r| r.tick(clock, tx));
             let fetched = fetch::poll(s);
+            let found = find::poll(s);
             let restored = s.finish_restore();
-            copied || read || fetched || restored || s.backup_news()
+            copied || read || fetched || found || restored || s.backup_news()
         }),
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)

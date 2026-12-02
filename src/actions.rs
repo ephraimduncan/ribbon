@@ -271,6 +271,11 @@ pub fn save_edit(s: &mut App) {
     report(s, result);
 }
 
+/// Opens the dialog to find public-domain books and download them.
+pub fn find_books(s: &mut App) {
+    crate::find::open(s);
+}
+
 pub fn fetch(s: &mut App, ids: Vec<BookId>) {
     let books = rows(s, &ids);
     if books.is_empty() {

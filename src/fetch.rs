@@ -451,7 +451,7 @@ fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, 
 }
 
 /// Words for a query string: letters and digits, joined by `+`.
-fn query(words: &str) -> String {
+pub(crate) fn query(words: &str) -> String {
     let plain: String = words.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     plain.split_whitespace().map(|w| w.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("+")
 }
