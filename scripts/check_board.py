@@ -2,7 +2,7 @@
 """Compare a headless element tree of a Ribbon screen with its design board.
 
 design/boards.json holds each board of the Paper file as Paper reports it: every node's
-rectangle, text and computed styles. A tree comes from `ribbon --scene NAME --tree FILE`.
+rectangle, text and computed styles. A tree comes from `Ribbon --scene NAME --tree FILE`.
 Text nodes are matched by what they say, then compared in position, size, type and colour.
 Painted boxes (a fill, a border or a shadow) are matched by rectangle and compared in fill
 and corner radius.

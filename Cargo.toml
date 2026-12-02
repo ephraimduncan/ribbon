@@ -5,6 +5,11 @@ edition = "2024"
 license = "MIT"
 description = "A native desktop ebook reader"
 
+# macOS shows the name of the executable in the menu bar, the Dock and the app switcher.
+[[bin]]
+name = "Ribbon"
+path = "src/main.rs"
+
 [dependencies]
 base64 = "0.23.1"
 chrono = "0.4.45"
