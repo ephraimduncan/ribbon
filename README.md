@@ -1,3 +1,5 @@
+<img src="assets/logo/icon.png" width="128" alt="The Ribbon icon: a bookmark drawn in ink">
+
 # Ribbon
 
 Ribbon is a desktop ebook reader for macOS, Windows and Linux. It uses Rust and [Rune](https://github.com/anomalyco/rune).
@@ -97,6 +99,10 @@ cargo run -- --survey ~/Books/Ribbon --dump "Moby"
 ```
 
 The first command prints one line of counts for each book: the headings, the quotations, the pictures and the joined words. The second command also prints each block of the books that have `Moby` in their file names.
+
+## Logo
+
+`assets/logo/ribbon.svg` is the mark: a bookmark drawn in ink. `assets/logo/icon.png` is the app icon that the Dock, the taskbar and the window switchers show. The Paper design file has the source of the two files: the board "Ribbon — logo explorations" (08 Sketch) and the board "Ribbon — app icon".
 
 ## Files from other projects
 

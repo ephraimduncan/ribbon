@@ -70,6 +70,7 @@ fn main() {
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)
     };
+    rune::set_app_icon(include_bytes!("../assets/logo/icon.png")).expect("the app icon is a PNG");
     rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((20.0, 20.0)), drag_regions: true })
         .menu_item(view_item("Actual Size", "mod+0", |s, _| s.set_zoom(1.0)))
