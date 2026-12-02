@@ -69,6 +69,7 @@ fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
 
 /// Byte offsets `(start, len)` of each `<binary id="...">` payload in the raw file.
 fn binary_offsets(bytes: &[u8]) -> HashMap<String, (u64, usize)> {
+    let encoding = encoding_of(bytes);
     let mut out = HashMap::new();
     let needle = b"<binary";
     let close = b"</binary";
@@ -76,9 +77,12 @@ fn binary_offsets(bytes: &[u8]) -> HashMap<String, (u64, usize)> {
     while pos + needle.len() < bytes.len() {
         let Some(rel) = html::find_ascii_ci(&bytes[pos..], needle) else { break };
         let tag_start = pos + rel;
-        let Some(gt) = bytes[tag_start..].iter().position(|&b| b == b'>') else { break };
-        let header_end = tag_start + gt + 1;
-        let header = String::from_utf8_lossy(&bytes[tag_start..header_end]);
+        let end = html::tag_end(&bytes[tag_start..]);
+        if bytes.get(tag_start + end.saturating_sub(1)) != Some(&b'>') {
+            break;
+        }
+        let header_end = tag_start + end;
+        let header = encoding.decode_without_bom_handling(&bytes[tag_start..header_end]).0;
         let id = html::tokens(&header).next().and_then(|t| match t {
             Token::Tag(tag) => tag.attr("id"),
             _ => None,
@@ -93,11 +97,14 @@ fn binary_offsets(bytes: &[u8]) -> HashMap<String, (u64, usize)> {
 }
 
 /// FictionBook files from Russian libraries are often in windows-1251; the XML declaration says.
-fn decode(bytes: &[u8]) -> String {
+fn encoding_of(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).to_ascii_lowercase();
     let label = head.split_once("encoding=").and_then(|(_, rest)| rest.trim_start_matches(['"', '\'']).split(['"', '\'']).next().map(str::to_string));
-    let encoding = label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8);
-    encoding.decode(bytes).0.into_owned()
+    label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8)
+}
+
+fn decode(bytes: &[u8]) -> String {
+    encoding_of(bytes).decode(bytes).0.into_owned()
 }
 
 fn metadata(source: &str) -> (Meta, Option<String>) {
@@ -127,7 +134,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                 let inside = path.iter().any(|p| p == "title-info");
                 if inside && tag.name == "sequence" && meta.series.is_empty() {
                     meta.series = tag.attr("name").unwrap_or_default();
-                    meta.series_index = tag.attr("number").and_then(|n| n.parse().ok()).unwrap_or(0.0);
+                    meta.series_index = tag.attr("number").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()).unwrap_or(0.0);
                 }
                 if inside && tag.name == "image" && path.iter().any(|p| p == "coverpage") {
                     cover = tag.attr("l:href").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("href")).map(|h| h.trim_start_matches('#').to_string());
@@ -202,7 +209,7 @@ fn retitled(section: &str) -> String {
     let (mut in_title, mut last) = (false, 0);
     for token in html::tokens(section) {
         let Token::Tag(tag) = token else { continue };
-        let end = tag.at + section[tag.at..].find('>').map_or(0, |i| i + 1);
+        let end = tag.at + html::tag_end(&section.as_bytes()[tag.at..]);
         let swap = match (tag.name.as_ref(), tag.close) {
             ("title", close) => {
                 in_title = !close;
@@ -263,5 +270,14 @@ mod tests {
         let book = read(&bytes).unwrap();
         assert_eq!(book.meta.title, "Анна Каренина");
         assert_eq!(book.chapters[0].blocks[0].text, "Все счастливые семьи");
+    }
+
+    #[test]
+    fn keeps_quoted_gt_in_titles_and_non_ascii_binary_ids_in_windows_1251() {
+        let xml = "<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\"><description><title-info><book-title>Т</book-title><coverpage><image l:href=\"#обложка.jpg\"/></coverpage></title-info></description><body><section><title attr=\"a>b\"><p>Глава</p></title><p>Текст</p></section></body><binary id=\"обложка.jpg\">aGVsbG8=</binary></FictionBook>";
+        let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(xml);
+        let book = read(&bytes).unwrap();
+        assert_eq!(book.cover.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(book.chapters[0].blocks[0].text, "Глава");
     }
 }

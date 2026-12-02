@@ -73,13 +73,14 @@ impl Query {
         for word in words(input) {
             if word.eq_ignore_ascii_case("or") {
                 any.push(Vec::new());
+                negate = false;
                 continue;
             }
             if word.eq_ignore_ascii_case("and") {
                 continue;
             }
             if word.eq_ignore_ascii_case("not") {
-                negate = true;
+                negate = !negate;
                 continue;
             }
             let (minus, word) = word.strip_prefix('-').filter(|w| !w.is_empty()).map_or((false, word.as_str()), |w| (true, w));
@@ -111,7 +112,7 @@ impl Query {
                 Some(_) => Field::Custom(field_name.unwrap()),
             };
             if let Some(terms) = any.last_mut() {
-                terms.push(Term { field, value, ascii, exact, negate: negate || minus });
+                terms.push(Term { field, value, ascii, exact, negate: negate ^ minus });
             }
             negate = false;
         }
@@ -162,7 +163,7 @@ impl Term {
                 Some(StatusAsk::Finished) => book.status == Status::Finished,
                 None => false,
             },
-            Field::Added(span) => span.is_some_and(|span| cx.now - book.added <= span),
+            Field::Added(span) => span.is_some_and(|span| cx.now.saturating_sub(book.added) <= span),
             Field::Custom(name) => cx.columns.iter().find(|(_, column)| column == name).is_some_and(|(id, _)| book.custom.get(id).is_some_and(|v| self.text(v))),
         }
     }
@@ -186,7 +187,7 @@ pub fn contains_ci(haystack: &str, needle: &str, needle_ascii: bool) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if needle_ascii {
+    if needle_ascii && haystack.is_ascii() {
         let h = haystack.as_bytes();
         let n = needle.as_bytes();
         if h.len() < n.len() {
@@ -258,7 +259,7 @@ fn since(value: &str) -> Option<i64> {
         "week" => Some(7 * DAY),
         "month" => Some(31 * DAY),
         "year" => Some(366 * DAY),
-        days => days.strip_suffix('d')?.parse::<i64>().ok().map(|d| d * DAY),
+        days => days.strip_suffix('d')?.parse::<i64>().ok().and_then(|d| d.checked_mul(DAY)),
     }
 }
 
@@ -310,6 +311,9 @@ mod tests {
     fn negation_and_alternatives() {
         assert!(!hit("-tag:sea"));
         assert!(hit("not tag:poetry"));
+        assert!(hit("not not tag:sea"));
+        assert!(hit("not -tag:sea"));
+        assert!(hit("not or tag:sea"));
         assert!(hit("author:tolstoy or author:melville"));
         assert!(!hit("author:tolstoy or tag:poetry"));
     }
@@ -319,6 +323,7 @@ mod tests {
         assert!(hit("rating:5") && hit("rating:>=4") && hit("rating:>4") && !hit("rating:<5"));
         assert!(hit("is:unread") && !hit("is:finished"));
         assert!(hit("added:month") && hit("added:10d") && !hit("added:week"));
+        assert!(!hit("added:106751991167301d"));
     }
 
     #[test]
@@ -329,5 +334,7 @@ mod tests {
         assert!(contains_ci("aaab", "aab", true));
         assert!(contains_ci("Charlotte Brontë", "brontë", false));
         assert!(contains_ci("Über", "über", false));
+        assert!(contains_ci("İstanbul", "i", true));
+        assert!(contains_ci("Kelvin", "k", true));
     }
 }

@@ -125,12 +125,13 @@ impl Job {
     fn merged(&self) -> Option<(Meta, Option<&[u8]>)> {
         let found = self.shown()?;
         let pick = |i: usize| if self.take[i] && !found.field(i).is_empty() { found.field(i) } else { held(&self.book, i) };
+        let tags = if self.take[4] && !found.tags.is_empty() { found.tags.clone() } else { self.book.tags.clone() };
         let meta = Meta {
             title: pick(0),
             author: pick(1),
             translator: pick(2),
             published: pick(3),
-            tags: pick(4).split(", ").filter(|t| !t.is_empty()).map(String::from).collect(),
+            tags,
             series: pick(5),
             series_index: self.book.series_index,
             description: pick(6),
@@ -654,11 +655,12 @@ mod tests {
 
     #[test]
     fn a_match_fills_only_the_ticked_fields() {
-        let mut job = Job::new(BookRow { title: "anna karenina".into(), author: "Tolstoy, Leo".into(), ..BookRow::default() });
+        let mut job = Job::new(BookRow { title: "anna karenina".into(), author: "Tolstoy, Leo".into(), tags: vec!["History, Ancient".into()], ..BookRow::default() });
         job.found(vec![Match { title: "Anna Karenina".into(), author: "Leo Tolstoy".into(), published: "1878".into(), ..Match::default() }]);
         job.take[1] = false;
         let (meta, cover) = job.merged().unwrap();
         assert_eq!((meta.title.as_str(), meta.author.as_str(), meta.published.as_str(), meta.series.as_str()), ("Anna Karenina", "Tolstoy, Leo", "1878", ""));
+        assert_eq!(meta.tags, ["History, Ancient"]);
         assert!(cover.is_none());
     }
 

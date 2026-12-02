@@ -52,7 +52,24 @@ fn write_if_changed(file: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn cover_file(book: &str) -> String {
+    format!("{}.jpg", book.replace('%', "%25").replace('/', "%2F"))
+}
+
+fn legacy_cover_file(book: &str) -> String {
     format!("{}.jpg", book.replace('/', "__"))
+}
+
+fn escape_exclude(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('/');
+    for c in path.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '#' | '!') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('\n');
+    out
 }
 
 /// Writes the records and the covers into the library folder. A book is named by its path
@@ -145,11 +162,11 @@ pub fn import(lib: &Library) -> Result<(), String> {
             let Ok(id) = conn.prepare_cached("SELECT id FROM books WHERE path = ?1")?.query_row([path], |row| row.get::<_, i64>(0)) else { continue };
             let mut sets = Vec::new();
             let mut values = Vec::new();
-            for (field, value) in book.as_object().into_iter().flatten().filter(|(field, _)| *field != "path" && fields.contains(*field)) {
+            for (field, value) in book.as_object().into_iter().flatten().filter(|(field, _)| !matches!(field.as_str(), "id" | "path" | "cover") && fields.contains(*field)) {
                 sets.push(format!("{field} = ?"));
                 values.push(sql(value));
             }
-            if let Ok(cover) = fs::read(lib.root.join(COVERS).join(cover_file(path))) {
+            if let Ok(cover) = fs::read(lib.root.join(COVERS).join(cover_file(path))).or_else(|_| fs::read(lib.root.join(COVERS).join(legacy_cover_file(path)))) {
                 sets.push("cover = ?".to_string());
                 values.push(Sql::Blob(cover));
             }
@@ -166,15 +183,15 @@ pub fn import(lib: &Library) -> Result<(), String> {
             for id in ids.values() {
                 conn.execute(&format!("DELETE FROM {table} WHERE book = ?1"), [id])?;
             }
-            for row in list(table) {
+            'rows: for row in list(table) {
                 let Some(book) = row["book"].as_str().and_then(|path| ids.get(path)) else { continue };
                 let mut names = vec!["book".to_string()];
                 let mut values = vec![Sql::Integer(*book)];
-                for (field, value) in row.as_object().into_iter().flatten().filter(|(field, _)| *field != "book" && fields.contains(*field)) {
+                for (field, value) in row.as_object().into_iter().flatten().filter(|(field, _)| !matches!(field.as_str(), "id" | "book") && fields.contains(*field)) {
                     let value = match field.as_str() {
                         "col" => match value.as_str().and_then(|name| column_ids.get(name)) {
                             Some(id) => Sql::Integer(*id),
-                            None => continue,
+                            None => continue 'rows,
                         },
                         _ => sql(value),
                     };
@@ -217,7 +234,7 @@ fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
     export(lib)?;
     // A book too large for GitHub stays on this machine only.
-    let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| format!("/{}\n", lib.relative(&file)));
+    let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
     write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
     run(root, "git", &["add", "-A"])?;
     if run(root, "git", &["status", "--porcelain"])?.trim().is_empty() {
@@ -266,7 +283,10 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
         Err(why) if why.contains("already exists") => {
             let address = run(root, "gh", &["repo", "view", name, "--json", "sshUrl", "--jq", ".sshUrl"])?;
             run(root, "git", &["remote", "add", "origin", address.trim()])?;
-            run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).map_err(|_| format!("GitHub has a repository called {name} with other things in it. Choose another name."))?;
+            if run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).is_err() {
+                let _ = run(root, "git", &["remote", "remove", "origin"]);
+                return Err(format!("GitHub has a repository called {name} with other things in it. Choose another name."));
+            }
         }
         made => drop(made?),
     }
@@ -326,6 +346,38 @@ mod tests {
         assert_eq!((marks.len(), marks[0].note.as_str(), marks[0].start), (1, "A yawl.", place));
         assert_eq!(copy.db.reading().unwrap()[0].seconds, 600);
         assert_eq!(copy.db.setting("layout").as_deref(), Some("table"));
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn backup_keeps_distinct_covers_escaped_excludes_and_resilient_import() {
+        assert_ne!(cover_file("A/B.fb2"), cover_file("A__B.fb2"));
+        assert_eq!(escape_exclude("Anthology [Vol 1].epub"), "/Anthology \\[Vol 1\\].epub\n");
+
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-inv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        let book = "<FictionBook><description><title-info><book-title>T</book-title></title-info></description><body><section><p>Hi.</p></section></body></FictionBook>";
+        fs::create_dir_all(scratch.join("A")).unwrap();
+        fs::write(scratch.join("A/B.fb2"), book).unwrap();
+        fs::write(scratch.join("A__B.fb2"), book).unwrap();
+        lib.sync(10).unwrap();
+        for b in lib.db.books().unwrap() {
+            lib.db.set_cover(b.id, b.path.as_bytes()).unwrap();
+        }
+        export(&lib).unwrap();
+        let covers: Vec<_> = fs::read_dir(scratch.join(COVERS)).unwrap().flatten().collect();
+        assert_eq!(covers.len(), 2);
+
+        // Missing custom column row is skipped and `"id"` in books JSON is ignored.
+        let mut records: Value = serde_json::from_str(&fs::read_to_string(scratch.join(RECORDS)).unwrap()).unwrap();
+        records["books"][0]["id"] = json!(999);
+        records["cells"] = json!([{"book": "A/B.fb2", "col": "Missing", "value": "x"}]);
+        records["tags"] = json!([{"book": "A/B.fb2", "tag": "sea"}]);
+        fs::write(scratch.join(RECORDS), serde_json::to_string(&records).unwrap()).unwrap();
+        import(&lib).unwrap();
+        let b = lib.db.books().unwrap().into_iter().find(|b| b.path == "A/B.fb2").unwrap();
+        assert_eq!(b.tags, ["sea"]);
         let _ = fs::remove_dir_all(&scratch);
     }
 }

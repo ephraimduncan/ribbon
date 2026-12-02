@@ -34,7 +34,7 @@ impl Library {
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
         let format = book::format_of(source).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
         let parsed = book::open(source)?;
-        let folder = self.root.join(shelf);
+        let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
         fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let target = free_path(&folder, &file_stem(&parsed.meta), format);
         fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"))?;
@@ -77,7 +77,7 @@ impl Library {
     /// Moves a book's file to a shelf, or to the library folder itself for `""`.
     pub fn shelve(&self, book: &BookRow, shelf: &str) -> Result<(), String> {
         let from = self.path_of(book);
-        let folder = self.root.join(shelf);
+        let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
         if from.parent() == Some(folder.as_path()) {
             return Ok(());
         }
@@ -85,7 +85,7 @@ impl Library {
         let stem = from.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let to = free_path(&folder, &stem, &book.format);
         fs::rename(&from, &to).map_err(|e| format!("Could not move {}: {e}", book.title))?;
-        self.db.set_path(book.id, &self.relative(&to)).map_err(|e| e.to_string())
+        self.db.set_path(book.id, &self.relative(&to)).map_err(|e| e.to_string()).inspect_err(|_| drop(fs::rename(&to, &from)))
     }
 
     /// Puts a book's file in the system Trash and forgets the book, its highlights included.
@@ -141,6 +141,7 @@ impl Library {
                 })
                 .map_err(|e| e.to_string())?;
         }
+        let books = if !moves.is_empty() || !to_add.is_empty() { self.db.books().map_err(|e| e.to_string())? } else { books };
         self.find_covers(&books)?;
         self.count_words(&books)
     }
@@ -243,8 +244,10 @@ fn file_stem(meta: &Meta) -> String {
 fn clean(name: &str) -> String {
     let cleaned: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { ' ' } else { c }).collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cleaned: String = cleaned.trim_matches('.').chars().take(120).collect();
-    if cleaned.is_empty() { "Untitled".into() } else { cleaned }
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let cleaned: String = cleaned.chars().take(120).collect();
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if cleaned.is_empty() { "Untitled".into() } else { cleaned.to_string() }
 }
 
 /// A path in `folder` that no file has yet.
@@ -332,5 +335,29 @@ mod tests {
     fn file_names_drop_what_a_folder_cannot_hold() {
         let meta = Meta { title: "Either/Or: A Fragment".into(), author: "S. Kierkegaard".into(), ..Meta::default() };
         assert_eq!(file_stem(&meta), "Either Or A Fragment, S. Kierkegaard");
+        assert_eq!(clean("... ..."), "Untitled");
+        assert_eq!(clean(". .hidden"), "hidden");
+        assert_eq!(clean("../escaped"), "escaped");
+    }
+
+    #[test]
+    fn shelve_stays_inside_the_library_and_sync_counts_moved_books() {
+        let (lib, source) = library("inv");
+        lib.add(&source, "", 10).unwrap();
+        let book = lib.db.books().unwrap().remove(0);
+        lib.shelve(&book, "../escaped").unwrap();
+        assert!(!lib.root.parent().unwrap().join("escaped").exists());
+        assert_eq!(lib.db.books().unwrap()[0].shelf(), "escaped");
+
+        // Moved book with uncounted words gets counted in the same sync.
+        let dir2 = scratch("sync-words");
+        let lib2 = Library::open(&dir2).unwrap();
+        let id2 = lib2.db.add_book("book.fb2", "fb2", &Meta { title: "T".into(), ..Meta::default() }, (100, 0), None, 100).unwrap();
+        fs::create_dir_all(dir2.join("Shelf")).unwrap();
+        fs::write(dir2.join("Shelf/book.fb2"), FB2).unwrap();
+        lib2.sync(200).unwrap();
+        let moved = lib2.db.books().unwrap().into_iter().find(|b| b.id == id2).unwrap();
+        assert_eq!(moved.path, "Shelf/book.fb2");
+        assert!(moved.words > 0);
     }
 }

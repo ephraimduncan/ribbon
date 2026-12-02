@@ -113,7 +113,7 @@ impl ImageStore {
                 }
                 let zip = archive.as_mut()?;
                 let mut entry = zip.by_name(name).ok()?;
-                let mut out = Vec::with_capacity(entry.size() as usize);
+                let mut out = Vec::with_capacity(entry.size().min(epub::MAX_PREALLOC as u64) as usize);
                 entry.read_to_end(&mut out).ok()?;
                 Some(out)
             }

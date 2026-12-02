@@ -37,6 +37,9 @@ pub struct Breaker<'a> {
 /// The face of each byte range of `text`, in order and without gaps.
 pub fn faces(text: &str, marks: &[Mark], caps: usize) -> Vec<(Range<usize>, Face)> {
     let len = text.len();
+    if len == 0 {
+        return vec![(0..0, Face::Regular)];
+    }
     if marks.is_empty() {
         let caps = caps.min(len);
         if caps == 0 {
@@ -223,7 +226,9 @@ fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usize>), raw: 
             raw.clear();
             hyphenate(slice, raw);
             for &cut in raw.iter() {
-                out.push((from + cut, true));
+                if cut > 0 && cut < slice.len() && slice.is_char_boundary(cut) {
+                    out.push((from + cut, true));
+                }
             }
         }
     };
@@ -302,5 +307,15 @@ mod tests {
         let marks = [Mark { range: 8..12, italic: true, bold: false }];
         let got = faces("Call me Ishmael.", &marks, 4);
         assert_eq!(got, [(0..4, Face::Caps), (4..8, Face::Regular), (8..12, Face::Italic), (12..16, Face::Regular)]);
+        assert_eq!(faces("", &marks, 0), [(0..0, Face::Regular)]);
+    }
+
+    #[test]
+    fn bad_hyphenation_cuts_still_terminate() {
+        let mut measure = |s: &str, _: Face| s.chars().count() as f32 * 10.0;
+        let mut bad_hyphenate = |word: &str, out: &mut Vec<usize>| out.extend([0, word.len(), word.len() + 5]);
+        let f = faces("sentinels", &[], 0);
+        let mut breaker = Breaker { width: 40.0, indent: 0.0, measure: &mut measure, hyphenate: &mut bad_hyphenate };
+        assert_eq!(breaker.lines("sentinels", &f), [Line { range: 0..9, hyphen: false }]);
     }
 }

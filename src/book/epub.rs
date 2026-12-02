@@ -52,8 +52,8 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     book.indented = usual.indented;
     for (path, mut parsed) in read {
         parsed.settle(&usual);
-        placed.insert(path.clone(), (book.chapters.len(), parsed.anchors));
         if !parsed.blocks.is_empty() {
+            placed.insert(path.clone(), (book.chapters.len(), parsed.anchors));
             book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
             files.push(path);
         }
@@ -135,7 +135,7 @@ impl Package {
                         match tag.attr("name").as_deref() {
                             Some("cover") => cover_id = Some(content),
                             Some("calibre:series") => p.meta.series = content,
-                            Some("calibre:series_index") => p.meta.series_index = content.parse().unwrap_or(0.0),
+                            Some("calibre:series_index") => p.meta.series_index = content.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
                             _ => {}
                         }
                         if let Some(property) = tag.attr("property") {
@@ -173,17 +173,21 @@ impl Package {
                         "dc:language" => p.meta.language = value,
                         "dc:subject" => p.meta.tags.push(value),
                         "role" => {
-                            roles.insert(refines.clone().unwrap_or_default(), value);
+                            if let Some(target) = refines.as_deref().filter(|r| !r.is_empty()) {
+                                roles.insert(target.to_string(), value);
+                            }
                         }
                         "belongs-to-collection" => p.meta.series = value,
-                        "group-position" => p.meta.series_index = value.parse().unwrap_or(0.0),
+                        "group-position" => p.meta.series_index = value.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
                         _ => {}
                     }
                 }
             }
         }
         for (id, role, _) in &mut creators {
-            if let Some(refined) = roles.get(id.as_str()) {
+            if !id.is_empty()
+                && let Some(refined) = roles.get(id.as_str())
+            {
                 *role = refined.clone();
             }
         }
@@ -253,6 +257,9 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
 /// `href` as a path from the zip's root, given the file that links to it.
 fn join(from: &str, href: &str) -> String {
     let (href, fragment) = href.split_once('#').map_or((href, None), |(h, f)| (h, Some(f)));
+    if href.is_empty() {
+        return fragment.map_or_else(|| from.to_string(), |f| format!("{from}#{f}"));
+    }
     let href = percent_decode(href);
     let mut parts: Vec<&str> = from.split('/').collect();
     parts.pop();
@@ -281,18 +288,20 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub(crate) const MAX_PREALLOC: usize = 16 * 1024 * 1024;
+
 /// A picture by its path inside the EPUB at `file`.
 pub fn image(file: &std::path::Path, path: &str) -> Option<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(file).ok()?).ok()?;
     let mut entry = zip.by_name(path).ok()?;
-    let mut out = Vec::with_capacity(entry.size() as usize);
+    let mut out = Vec::with_capacity(entry.size().min(MAX_PREALLOC as u64) as usize);
     entry.read_to_end(&mut out).ok()?;
     Some(out)
 }
 
 fn bytes_of(zip: &mut Zip, path: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(path).ok()?;
-    let mut out = Vec::with_capacity(file.size() as usize);
+    let mut out = Vec::with_capacity(file.size().min(MAX_PREALLOC as u64) as usize);
     file.read_to_end(&mut out).ok()?;
     Some(out)
 }
@@ -394,5 +403,28 @@ mod tests {
         assert_eq!(book.toc.len(), 2);
         assert_eq!(book.toc[1], TocEntry { title: "Second".into(), chapter: 0, block: 1, depth: 1 });
         assert_eq!(book.cover.as_deref(), Some(b"jpeg bytes".as_slice()));
+    }
+
+    #[test]
+    fn resolves_same_file_fragments_and_ignores_empty_spine_or_unrefined_roles() {
+        let opf = r#"<package><metadata>
+            <dc:title>T</dc:title><dc:creator>Herman Melville</dc:creator><meta property="role">ill</meta>
+            <meta name="calibre:series_index" content="NaN"/>
+            </metadata><manifest>
+            <item id="e" href="empty.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+            </manifest><spine><itemref idref="e"/><itemref idref="c1"/></spine></package>"#;
+        let ch1 = r##"<html><body><p><a href="#fn1">Note</a> <a href="../empty.xhtml">Empty</a></p><p id="fn1">Body</p></body></html>"##;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/empty.xhtml", "<html><body></body></html>"),
+            ("OEBPS/text/ch1.xhtml", ch1),
+        ]))
+        .unwrap();
+        assert_eq!(book.meta.author, "Herman Melville");
+        assert_eq!(book.meta.series_index, 0.0);
+        assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
+        assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
     }
 }

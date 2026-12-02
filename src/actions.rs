@@ -245,7 +245,7 @@ pub fn save_edit(s: &mut App) {
             title: Some(typed(&form.title, &row.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| row.title.clone()),
             author: typed(&form.author, &row.author),
             series: typed(&form.series, &row.series),
-            series_index: typed(&form.number, &row.series_index.to_string()).parse().unwrap_or(0.0),
+            series_index: typed(&form.number, &row.series_index.to_string()).parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
             description: row.description.clone(),
             published: row.published.clone(),
             translator: row.translator.clone(),

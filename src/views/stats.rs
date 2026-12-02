@@ -101,8 +101,11 @@ fn date(day: i32) -> String {
 
 /// "12,345".
 fn grouped(n: i64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(n < 0));
+    if n < 0 {
+        out.push('-');
+    }
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
             out.push(',');
@@ -349,5 +352,18 @@ mod tests {
         assert_eq!(pace.time_to_read(&book(2, 26_600)).as_deref(), Some("1 h 40 min"));
         assert_eq!(pace.time_to_read(&book(3, 0)), None);
         assert_eq!(Pace::of(&[]).time_to_read(&book(3, 15_000)).as_deref(), Some("1 h 0 min"));
+        assert_eq!(grouped(-100), "-100");
+        assert_eq!(grouped(-1000), "-1,000");
+        assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");
+        assert!(!crate::views::time_left(u32::MAX).is_empty());
+
+        // Future reading days stay out of today/week totals, and extreme `today` does not underflow.
+        let mut app = App::blank(std::env::temp_dir());
+        app.data.reading.push(Read { book: 1, day: 1001, seconds: 500, words: 1000 });
+        app.data.reading.push(Read { book: 1, day: 1000, seconds: 120, words: 400 });
+        let st = app.stats_view(1000);
+        assert_eq!(st.today_seconds, st.days_30[29]);
+        assert_eq!(st.week_seconds, st.days_30[23..30].iter().sum::<i64>());
+        let _ = app.stats_view(i32::MIN);
     }
 }

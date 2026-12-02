@@ -155,13 +155,19 @@ pub struct Column {
 
 impl Column {
     pub fn pages(&self, page: f32) -> usize {
+        if page <= 0.0 || !page.is_finite() {
+            return 1;
+        }
         ((self.height / page).ceil() as usize).max(1)
     }
 
     /// The page that shows a point in the chapter.
     pub fn page_of(&self, block: usize, offset: usize, line: f32, page: f32) -> usize {
+        if page <= 0.0 || !page.is_finite() {
+            return 0;
+        }
         let Some(laid) = self.blocks.get(block) else { return 0 };
-        ((self.tops[block] + laid.line_top(offset, line) + 0.5) / page) as usize
+        ((self.tops[block] + laid.line_top(offset, line) + 0.5) / page).max(0.0) as usize
     }
 
     /// The block and offset at the top of a page.
@@ -169,7 +175,11 @@ impl Column {
         let block = self.tops.partition_point(|top| *top <= y + 0.5).saturating_sub(1);
         let Some(laid) = self.blocks.get(block) else { return (0, 0) };
         let lead = if laid.shape == Shape::Heading { line } else { 0.0 };
-        let row = ((y - self.tops[block] - lead + 0.5) / line).max(0.0) as usize;
+        let step = if laid.small { (line * 0.8).round() } else { line };
+        let row = if step > 0.0 { ((y - self.tops[block] - lead - 0.5) / step).ceil().max(0.0) as usize } else { 0 };
+        if !laid.lines.is_empty() && row >= laid.lines.len() && block + 1 < self.blocks.len() {
+            return (block + 1, 0);
+        }
         (block, laid.lines.get(row.min(laid.lines.len().saturating_sub(1))).copied().unwrap_or(0))
     }
 }
@@ -607,7 +617,7 @@ impl Flow {
         let spans = wide || width >= ty.column * 0.5;
         let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
         // Stretched past twice its size a picture goes soft.
-        let scale = widest.min((ty.tallest - air) / height).min(2.0);
+        let scale = widest.min((ty.tallest - air).max(1.0) / height).clamp(0.0, 2.0);
         let (width, height) = ((width * scale).round(), (height * scale).round());
         Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + air)
     }
@@ -733,22 +743,34 @@ fn compose(text: &str, lines: &[Line], caps: usize) -> Laid {
         } else {
             for (at, c) in slice.char_indices() {
                 let source = line.range.start + at;
+                let next_source = source + c.len_utf8();
                 let dash = matches!(c, '\u{2013}' | '\u{2014}');
-                let inside = at > 0 && source + c.len_utf8() < line.range.end;
+                let inside = at > 0 && next_source < line.range.end;
                 // Rune may wrap before a dash and after a dash, a hyphen or a slash. Inside a line
                 // a word joiner forbids it, so the line cannot end sooner than it was laid to.
                 if dash && inside {
                     display.push(JOINER);
+                    note(source, display.len());
                 }
+                let start_shown = display.len();
                 match c {
                     ' ' => display.push('\u{a0}'),
                     c if source < caps => display.extend(c.to_uppercase()),
                     c => display.push(c),
                 }
+                if source < caps {
+                    // Pin interior boundaries of multi-char uppercase forms (e.g. 'ß' -> "SS")
+                    // so `source_at` never splits a char.
+                    let mut inner = display[start_shown..].char_indices();
+                    inner.next();
+                    for (rel, _) in inner {
+                        note(next_source, start_shown + rel);
+                    }
+                }
                 if (dash || matches!(c, '-' | '\u{2010}' | '/')) && inside {
                     display.push(JOINER);
                 }
-                note(source + c.len_utf8(), display.len());
+                note(next_source, display.len());
             }
         }
         if line.hyphen {
@@ -797,6 +819,34 @@ mod tests {
         assert_eq!(laid.display, "the\u{a0}Cenoman-ian-\u{2060}Turonian\u{a0}types\u{2060}—\u{2060}hard");
         assert_eq!(laid.source_at(laid.display_at(15)), 15);
         assert_eq!(&text[15..], "Turonian types—hard");
+        let dash = laid.display.find('—').unwrap();
+        assert_eq!(&text[laid.source_at(dash)..laid.source_at(dash + '—'.len_utf8())], "—");
+    }
+
+    #[test]
+    fn small_caps_always_map_back_to_utf8_boundaries() {
+        for sample in ["Straße und aﬀb ﬃ", "ſa ıb ẚc ǰd"] {
+            let laid = compose(sample, &[Line { range: 0..sample.len(), hyphen: false }], sample.len());
+            for (d, _) in laid.display.char_indices().chain(std::iter::once((laid.display.len(), '\0'))) {
+                let s = laid.source_at(d);
+                assert!(sample.is_char_boundary(s), "{sample:?}: display {d} -> non-boundary {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_page_height_does_not_overflow_page_counts() {
+        let book = Book {
+            chapters: vec![
+                crate::book::Chapter { title: "1".into(), blocks: vec![Block { text: "One".into(), ..Block::default() }] },
+                crate::book::Chapter { title: "2".into(), blocks: vec![Block { text: "Two".into(), ..Block::default() }] },
+            ],
+            ..Book::default()
+        };
+        let mut flow = Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 500.0, justify: false, page: 0.0, tallest: 20.0 }, &book);
+        flow.column(&book, 0, &mut |_| None);
+        flow.column(&book, 1, &mut |_| None);
+        assert_eq!(flow.page_counts(1, 500.0, 0.0, 18.0), (1, 2));
     }
 
     #[test]

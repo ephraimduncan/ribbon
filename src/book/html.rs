@@ -147,7 +147,9 @@ impl<'a> Iterator for Tokens<'a> {
             } else {
                 Cow::Borrowed(raw_name)
             };
-            if !close {
+            let attrs = &inner[name_end..];
+            let empty = attrs.trim_end().ends_with('/');
+            if !close && !empty {
                 let close_needle: Option<&[u8]> = match name.as_ref() {
                     "script" => Some(b"</script"),
                     "style" => Some(b"</style"),
@@ -159,8 +161,6 @@ impl<'a> Iterator for Tokens<'a> {
                     self.at += skip;
                 }
             }
-            let attrs = &inner[name_end..];
-            let empty = attrs.trim_end().ends_with('/');
             return Some(Token::Tag(Tag { name, close, empty, at, attrs }));
         }
     }
@@ -172,7 +172,7 @@ fn starts_markup(bytes: &[u8]) -> bool {
 
 /// The length of the tag at the start of `rest`, its `>` included. A `>` inside a quoted
 /// attribute does not end the tag.
-fn tag_end(bytes: &[u8]) -> usize {
+pub(crate) fn tag_end(bytes: &[u8]) -> usize {
     let mut quote = 0u8;
     let mut before = b' ';
     for (i, &b) in bytes.iter().enumerate() {
@@ -312,8 +312,8 @@ impl Style {
     /// Emphasis, alignment and the first-line indent pass down. Sizes multiply and margins add up.
     fn inside(self, outer: Style) -> Style {
         let size = match (self.size, outer.size) {
-            (Some(Size::Times(by)), Some(Size::Times(of))) => Some(Size::Times(by * of)),
-            (Some(Size::Times(by)), Some(Size::Fixed(of))) => Some(Size::Fixed(by * of)),
+            (Some(Size::Times(by)), Some(Size::Times(of))) => Some(Size::Times((by * of).clamp(0.1, 10.0))),
+            (Some(Size::Times(by)), Some(Size::Fixed(of))) => Some(Size::Fixed((by * of).clamp(0.1, 10.0))),
             (own, around) => own.or(around),
         };
         let sum = |own: Option<f32>, around: Option<f32>| Some(own.unwrap_or(0.0) + around.unwrap_or(0.0));
@@ -490,12 +490,25 @@ impl Styles {
 pub fn embedded(src: &str) -> String {
     let mut out = String::new();
     let mut rest = src;
-    while let Some((_, after)) = rest.split_once("<style") {
-        let Some((_, body)) = after.split_once('>') else { break };
-        let (css, tail) = body.split_once("</style").unwrap_or((body, ""));
-        out.push_str(css);
+    while let Some(at) = find_ascii_ci(rest.as_bytes(), b"<style") {
+        let after = &rest[at + 6..];
+        if !after.as_bytes().first().is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+            rest = after;
+            continue;
+        }
+        let end = tag_end(after.as_bytes());
+        if !after[..end].ends_with('>') {
+            break;
+        }
+        let head = &after[..end - 1];
+        rest = &after[end..];
+        if head.trim_end().ends_with('/') {
+            continue;
+        }
+        let close = find_ascii_ci(rest.as_bytes(), b"</style").unwrap_or(rest.len());
+        out.push_str(&rest[..close]);
         out.push('\n');
-        rest = tail;
+        rest = &rest[close..];
     }
     out
 }
@@ -559,7 +572,7 @@ fn length(value: &str) -> Option<f32> {
         return Some(0.0);
     }
     let units = [("rem", 1.0), ("em", 1.0), ("px", 1.0 / 16.0), ("pt", 1.0 / 12.0), ("in", 6.0), ("cm", 2.36), ("mm", 0.236)];
-    units.iter().find_map(|(unit, ems)| Some(value.strip_suffix(unit)?.trim().parse::<f32>().ok()? * ems))
+    units.iter().find_map(|(unit, ems)| Some(value.strip_suffix(unit)?.trim().parse::<f32>().ok()? * ems).filter(|n| n.is_finite()))
 }
 
 /// The left side of a `margin` or a `padding` given as one to four lengths.
@@ -576,7 +589,7 @@ fn left_side(value: &str) -> Option<f32> {
 /// The size an HTML 3 font step stands for, 1 to 7 or relative to 3, as browsers draw them.
 fn font_step(value: &str) -> Option<f32> {
     let step: i32 = value.trim().parse().ok()?;
-    let step = if value.trim().starts_with(['+', '-']) { 3 + step } else { step };
+    let step = if value.trim().starts_with(['+', '-']) { 3i32.saturating_add(step) } else { step };
     Some([0.63, 0.82, 1.0, 1.13, 1.5, 2.0, 3.0][(step.clamp(1, 7) - 1) as usize])
 }
 
@@ -809,11 +822,7 @@ impl<'a> Builder<'a, '_> {
             return self.close(name);
         }
         match name {
-            "head" | "svg" | "math" | "guide" if !tag.empty => {
-                self.flush();
-                self.skip += 1;
-            }
-            "title" => self.in_title = true,
+            "head" | "svg" | "math" | "guide" if !tag.empty => self.flush(),
             "a" => {
                 self.close_link();
                 let href = tag.attr("href").or_else(|| tag.attr("l:href")).or_else(|| tag.attr("xlink:href")).or_else(|| Some(format!("filepos:{}", tag.attr_cow("filepos")?.trim())));
@@ -825,6 +834,7 @@ impl<'a> Builder<'a, '_> {
                 if name == "hr" && self.skip == 0 && self.hidden == 0 {
                     self.place(tag.at, Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                 }
+                self.start = tag.at;
             }
             "img" | "image" if self.hidden == 0 => {
                 let src = tag.attr("src").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("l:href")).or_else(|| tag.attr("href")).or_else(|| Some(format!("recindex:{}", tag.attr_cow("recindex")?.trim())));
@@ -833,15 +843,14 @@ impl<'a> Builder<'a, '_> {
                     let classes = tag.attr_cow("class").unwrap_or(Cow::Borrowed(""));
                     let wide = self.styles.of(name, &classes, &self.open, &mut self.scratch).wide == Some(true) || tag.attr_raw("width") == Some("100%");
                     self.place(tag.at, Block { kind: Kind::Image, text: tag.attr("alt").unwrap_or_default(), align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
+                    self.start = tag.at;
                 }
             }
-            "ul" => self.lists.push(None),
-            "ol" => self.lists.push(Some(0)),
             _ => {}
         }
-        if name == "hgroup" {
+        if name == "hgroup" && !tag.empty {
             self.flush();
-            (self.kind, self.grouped, self.start) = (Some(Kind::Heading(2)), true, tag.at);
+            (self.kind, self.start) = (Some(Kind::Heading(2)), tag.at);
         } else if self.grouped && is_block(name) {
             self.push_raw('\n');
         } else if is_block(name) {
@@ -850,9 +859,8 @@ impl<'a> Builder<'a, '_> {
             self.in_para = matches!(name, "p" | "blockquote");
             match name.as_bytes() {
                 [b'h', level @ b'1'..=b'6'] => self.kind = Some(Kind::Heading(level - b'0')),
-                b"blockquote" => self.quote += 1,
                 // A paragraph ends where the next begins, closed or not.
-                b"p" if self.open.last().is_some_and(|top| top.name == "p") => drop(self.open.pop()),
+                b"p" if self.open.last().is_some_and(|top| top.name == "p") => self.pop_open(self.open.len() - 1),
                 b"li" => {
                     self.marker = match self.lists.last_mut() {
                         Some(Some(number)) => {
@@ -885,6 +893,15 @@ impl<'a> Builder<'a, '_> {
                 Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
                 _ => {}
             }
+            match name {
+                "head" | "svg" | "math" | "guide" => self.skip += 1,
+                "title" => self.in_title = true,
+                "blockquote" => self.quote += 1,
+                "hgroup" => self.grouped = true,
+                "ul" => self.lists.push(None),
+                "ol" => self.lists.push(Some(0)),
+                _ => {}
+            }
             let outer = self.style();
             let computed = style.inside(outer);
             self.close_mark();
@@ -895,24 +912,8 @@ impl<'a> Builder<'a, '_> {
 
     fn close(&mut self, name: &str) {
         match name {
-            "head" | "svg" | "math" | "guide" => {
-                self.flush();
-                self.skip = self.skip.saturating_sub(1);
-            }
-            "title" => self.in_title = false,
             "a" => drop(self.close_link()),
-            "blockquote" => {
-                self.flush();
-                self.quote = self.quote.saturating_sub(1);
-            }
-            "hgroup" => {
-                self.flush();
-                self.grouped = false;
-            }
-            "ul" | "ol" => {
-                self.flush();
-                self.lists.pop();
-            }
+            "head" | "svg" | "math" | "guide" | "blockquote" | "hgroup" | "ul" | "ol" => self.flush(),
             "li" => {
                 self.flush();
                 self.marker.clear();
@@ -921,21 +922,34 @@ impl<'a> Builder<'a, '_> {
             _ => {}
         }
         if let Some(at) = self.open.iter().rposition(|open| open.name == name) {
-            self.close_mark();
-            let mut breaks = 0usize;
-            for closed in &self.open[at..] {
-                match closed.display {
-                    Some(Display::None) => self.hidden = self.hidden.saturating_sub(1),
-                    Some(Display::Block) if !is_block(&closed.name) => breaks += 1,
-                    _ => {}
-                }
-            }
-            self.open.truncate(at);
-            for _ in 0..breaks {
-                self.push_raw('\n');
-            }
-            self.open_mark();
+            self.pop_open(at);
         }
+    }
+
+    /// Unwinds the open element stack to `at`, keeping every depth counter in step with it.
+    fn pop_open(&mut self, at: usize) {
+        self.close_mark();
+        let mut breaks = 0usize;
+        for closed in &self.open[at..] {
+            match closed.display {
+                Some(Display::None) => self.hidden = self.hidden.saturating_sub(1),
+                Some(Display::Block) if !is_block(&closed.name) => breaks += 1,
+                _ => {}
+            }
+            match closed.name.as_ref() {
+                "head" | "svg" | "math" | "guide" => self.skip = self.skip.saturating_sub(1),
+                "blockquote" => self.quote = self.quote.saturating_sub(1),
+                "ul" | "ol" => drop(self.lists.pop()),
+                _ => {}
+            }
+        }
+        self.open.truncate(at);
+        self.in_title = self.open.iter().any(|o| o.name == "title");
+        self.grouped = self.open.iter().any(|o| o.name == "hgroup");
+        for _ in 0..breaks {
+            self.push_raw('\n');
+        }
+        self.open_mark();
     }
 
     fn open_mark(&mut self) {
@@ -1025,7 +1039,10 @@ impl<'a> Builder<'a, '_> {
     /// "You!”Then". `next` is the character about to join the text.
     fn mend(&mut self, next: char) {
         if self.text.ends_with('”') && next.is_alphanumeric() {
-            return self.text.push(' ');
+            let at = self.text.len();
+            self.text.push(' ');
+            self.shift(at, 1);
+            return;
         }
         let mut back = self.text.chars().rev();
         let Some(capital) = back.next().filter(|c| c.is_uppercase()) else { return };
@@ -1283,5 +1300,45 @@ mod tests {
         assert_eq!(tag.attr("href").as_deref(), Some("a b.xhtml"));
         assert_eq!(tag.attr("media-type").as_deref(), Some("text/css"));
         assert!(tag.empty);
+    }
+
+    #[test]
+    fn malformed_tags_and_extreme_styles_keep_parser_invariants() {
+        // Extreme relative font step does not overflow i32.
+        let p = blocks(r#"<p><font size="+2147483645">big</font></p>"#);
+        assert_eq!(p.blocks[0].text, "big");
+
+        // Unclosed and self-closing tags do not leak depth counters.
+        assert_eq!(blocks(r#"<p style="display:none">secret<p>shown</p>"#).blocks[0].text, "shown");
+        assert_eq!(blocks("<div><blockquote>a</div><p>plain</p>").blocks[1].kind, Kind::Para);
+        assert_eq!(blocks("<blockquote/><p>plain</p>").blocks[0].kind, Kind::Para);
+        assert_eq!(blocks("<div><svg></div><p>kept</p>").blocks[0].text, "kept");
+        let title_empty = blocks("<title/><p>body</p>");
+        assert_eq!(title_empty.blocks[0].text, "body");
+        assert_eq!(title_empty.title, None);
+
+        // Self-closing script and style tags do not swallow what follows.
+        assert_eq!(blocks(r#"<html><head><script src="a.js"/></head><body><p>Hello</p></body></html>"#).blocks[0].text, "Hello");
+        assert!(embedded(r#"<style type="text/css"/><p>Hello</p>"#).trim().is_empty());
+
+        // Deeply nested relative sizes stay positive and finite.
+        let shrink = r#"<span style="font-size:0.5em">"#.repeat(160);
+        let grow = r#"<span style="font-size:2em">"#.repeat(160);
+        let close = "</span>".repeat(160);
+        let small = blocks(&format!("<p>{shrink}Long body paragraph dominating the median size.{close}</p><p>{shrink}<span style=\"font-size:2em\">Subhead</span>{close}</p>"));
+        assert_eq!(small.blocks[1].kind, Kind::Heading(2));
+        let large = blocks(&format!("<p>{grow}Long body paragraph dominating the median size.{close}</p><p>{grow}<span style=\"font-size:0.5em\">Caption note</span>{close}</p>"));
+        assert!(large.blocks[1].small);
+        assert!(length("NaNem").is_none());
+        assert!(length("1e38in").is_none());
+
+        // Block start offsets stay monotonically non-decreasing across inline images and rules.
+        let img = blocks(r#"<p>before<img src="recindex:1"/>after</p>"#);
+        assert!(img.starts.windows(2).all(|w| w[0] <= w[1]), "unsorted starts: {:?}", img.starts);
+
+        // Space restored after a closing quote stays outside the following mark.
+        let quoted = blocks("<p>“Hello”<i>World</i></p>");
+        assert_eq!(quoted.blocks[0].text, "“Hello” World");
+        assert_eq!(&quoted.blocks[0].text[quoted.blocks[0].marks[0].range.clone()], "World");
     }
 }

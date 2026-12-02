@@ -144,12 +144,19 @@ struct CoverCache {
 
 impl CoverCache {
     fn insert(&mut self, id: BookId, pixels: Pixels) {
-        self.map.insert(id, pixels);
+        if self.map.insert(id, pixels).is_some() {
+            self.order.retain(|&k| k != id);
+        }
         self.order.push_back(id);
         while self.map.len() > COVERS_KEPT {
             let Some(old) = self.order.pop_front() else { break };
             self.map.remove(&old);
         }
+    }
+
+    fn remove(&mut self, id: BookId) {
+        self.map.remove(&id);
+        self.order.retain(|&k| k != id);
     }
 }
 
@@ -351,6 +358,10 @@ impl App {
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 self.folded = lib.db.setting("folded").unwrap_or_default().split('|').filter(|title| !title.is_empty()).map(String::from).collect();
                 self.lib = Some(lib);
+                self.ask_backup = None;
+                self.keeping = Arc::new(AtomicBool::new(false));
+                self.backup = Arc::new(Mutex::new(Backup::Off));
+                self.backup_seen = Backup::Off;
                 self.covers.borrow_mut().worker = None;
                 self.covers.borrow_mut().map.clear();
                 self.covers.borrow_mut().order.clear();
@@ -425,11 +436,11 @@ impl App {
                     (false, false) => false,
                     (false, true) => match asked.recv_timeout(LOOK) {
                         Ok(()) => true,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            std::thread::sleep(LOOK);
-                            false
+                            keeping.store(false, Ordering::Relaxed);
+                            return;
                         }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
                     },
                 };
                 waits = true;
@@ -579,7 +590,7 @@ impl App {
 
     /// Drops a book's decoded cover from memory (after removal or metadata update).
     pub fn drop_cover(&self, id: BookId) {
-        self.covers.borrow_mut().map.remove(&id);
+        self.covers.borrow_mut().remove(id);
     }
 
     /// A book's cover pixels, decoded lazily on demand (on background workers in a window,
@@ -767,26 +778,31 @@ impl App {
         for read in &self.data.reading {
             total_seconds += read.seconds;
             total_words += read.words;
-            all_days.insert(read.day);
-            let ago = today - read.day;
-            if ago < 1 {
-                today_seconds += read.seconds;
+            if read.seconds > 0 {
+                all_days.insert(read.day);
             }
-            if ago < 7 {
-                week_seconds += read.seconds;
-            }
-            if let Ok(ago) = usize::try_from(ago)
-                && let Some(slot) = 29usize.checked_sub(ago).and_then(|i| days_30.get_mut(i))
-            {
-                *slot += read.seconds;
+            if let Some(ago) = today.checked_sub(read.day) {
+                if ago == 0 {
+                    today_seconds += read.seconds;
+                }
+                if (0..7).contains(&ago) {
+                    week_seconds += read.seconds;
+                }
+                if let Ok(ago) = usize::try_from(ago)
+                    && let Some(slot) = 29usize.checked_sub(ago).and_then(|i| days_30.get_mut(i))
+                {
+                    *slot += read.seconds;
+                }
             }
             let entry = per_book.entry(read.book).or_insert_with(|| (0, 0, BTreeSet::new()));
             entry.0 += read.seconds;
             entry.1 += read.words;
-            entry.2.insert(read.day);
+            if read.seconds > 0 {
+                entry.2.insert(read.day);
+            }
         }
-        let last = if all_days.contains(&today) { today } else { today - 1 };
-        let streak = (0..).take_while(|back| all_days.contains(&(last - back))).count();
+        let last = if all_days.contains(&today) { Some(today) } else { today.checked_sub(1) };
+        let streak = last.map_or(0, |last| (0i32..).take_while(|&back| last.checked_sub(back).is_some_and(|d| all_days.contains(&d))).count());
         let mut books: Vec<BookStat> = per_book
             .into_iter()
             .filter_map(|(id, (seconds, words, days))| {

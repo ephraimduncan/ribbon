@@ -93,7 +93,7 @@ pub fn view(s: &App, _: &mut Cx<App>) -> El {
 fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
     let (window_w, window_h) = r.window.get();
     let (w, h) = r.picture_size(name).unwrap_or((1.0, 1.0));
-    let scale = ((window_w - 48.0) / w).min((window_h - 48.0) / h).min(2.0);
+    let scale = ((window_w - 48.0).max(1.0) / w.max(1.0)).min((window_h - 48.0).max(1.0) / h.max(1.0)).min(2.0);
     let (w, h) = ((w * scale).round(), (h * scale).round());
     let picture = el().size(w, h).pixels_fit(&r.picture(name, w), SurfaceFit::Fill);
     row().key("zoomed").role("button").label("Close the picture").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(p.wall.alpha(0.97))

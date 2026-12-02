@@ -107,6 +107,6 @@ pub fn time_left(minutes: u32) -> String {
     match minutes {
         0 => String::new(),
         m if m < 90 => format!("about {} left", plural(m as usize, "minute", "minutes")),
-        m => format!("about {} hours left", (m + 30) / 60),
+        m => format!("about {} hours left", (u64::from(m) + 30) / 60),
     }
 }

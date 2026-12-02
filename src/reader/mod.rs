@@ -245,7 +245,8 @@ fn family_name(name: String) -> &'static str {
 
 impl Reader {
     pub fn new(lib: &Library, row: BookRow, book: Book, place: Place, waker: Option<Waker>) -> Reader {
-        let look: Look = lib.db.setting("look").and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        let mut look: Look = lib.db.setting("look").and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+        look.size = if look.size.is_finite() { look.size.clamp(SIZES.0, SIZES.1) } else { Look::default().size };
         let publisher = book.fonts.iter().flat_map(|bytes| rune::text::add_font(bytes.clone())).next().map(family_name);
         let mut starts = Vec::with_capacity(book.chapters.len());
         let mut chapter_byte_prefix = Vec::with_capacity(book.chapters.len() + 1);
@@ -334,9 +335,20 @@ impl Reader {
             pictures: RefCell::default(),
             waker,
         };
-        reader.place.chapter = reader.place.chapter.min(reader.book.chapters.len().saturating_sub(1));
+        reader.place = reader.clamp_place(reader.place);
+        reader.jump = Some(reader.place);
         reader.retype();
         reader
+    }
+
+    fn clamp_place(&self, place: Place) -> Place {
+        let Some(chapter) = self.book.chapters.len().checked_sub(1).map(|last| place.chapter.min(last)) else {
+            return Place::default();
+        };
+        let blocks = &self.book.chapters[chapter].blocks;
+        let block = blocks.len().checked_sub(1).map_or(0, |last| place.block.min(last));
+        let offset = blocks.get(block).map_or(0, |b| place.offset.min(b.text.len()));
+        Place { chapter, block, offset }
     }
 
     pub fn has_publisher_font(&self) -> bool {
@@ -486,29 +498,49 @@ impl Reader {
 
     /// Turns the page forward or back. Past a chapter's end is the next chapter's start.
     pub fn turn(&mut self, forward: bool) {
+        if self.book.chapters.is_empty() {
+            return;
+        }
         let spread = self.spread();
         let line = self.look.line();
-        let chapter = self.place.chapter;
-        let page = self.local_page(self.place);
-        let last = self.column(chapter).pages(spread.height) - 1;
-        let (chapter, page) = match (forward, page) {
-            (true, page) if page + spread.pages <= last => (chapter, page + spread.pages),
-            (true, _) if chapter + 1 < self.book.chapters.len() => (chapter + 1, 0),
-            (false, page) if page >= spread.pages => (chapter, page - spread.pages),
-            (false, _) if chapter > 0 => {
-                let last = self.column(chapter - 1).pages(spread.height) - 1;
-                (chapter - 1, last - last % spread.pages)
+        let start_chapter = self.place.chapter;
+        let start_page = self.local_page(self.place);
+        let last = self.column(start_chapter).pages(spread.height) - 1;
+        let (chapter, page) = match (forward, start_page) {
+            (true, page) if page + spread.pages <= last => (start_chapter, page + spread.pages),
+            (true, _) if start_chapter + 1 < self.book.chapters.len() => (start_chapter + 1, 0),
+            (false, page) if page >= spread.pages => (start_chapter, page - spread.pages),
+            (false, _) if start_chapter > 0 => {
+                let last = self.column(start_chapter - 1).pages(spread.height) - 1;
+                (start_chapter - 1, last - last % spread.pages)
             }
             _ => return,
         };
-        let (block, offset) = self.column(chapter).at(page as f32 * spread.height, line);
-        self.place = Place { chapter, block, offset };
+        let col = self.column(chapter);
+        let (block, offset) = col.at(page as f32 * spread.height, line);
+        let mut next = Place { chapter, block, offset };
+        if forward && chapter == start_chapter && self.local_page(next) <= start_page {
+            if block + 1 < col.blocks.len() {
+                next = Place { chapter, block: block + 1, offset: 0 };
+            } else if chapter + 1 < self.book.chapters.len() {
+                next = Place { chapter: chapter + 1, block: 0, offset: 0 };
+            } else {
+                return;
+            }
+        } else if !forward && chapter == start_chapter && self.local_page(next) >= start_page {
+            next = if block > 0 {
+                Place { chapter, block: block - 1, offset: col.blocks[block - 1].lines.last().copied().unwrap_or(0) }
+            } else {
+                Place { chapter, block: 0, offset: 0 }
+            };
+        }
+        self.place = next;
         self.picked = None;
         self.marked = None;
     }
 
     pub fn go(&mut self, place: Place) {
-        self.place = Place { chapter: place.chapter.min(self.book.chapters.len().saturating_sub(1)), ..place };
+        self.place = self.clamp_place(place);
         self.jump = Some(self.place);
         self.picked = None;
         self.marked = None;
@@ -565,17 +597,17 @@ impl Reader {
     pub fn reading(&self) -> (f64, Reading) {
         let progress = self.through();
         let (_, pages) = self.page_counts(0);
-        let chapter = &self.book.chapters[self.place.chapter];
-        let block = chapter.blocks.iter().skip(self.place.block).find(|b| b.kind == Kind::Para || b.kind == Kind::Quote);
-        let excerpt = block.map(|b| {
-            let from = if self.place.block < chapter.blocks.len() && std::ptr::eq(b, &chapter.blocks[self.place.block]) { self.place.offset.min(b.text.len()) } else { 0 };
-            let mut from = from;
-            while !b.text.is_char_boundary(from) {
+        let excerpt = self.book.chapters.get(self.place.chapter).and_then(|chapter| {
+            let block = chapter.blocks.iter().skip(self.place.block).find(|b| b.kind == Kind::Para || b.kind == Kind::Quote)?;
+            let mut from = if self.place.block < chapter.blocks.len() && std::ptr::eq(block, &chapter.blocks[self.place.block]) { self.place.offset.min(block.text.len()) } else { 0 };
+            while !block.text.is_char_boundary(from) {
                 from += 1;
             }
-            let line: String = b.text[from..].chars().take(170).collect();
-            let line = line.rsplit_once(' ').map_or(line.clone(), |(head, _)| head.to_string());
-            if from > 0 { format!("…{line}") } else { line }
+            let rest = &block.text[from..];
+            let truncated = rest.chars().nth(170).is_some();
+            let line: String = rest.chars().take(170).collect();
+            let line = if truncated && let Some((head, _)) = line.rsplit_once(' ') { head.to_string() } else { line };
+            Some(if from > 0 { format!("…{line}") } else { line })
         });
         let words = (self.words as f64 * (1.0 - progress)) as u32;
         let reading = Reading { label: self.label_at(self.place), excerpt: excerpt.unwrap_or_default(), page: self.page_number(self.place) as u32, pages: pages as u32, minutes_left: words / 250 };
@@ -632,7 +664,11 @@ impl Reader {
 
     /// The book's own words between two places in one chapter.
     pub fn text_between(&self, start: Place, end: Place) -> String {
-        let blocks = &self.book.chapters[start.chapter].blocks;
+        let Some(chapter) = self.book.chapters.get(start.chapter) else { return String::new() };
+        let blocks = &chapter.blocks;
+        if blocks.is_empty() {
+            return String::new();
+        }
         let mut out = Vec::new();
         for block in start.block..=end.block.min(blocks.len().saturating_sub(1)) {
             let text = &blocks[block].text;
@@ -745,7 +781,7 @@ impl Reader {
                     found.push(Found { place, label: self.label_at(place), snippet: snippet.replace('\n', " ") });
                     found.len() >= 300
                 };
-                if ascii {
+                if ascii && b.text.is_ascii() {
                     let hay = b.text.as_bytes();
                     if hay.len() < needle_bytes.len() {
                         continue;
@@ -921,6 +957,79 @@ mod tests {
         r.find = TextEdit::new("WHALE");
         r.search();
         assert_eq!(r.found.len(), 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_turn_always_advances_and_handles_empty_books_and_bounds() {
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.db.set_setting("look", &serde_json::to_string(&Look { size: 0.0, ..Look::default() }).unwrap()).unwrap();
+        lib.db.add_book("empty.epub", "epub", &crate::book::Meta::default(), (10, 0), None, 1000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+
+        // Empty book and empty chapter do not panic, and clamped look.size stays inside SIZES.
+        let mut empty = Reader::new(&lib, row.clone(), Book { chapters: vec![crate::book::Chapter::default()], ..Book::default() }, Place::default(), None);
+        assert!(empty.look.size >= SIZES.0);
+        assert_eq!(empty.reading().0, 0.0);
+        assert_eq!(empty.text_between(Place::default(), Place::default()), "");
+        empty.turn(true);
+
+        // Unindented paragraph ending at page bottom advances past its trailing space.
+        let book = Book {
+            chapters: vec![
+                crate::book::Chapter {
+                    title: "Ch1".into(),
+                    blocks: vec![
+                        crate::book::html::Block { kind: Kind::Para, text: "Call me Ishmael.".into(), paragraph: true, ..Default::default() },
+                        crate::book::html::Block { kind: Kind::Para, text: "Second paragraph on page two.".into(), paragraph: true, ..Default::default() },
+                    ],
+                },
+                crate::book::Chapter {
+                    title: "Ch2".into(),
+                    blocks: vec![crate::book::html::Block { kind: Kind::Para, text: "caption ".repeat(120).trim().to_string(), small: true, ..Default::default() }],
+                },
+            ],
+            indented: false,
+            ..Book::default()
+        };
+        let mut r = Reader::new(&lib, row, book, Place::default(), None);
+        assert_eq!(r.reading().1.excerpt, "Call me Ishmael.");
+        r.go(Place { chapter: 0, block: 99, offset: 999 });
+        assert_eq!(r.place.block, 1);
+
+        r.go(Place::default());
+        r.look.size = 18.0;
+        r.look.layout = Layout::Pages;
+        r.window.set((500.0, 200.0));
+        r.retype();
+        let mut words = 5;
+        loop {
+            r.book.chapters[0].blocks[0].text = "hello ".repeat(words).trim().to_string();
+            let ty = r.flow.borrow().ty;
+            r.flow = RefCell::new(Flow::new(ty, &r.book));
+            if r.column(0).blocks[0].lines.len() == 4 {
+                break;
+            }
+            words += 1;
+            assert!(words < 200);
+        }
+        assert_eq!(r.local_page(r.place), 0);
+        r.turn(true);
+        assert!(r.local_page(r.place) > 0, "unindented paragraph deadlocked turn(true)");
+
+        // Multi-page small caption advances cleanly.
+        r.window.set((500.0, 480.0));
+        r.retype();
+        r.go(Place { chapter: 1, block: 0, offset: 0 });
+        assert!(r.column(1).pages(r.spread().height) >= 2);
+        assert_eq!(r.local_page(r.place), 0);
+        r.turn(true);
+        assert!(r.local_page(r.place) > 0, "small caption block deadlocked turn(true)");
+        r.turn(false);
+        assert_eq!(r.local_page(r.place), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
