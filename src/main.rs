@@ -14,7 +14,7 @@ mod theme;
 mod ui;
 mod views;
 
-use rune::{AppSpec, Chrome};
+use rune::{AppSpec, Chrome, MenuItem, Tx};
 use state::App;
 
 fn main() {
@@ -72,8 +72,15 @@ fn main() {
     };
     rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((20.0, 20.0)), drag_regions: true })
+        .menu_item(view_item("Actual Size", "mod+0", |s, _| s.set_zoom(1.0)))
+        .menu_item(view_item("Zoom In", "mod+=", |s, _| s.set_zoom(s.zoom + 0.1)))
+        .menu_item(view_item("Zoom Out", "mod+-", |s, _| s.set_zoom(s.zoom - 0.1)))
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
         .run();
+}
+
+fn view_item(title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem<App> {
+    MenuItem::new(title, action).menu("View").key_equivalent(keys.parse().expect("a valid shortcut"))
 }
 
 /// A headless run draws a scene, so it must not open the library of the person at the keyboard.
