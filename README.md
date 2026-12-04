@@ -47,7 +47,14 @@ The search field accepts words and `field:value` terms.
 | Space (auto-scroll layout) | Start or stop the scroll |
 | Cmd-Z | Remove the last highlight |
 | Cmd-F | Search in the book |
-| Escape | Close the open panel, then go back to the library |
+| Cmd-Shift-F | Start or stop the zen mode |
+| Escape | Close the open panel, then stop the zen mode, then go back to the library |
+
+## Zen mode
+
+**Zen** in the toolbar of the reader starts the zen mode. The window goes to full screen and shows only the text of the book. Ribbon does not show the running heads, the page numbers or the progress through the book. To see the toolbar, move the pointer to the top of the screen.
+
+To stop the zen mode, press Escape or press **Zen** again. Then the window goes out of full screen. Cmd-Shift-F also starts and stops the zen mode. On macOS, the **View** menu has the item **Zen Mode**.
 
 ## Zoom
 

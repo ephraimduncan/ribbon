@@ -2,7 +2,7 @@
 
 use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
 use super::lines::Face;
-use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
+use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
 use crate::book::html::Align as Side;
 use crate::library::Library;
 use crate::library::db::{Highlight, Place, Stroke, Tint};
@@ -37,11 +37,24 @@ fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
     });
 }
 
-pub fn close(s: &mut App) {
+pub fn close(s: &mut App, tx: &mut Tx) {
     act(s, |r, lib, now| r.save(lib, now));
-    s.reader = None;
+    if s.reader.take().is_some_and(|r| r.zen) {
+        tx.set_full_screen(false);
+    }
     s.screen = Screen::Library;
     s.refresh();
+}
+
+/// Starts or stops the zen mode. It starts with the panels and the toolbar put away.
+pub fn toggle_zen(s: &mut App, tx: &mut Tx) {
+    let Some(r) = &mut s.reader else { return };
+    r.zen = !r.zen;
+    if r.zen {
+        (r.panel, r.appearance, r.bar) = (None, false, Bar::Hidden);
+        r.retype();
+    }
+    tx.set_full_screen(r.zen);
 }
 
 pub fn turn(s: &mut App, forward: bool, tx: &mut Tx) {
@@ -112,7 +125,7 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
 }
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
-    let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press(close);
+    let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press_tx(close);
     let toggle = |panel: Panel| move |s: &mut App| {
         if let Some(r) = &mut s.reader {
             r.panel = if r.panel == Some(panel) { None } else { Some(panel) };
@@ -137,6 +150,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
             s.refresh();
             s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
         }))
+        .child(ui::word("tool-zen", "Zen", r.zen, p).on_press_tx(toggle_zen))
         .child(ui::word("tool-look", "Aa", r.appearance, p).on_press(|s: &mut App| {
             if let Some(r) = &mut s.reader {
                 r.appearance = !r.appearance;
@@ -163,9 +177,9 @@ fn paged(r: &Reader, p: &Palette) -> El {
     let (before, _) = r.page_counts(chapter);
     let two = spread.pages == 2;
     let name = r.toc_at(r.place).and_then(|i| r.toc_parsed.get(i)).map(|(_, name)| name.as_str()).unwrap_or_default();
-    let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() { 0.0 } else { 1.0 })
+    let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() || r.zen { 0.0 } else { 1.0 })
         .child(running_head(&r.row.title, p).w(spread.column).truncate());
-    let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap)
+    let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap).opacity(if r.zen { 0.0 } else { 1.0 })
         .child(text((before + first + 1).to_string()).font(old_style(face(13.0, 400.0, 16.0))).color(p.label).w(spread.column));
     let mut pages = row().h(spread.height + BODY_TOP).px(spread.margin).pt(BODY_TOP).gap(spread.gap).child(page(r, p, &column, chapter, first, "left-"));
     if two {
@@ -593,7 +607,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
     // The toolbar covers this band while it shows.
     let (through, left) = r.standing();
     let side = if r.panel.is_some() { SIDE } else { 0.0 };
-    let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.spread().margin).pr(r.spread().margin).justify_between().center_y()
+    let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.spread().margin).pr(r.spread().margin).justify_between().center_y().opacity(if r.zen { 0.0 } else { 1.0 })
         .child(running_head(through, p))
         .child(running_head(left, p));
     col().w_full().h_full().child(head).child(body.child(sheet))

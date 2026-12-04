@@ -184,6 +184,8 @@ pub struct Reader {
     pub ended: bool,
     /// The picture opened to fill the window, by its name in the book's file.
     pub zoomed: Option<String>,
+    /// Only the text shows. The window goes to full screen when this starts, and back when it stops.
+    pub zen: bool,
     /// Highlights made in this sitting, newest last, for ⌘Z.
     pub undo: Vec<i64>,
     pub find: TextEdit,
@@ -312,6 +314,7 @@ impl Reader {
             marked: None,
             ended: false,
             zoomed: None,
+            zen: false,
             undo: Vec::new(),
             find: TextEdit::new(""),
             found: Vec::new(),
