@@ -238,7 +238,8 @@ pub struct App {
     pub zoom: f32,
     pub table: bool,
     pub grid_sort: Sort,
-    pub table_sort: Sort,
+    /// The column that the table is sorted by, once one is chosen.
+    pub table_sort: Option<Sort>,
     pub search: TextEdit,
     pub highlight_search: TextEdit,
     /// The shelf the books on screen are narrowed to, with the empty name for the books on none.
@@ -302,7 +303,7 @@ impl App {
             zoom: 1.0,
             table: false,
             grid_sort: Sort { by: SortBy::Opened, down: true },
-            table_sort: Sort { by: SortBy::Added, down: true },
+            table_sort: None,
             search: TextEdit::new(""),
             highlight_search: TextEdit::new(""),
             shelf: None,
@@ -638,10 +639,21 @@ impl App {
         }
     }
 
+    /// The order of the books on screen. The table keeps the order of its page until a press
+    /// on the name of a column: the book read last is first in "Reading now", and the book
+    /// added last is first in the other pages.
+    fn sort(&self) -> Sort {
+        if !self.table {
+            return self.grid_sort;
+        }
+        let by = if self.nav == Nav::Reading { SortBy::Opened } else { SortBy::Added };
+        self.table_sort.unwrap_or(Sort { by, down: true })
+    }
+
     /// Cached sorted indices of the books on screen, plus a version number that bumps whenever
     /// the list changes.
     pub fn shown_indices(&self) -> (Rc<Vec<usize>>, u64) {
-        let sort = if self.table { self.table_sort } else { self.grid_sort };
+        let sort = self.sort();
         {
             let cache = self.shown_cache.borrow();
             if cache.data_rev == self.data_rev
@@ -892,6 +904,12 @@ impl App {
         if let Some(lib) = &self.lib {
             let _ = lib.db.set_setting("zoom", &self.zoom.to_string());
         }
+    }
+
+    /// A press on the name of a column sorts the table by it, and a second press turns the order.
+    pub fn sort_table(&mut self, by: SortBy) {
+        let down = self.table_sort.is_some_and(|sort| sort.by == by && !sort.down);
+        self.table_sort = Some(Sort { by, down });
     }
 
     pub fn go(&mut self, nav: Nav) {
