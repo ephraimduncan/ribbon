@@ -19,7 +19,7 @@ pub fn view(s: &App, sheet: &Sheet) -> El {
 }
 
 fn title(words: impl Into<String>) -> El {
-    text(words).font(tracked(face(20.0, 500.0, 26.0), -0.01)).color(Palette::day().ink)
+    text(words).font(tracked(face(20.0, 450.0, 26.0), -0.01)).color(Palette::day().ink)
 }
 
 fn buttons(s: &App, confirm: El) -> El {

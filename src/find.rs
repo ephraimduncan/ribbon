@@ -3,7 +3,7 @@
 
 use crate::book::html::{self, Token};
 use crate::state::{App, Nav};
-use crate::theme::{Palette, RADIUS_CONTROL, face};
+use crate::theme::{Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
 use crate::ui;
 use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Waker, col, row, text};
 use std::collections::BTreeSet;
@@ -258,9 +258,9 @@ pub fn view(s: &App) -> Option<El> {
     Some(ui::dialog(
         card.shrink()
             .min_h(0.0)
-            .radius(10.0)
+            .radius(RADIUS_SHEET)
             .fill(p.wall)
-            .clip_rounded(10.0),
+            .clip_rounded(RADIUS_SHEET),
         leave,
     ))
 }
@@ -296,7 +296,7 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
     };
     let caption = col().gap(2.0).child(
         text(&book.title)
-            .font(face(13.0, 600.0, 18.0))
+            .font(face(13.0, 500.0, 18.0))
             .color(p.ink)
             .w_full()
             .truncate(),
