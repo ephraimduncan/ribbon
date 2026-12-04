@@ -69,12 +69,14 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             r.panel = None;
             r.retype();
         }
-        Key::Escape => view::close(s),
+        Key::Escape if r.zen => view::toggle_zen(s, tx),
+        Key::Escape => view::close(s, tx),
         Key::Command('z') => {
             if let Some(lib) = &s.lib {
                 r.undo(lib);
             }
         }
+        Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
         Key::Command('f') => {
             r.panel = Some(Panel::Search);
             r.retype();
