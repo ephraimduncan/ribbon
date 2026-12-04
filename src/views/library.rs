@@ -431,9 +431,9 @@ fn narrows(cell: El) -> El {
 fn table(s: &App, p: &Palette) -> El {
     let (shown, shown_rev) = s.shown_indices();
     let head = |key: &'static str, name: &str, width: Option<f32>, by: SortBy| {
-        let sorted = (s.table_sort.by == by).then_some(!s.table_sort.down);
+        let sorted = s.table_sort.filter(|sort| sort.by == by).map(|sort| !sort.down);
         let cell = text(name).key(key).role("columnheader").font(italic(13.0, 16.0)).color(p.label).sorted(sorted)
-            .on_press(move |s: &mut App| s.table_sort = Sort { by, down: s.table_sort.by == by && !s.table_sort.down });
+            .on_press(move |s: &mut App| s.sort_table(by));
         match width {
             Some(width) => cell.w(width),
             None => cell.grow(1.0).min_w(0.0),
@@ -454,7 +454,7 @@ fn table(s: &App, p: &Palette) -> El {
     for column in &s.data.columns {
         let id = column.id;
         let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(13.0, 16.0)).color(p.label)
-            .on_press(move |s: &mut App| s.table_sort = Sort { by: SortBy::Column(id), down: s.table_sort.by == SortBy::Column(id) && !s.table_sort.down });
+            .on_press(move |s: &mut App| s.sort_table(SortBy::Column(id)));
         header = header.child(cell.w(140.0));
     }
     let header = header.on_secondary_press(|s: &mut App, press, tx: &mut Tx| actions::column_menu(s, press, tx));
