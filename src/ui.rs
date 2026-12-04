@@ -1,7 +1,7 @@
 //! The controls every screen shares, drawn to the numbers on the "States and behaviour" board.
 
 use crate::state::App;
-use crate::theme::{self, Palette, RADIUS_CONTROL, face, italic, tabular};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, italic, tabular};
 use rune::shape::{Area, FillRule, Path};
 use rune::{Color, Curve, Easing, El, LineCap, Pixels, Shape, SurfaceFit, TextEdit, Transition, canvas, col, el, row, text, text_input};
 use std::cell::RefCell;
@@ -20,6 +20,11 @@ fn focus_ring(e: El, p: &Palette) -> El {
 
 pub fn label(s: impl Into<String>, p: &Palette) -> El {
     text(s).font(face(13.0, 500.0, 16.0)).color(p.ink)
+}
+
+/// The name of a row in a list, which is lighter than the label of a control.
+pub fn name(s: impl Into<String>, p: &Palette) -> El {
+    text(s).font(face(13.0, 400.0, 16.0)).color(p.ink)
 }
 
 /// The raised white button. Its shadow deepens under the pointer.
@@ -120,13 +125,12 @@ pub fn tick() -> El {
 
 /// A sidebar row: a name, a leader and a count.
 pub fn nav_row(key: String, name: &str, count: String, here: bool, p: &Palette) -> El {
-    let mut e = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
-        .child(label(name, p).truncate())
+    let e = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL)
+        .child(self::name(name, p).truncate())
         .child(leader(p))
         .child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label));
-    if here {
-        e = e.child(tick());
-    }
+    // The open row is raised, as the chosen segment of a track is.
+    let e = if here { theme::raised(false).into_iter().fold(e.fill(p.segment), El::box_shadow).child(tick()) } else { e.hover_fill(p.hover()) };
     e.focusable(true).focus_ring(2.0, -2.0, p.ink)
 }
 
@@ -220,16 +224,16 @@ pub fn bar_item(key: &'static str, title: &str) -> El {
 /// A sheet over the window for a question that needs an answer.
 pub fn sheet(key: &'static str, width: f32, body: El) -> El {
     let p = Palette::day();
-    dialog(col().key(key).w(width).padding(24.0).gap(20.0).radius(10.0).fill(p.wall).child(body), |s: &mut App| s.sheet = None)
+    dialog(col().key(key).w(width).padding(28.0).gap(20.0).radius(RADIUS_SHEET).fill(p.wall).child(body), |s: &mut App| s.sheet = None)
 }
 
 /// A card in the middle of the dimmed window. A press outside it dismisses it.
 pub fn dialog(card: El, dismiss: fn(&mut App)) -> El {
-    let card = theme::floating().into_iter().fold(card, El::box_shadow)
+    let card = theme::sheet().into_iter().fold(card.continuous_corners(), El::box_shadow)
         .transition(Transition::scale(0.97).combined(Transition::opacity()))
         .transition_motion(Curve::tween(0.15, Easing::EASE_OUT), Curve::tween(0.12, Easing::EASE_OUT))
         .modal(true, dismiss);
-    col().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(24.0).center().fill(rune::oklcha(0.0, 0.0, 0.0, 0.18)).child(card)
+    col().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(24.0).center().fill(theme::scrim()).child(card)
 }
 
 /// One line of a dialog: an italic name, then its field.

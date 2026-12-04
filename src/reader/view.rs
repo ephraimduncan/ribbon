@@ -7,11 +7,11 @@ use crate::book::html::Align as Side;
 use crate::library::Library;
 use crate::library::db::{Highlight, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
-use crate::theme::{self, Palette, RADIUS_CONTROL, face, family, old_style, tabular, tracked};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, old_style, small_caps, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
-use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -143,7 +143,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
             }
         }));
     let title = row().gap(8.0).center_y()
-        .child(text(&r.row.title).font(face(13.0, 600.0, 16.0)).color(p.ink))
+        .child(text(&r.row.title).font(face(13.0, 500.0, 16.0)).color(p.ink))
         .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label));
     row().key("toolbar").absolute(0.0, 0.0).w_full().h(BAR_HEIGHT).pl(20.0).pr(12.0).center_y().fill(p.wall).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).window_drag()
         .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back))
@@ -152,7 +152,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
 }
 
 fn running_head(s: impl Into<String>, p: &Palette) -> El {
-    text(s).font(tracked(face(11.0, 500.0, 16.0), 0.08)).text_case(TextCase::Uppercase).color(p.label)
+    text(s).font(small_caps(tracked(face(14.0, 400.0, 16.0), 0.06))).color(p.label)
 }
 
 fn paged(r: &Reader, p: &Palette) -> El {
@@ -679,7 +679,7 @@ fn side_row(key: String, number: Option<String>, name: &str, page: Option<usize>
     let figures = tabular(face(12.0, 400.0, 16.0));
     let mut line = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
         .children(number.map(|number| text(number).font(figures).color(p.label).w(18.0)))
-        .child(ui::label(name.replace('\n', " "), p).shrink().truncate())
+        .child(ui::name(name.replace('\n', " "), p).shrink().truncate())
         .child(ui::leader(p))
         .child(text(page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label));
     if here {
@@ -901,7 +901,7 @@ fn appearance(r: &Reader, p: &Palette) -> El {
             r.auto = layouts[i] == Layout::AutoScroll;
         })))
         .child(setting("Justify and hyphenate", switch));
-    let panel = col().key("appearance").pin(None, Some(60.0), Some(12.0), None).w(356.0).padding(20.0).gap(20.0).radius(10.0).fill(p.panel)
+    let panel = col().key("appearance").pin(None, Some(60.0), Some(12.0), None).w(356.0).padding(20.0).gap(20.0).radius(RADIUS_SHEET).continuous_corners().fill(p.panel)
         .child(swatches).child(faces).child(size).child(settings)
         .on_escape(|s: &mut App, _| {
             if let Some(r) = &mut s.reader {

@@ -11,7 +11,8 @@ pub use stats::Pace;
 use crate::library::db::BookRow;
 use crate::state::{App, Screen};
 use crate::theme::{self, Palette, RADIUS_COVER, face, italic};
-use rune::{Cx, El, SurfaceFit, Tx, col, el, text};
+use rune::{Curve, Cx, Easing, El, SurfaceFit, Tx, col, el, text};
+use std::f32::consts::FRAC_PI_2;
 use std::path::PathBuf;
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -39,15 +40,21 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 /// A book's cover at a size, or the designed stand-in when the file has none.
 pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
     let p = Palette::day();
+    let layer = || el().absolute(0.0, 0.0).size(w, h).radius(RADIUS_COVER);
     let mut frame = el().size(w, h).radius(RADIUS_COVER);
     if lifted {
-        frame = theme::cover_shadow().into_iter().fold(frame, El::box_shadow);
+        // The deeper shadow is a layer of its own under the picture, so that it can fade in.
+        let near = theme::cover_shadow(true).into_iter().fold(layer(), El::box_shadow).group_opacity(0.0, 1.0);
+        let ease = Curve::tween(0.15, Easing::EASE_OUT);
+        frame = theme::cover_shadow(false).into_iter().fold(frame, El::box_shadow).hover_group().hover_motion(ease, ease).child(near);
     }
-    let edge = el().absolute(0.0, 0.0).size(w, h).radius(RADIUS_COVER).box_shadow(theme::cover_edge());
-    let Some(pixels) = s.cover(book) else {
-        return frame.fill(p.plinth).child(stand_in(&book.title, &book.author, w, h)).child(edge);
+    let face = match s.cover(book) {
+        Some(pixels) => el().size(w, h).pixels_fit(&pixels, SurfaceFit::Fill).clip_rounded(RADIUS_COVER),
+        None => stand_in(&book.title, &book.author, w, h).fill(p.plinth).radius(RADIUS_COVER),
     };
-    frame.child(el().size(w, h).pixels_fit(&pixels, SurfaceFit::Fill).clip_rounded(RADIUS_COVER)).child(edge)
+    // A thumbnail in a list is too small for a hinge.
+    let hinge = (w >= 90.0).then(|| el().absolute(0.0, 0.0).size((w * 0.05).round(), h).corners([RADIUS_COVER, 0.0, 0.0, RADIUS_COVER]).linear_gradient(FRAC_PI_2, theme::spine()));
+    frame.child(face).children(hinge).child(layer().box_shadow(theme::cover_edge()))
 }
 
 /// The cover of a book that has none: its title at the top and its author at the foot.
