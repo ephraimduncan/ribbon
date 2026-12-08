@@ -52,7 +52,8 @@ pub fn survey(folder: &Path, dump: Option<&str>) {
         if dump.is_some_and(|text| name.contains(text)) {
             for (chapter, block) in book.chapters.iter().enumerate().flat_map(|(i, c)| c.blocks.iter().map(move |b| (i, b))) {
                 let marks: String = block.marks.iter().map(|m| format!(" {}{}{}..{}", if m.bold { "b" } else { "" }, if m.italic { "i" } else { "" }, m.range.start, m.range.end)).collect();
-                println!("  {chapter} {:?} {:?}{}{}{marks} | {}", block.kind, block.align, if block.small { " small" } else { "" }, if block.paragraph { " p" } else { "" }, block.text.chars().take(150).collect::<String>().replace('\n', "⏎"));
+                let marker = if block.marker > 0 { format!(" m{}", block.marker) } else { String::new() };
+                println!("  {chapter} {:?} {:?}{}{}{marker}{marks} | {}", block.kind, block.align, if block.small { " small" } else { "" }, if block.paragraph { " p" } else { "" }, block.text.chars().take(150).collect::<String>().replace('\n', "⏎"));
             }
         }
     }

@@ -461,16 +461,21 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
         Shape::Opening { label, title, italic, hang } => {
+            let placed = |words: El| match laid.align {
+                Side::Center => words.align(Align::Center),
+                Side::End => words.align(Align::End),
+                Side::Start => words,
+            };
             let mut head = col().key(key).w(width).h(laid.height);
             if !label.is_empty() {
-                head = head.child(running_head(label, p).h(LABEL_LINE).mb(LABEL_GAP));
+                head = head.child(placed(running_head(label, p).w_full()).h(LABEL_LINE).mb(LABEL_GAP));
             }
             let italic = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
             let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap();
             if *hang > 0.0 {
                 words = words.pl(*hang).text_indent(-*hang);
             }
-            head.child(words)
+            head.child(placed(words))
         }
         Shape::Heading | Shape::Text { .. } => {
             let heading = laid.shape == Shape::Heading;

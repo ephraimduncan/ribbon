@@ -739,7 +739,7 @@ impl Parsed {
         let mut dedication = None;
         for (i, (block, raw)) in self.blocks.iter_mut().zip(&self.raw).enumerate().filter(|(_, (_, raw))| !raw.tagged) {
             let size = raw.size / body;
-            let short = block.text.chars().count() <= 120;
+            let short = block.text.chars().count() <= 120 && !ruled(&block.text);
             // A dedication or an epigraph is set larger and in italics, and it is not a heading.
             // A heading in italics is in the middle of the page, but a dedication can end with
             // such a line.
@@ -748,17 +748,33 @@ impl Parsed {
             if dedicated {
                 dedication = Some(i + 1);
             }
+            let inset = |raw: &Raw| raw.inset - usual.inset >= 0.8;
+            // A passage that stands in from the edge can have a title, which stands in with it.
+            let titles = inset(raw) && self.raw.get(i + 1).is_some_and(|next| !next.tagged && inset(next));
             if short && size >= 1.3 {
                 block.kind = Kind::Heading(2);
-            } else if short && size >= 1.1 && !dedicated {
+            } else if short && size >= 1.1 && !dedicated && !titles {
                 block.kind = Kind::Heading(3);
-            } else if raw.inset - usual.inset >= 0.8 {
+            } else if inset(raw) {
                 block.kind = Kind::Quote;
             } else if raw.bold_line && block.kind == Kind::Para {
                 // A verse in bold is short too, but it stands in from the edge or in a quotation.
                 block.kind = Kind::Heading(3);
             }
             block.small = raw.size / usual.size <= 0.9;
+        }
+        // Such a rule under a heading is a part of the heading, and not a line of text.
+        for i in 1..self.blocks.len() {
+            if matches!(self.blocks[i - 1].kind, Kind::Heading(_)) && ruled(&self.blocks[i].text) {
+                self.blocks[i] = Block { kind: Kind::Break, ..Block::default() };
+            }
+        }
+        // Quotations in sequence that each start with a number or a letter are a list.
+        let numbers: Vec<usize> = self.blocks.iter().map(|block| if block.kind == Kind::Quote && block.marker == 0 { own_marker(&block.text).unwrap_or(0) } else { 0 }).collect();
+        for (i, block) in self.blocks.iter_mut().enumerate().filter(|(i, _)| numbers[*i] > 0) {
+            if (i > 0 && numbers[i - 1] > 0) || numbers.get(i + 1).is_some_and(|next| *next > 0) {
+                block.marker = numbers[i];
+            }
         }
     }
 }
@@ -1261,7 +1277,7 @@ impl<'a> Builder<'a, '_> {
         }
         // A paragraph with a hanging indent that starts with a number is an item of a list too.
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
-        let marker = if numbered { own_marker(&text).unwrap_or(0) } else { marked };
+        let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
         let unindented = style.indent.is_some_and(|indent| indent.abs() <= 0.2);
         self.place(self.start, Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
     }
@@ -1304,6 +1320,21 @@ fn own_marker(text: &str) -> Option<usize> {
     let roman = inner.len() <= 4 && inner.bytes().all(|b| matches!(b.to_ascii_lowercase(), b'i' | b'v' | b'x'));
     let letter = inner.len() == 1 && inner.bytes().all(|b| b.is_ascii_alphabetic());
     (!inner.is_empty() && (digits || roman || letter)).then_some(word.len() + 1)
+}
+
+/// The text is only underscores or dashes: a rule that a file draws with text.
+fn ruled(text: &str) -> bool {
+    text.chars().count() >= 3 && text.chars().all(|c| matches!(c, '_' | '-' | '–' | '—' | '─' | '━' | '='))
+}
+
+/// How many bytes at the start of a paragraph are a bullet that the text gives itself, with
+/// the space after it.
+fn own_bullet(text: &str) -> usize {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(bullet @ ('•' | '◦' | '▪' | '■' | '●' | '○' | '‣')), Some(' ')) => bullet.len_utf8() + 1,
+        _ => 0,
+    }
 }
 
 /// Where the space is missing in "12.See the paper": after the number that starts a note.
@@ -1461,6 +1492,16 @@ mod tests {
         assert_eq!(seen, [(false, false, 0, false), (true, false, 0, false), (true, false, 0, false), (true, false, 0, false), (false, true, 0, false), (false, true, 4, false), (false, false, 0, true)]);
         assert_eq!((p.blocks[6].text.as_str(), &p.blocks[6].links[0].range), ("12. A note", &(0..3)));
         assert_eq!(p.blocks[7].text, "H₂O is water");
+    }
+
+    #[test]
+    fn rules_lists_and_titled_passages_come_from_plain_text() {
+        let styles = Styles::parse("p { text-indent: 1em } blockquote { margin: 0 0 0 2em } .big { font-size: 1.25em } .head { font-size: 1.5em }");
+        let body = "<p>A paragraph of ordinary text, which is long enough to be the usual text of the book.</p>";
+        let page = format!("<p class=\"head\">Notes</p><p class=\"head\">_____</p>{body}<blockquote><span class=\"big\"><b>THINK ABOUT THIS</b></span></blockquote><blockquote>A) One part</blockquote><blockquote>B) Two parts</blockquote>{body}<p>• A point</p><p>-----</p>");
+        let p = blocks_with(&page, &styles, |name| name);
+        let seen: Vec<_> = p.blocks.iter().map(|b| (b.kind, b.marker)).collect();
+        assert_eq!(seen, [(Kind::Heading(2), 0), (Kind::Break, 0), (Kind::Para, 0), (Kind::Quote, 0), (Kind::Quote, 3), (Kind::Quote, 3), (Kind::Para, 0), (Kind::Para, 4), (Kind::Para, 0)]);
     }
 
     #[test]
