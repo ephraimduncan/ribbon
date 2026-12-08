@@ -4,6 +4,7 @@ pub mod flow;
 pub mod lines;
 pub mod view;
 
+use crate::bible::{self, Bible};
 use crate::book::{Book, Kind, roman};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
@@ -160,6 +161,8 @@ pub const BODY_TOP: f32 = 40.0;
 pub const FOOT: f32 = 90.0;
 pub const PAGE_GAP: f32 = 96.0;
 pub const SIDE: f32 = 320.0;
+/// The least width that the panels leave to the book.
+const BOOK_LEAST: f32 = 360.0;
 /// Where the scroll layout's first line sits under the toolbar's band.
 pub const SCROLL_TOP: f32 = 60.0;
 
@@ -172,6 +175,7 @@ pub struct Reader {
     pub bar: Bar,
     pub panel: Option<Panel>,
     pub appearance: bool,
+    pub bible: Bible,
     pub highlights: Vec<Highlight>,
     /// The colour and the stroke of the next highlight: those of the last one made.
     pub pen: Pen,
@@ -301,6 +305,7 @@ impl Reader {
             words: total_words,
             moved: Cell::new((crate::state::now(), row.progress)),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
+            bible: Bible::new(&lib.db),
             flow: RefCell::new(Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 0.0, tallest: 720.0 }, &book)),
             row,
             book,
@@ -355,12 +360,35 @@ impl Reader {
         }
     }
 
+    /// The width of the window less the side panel.
+    fn room(&self) -> f32 {
+        self.window.get().0 - if self.panel.is_some() { SIDE } else { 0.0 }
+    }
+
+    /// The width that the Bible takes from the book: nothing while it is shut.
+    pub fn bible_width(&self) -> f32 {
+        if !self.bible.open {
+            return 0.0;
+        }
+        self.bible.width.clamp(bible::NARROWEST, (self.room() - BOOK_LEAST).max(bible::NARROWEST)).round()
+    }
+
+    fn margin_in(&self, room: f32) -> f32 {
+        (room * self.look.margin()).round().max(32.0)
+    }
+
+    /// The margin of the page with no Bible beside it. The line over the scroll layout keeps
+    /// this margin, so that it stays in place when the Bible opens.
+    pub fn still_margin(&self) -> f32 {
+        self.margin_in(self.room())
+    }
+
     pub fn spread(&self) -> Spread {
-        let (width, height) = self.window.get();
-        let room = width - if self.panel.is_some() { SIDE } else { 0.0 };
+        let height = self.window.get().1;
+        let room = self.room() - self.bible_width();
         let line = self.look.line();
         let lines = ((height - HEAD - BODY_TOP - FOOT) / line).floor().max(4.0);
-        let margin = (room * self.look.margin()).round().max(32.0);
+        let margin = self.margin_in(room);
         // Two pages side by side need room for two columns a person can read.
         let two = self.look.pages() && (room - 2.0 * margin - PAGE_GAP) / 2.0 >= 380.0;
         let (pages, gap) = if two { (2, PAGE_GAP) } else { (1, 0.0) };
@@ -515,6 +543,18 @@ impl Reader {
         self.jump = Some(self.place);
         self.picked = None;
         self.marked = None;
+    }
+
+    /// How far under the top of the scroll a block of the open chapter is, as near as the
+    /// layout tells: the first block on screen can be part of the way off it.
+    pub fn depth_of(&self, place: Place) -> f32 {
+        let height = self.window.get().1 - BAR_HEIGHT;
+        if place.chapter != self.place.chapter {
+            return (height * 0.4).round();
+        }
+        let column = self.column(place.chapter);
+        let under = column.tops.get(place.block).zip(column.tops.get(self.place.block)).map_or(0.0, |(at, top)| at - top);
+        under.clamp(SCROLL_TOP, (height * 0.6).round())
     }
 
     /// The row of the scroll layout that holds a block.

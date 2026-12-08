@@ -63,12 +63,14 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let paged = r.look.pages();
     match &event.key {
         Key::Escape if r.zoomed.take().is_some() => {}
-        Key::Escape if r.note.take().is_some() || r.picked.take().is_some() || r.marked.take().is_some() => tx.clear_text_selection(),
+        Key::Escape if r.note.take().is_some() || r.picked.take().is_some() || r.marked.take().is_some() || r.bible.picked.take().is_some() => tx.clear_text_selection(),
+        Key::Escape if r.bible.index.take().is_some() => {}
         Key::Escape if r.appearance => r.appearance = false,
         Key::Escape if r.panel.is_some() => {
             r.panel = None;
             r.retype();
         }
+        Key::Escape if r.bible.open => crate::bible::view::toggle(s, tx),
         Key::Escape if r.zen => view::toggle_zen(s, tx),
         Key::Escape => view::close(s, tx),
         Key::Command('z') => {

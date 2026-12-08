@@ -165,9 +165,20 @@ pub fn back_arrow(color: Color) -> El {
     canvas(Shape::new().view_box(16.0, 16.0).stroke_path(path, 1.4, LineCap::Round, color)).size(16.0, 16.0)
 }
 
+pub fn forward_arrow(color: Color) -> El {
+    static PATH: OnceLock<Path> = OnceLock::new();
+    let path = cached_path(&PATH, "M6.5 3.5L11 8l-4.5 4.5");
+    canvas(Shape::new().view_box(16.0, 16.0).stroke_path(path, 1.4, LineCap::Round, color)).size(16.0, 16.0)
+}
+
+pub fn cross(color: Color) -> El {
+    static PATH: OnceLock<Path> = OnceLock::new();
+    let path = cached_path(&PATH, "M4 4l6 6M10 4l-6 6");
+    canvas(Shape::new().view_box(14.0, 14.0).stroke_path(path, 1.4, LineCap::Round, color)).size(14.0, 14.0)
+}
+
 /// The search field: a magnifying glass, the text, and a cross to clear it once there is text.
 pub fn search_field(key: &'static str, edit: &TextEdit, hint: &'static str, width: f32, bind: fn(&mut App) -> &mut TextEdit) -> El {
-    static CROSS: OnceLock<Path> = OnceLock::new();
     let p = Palette::day();
     let input = text_input(edit, face(13.0, 400.0, 16.0)).key(format!("{key}-input")).label(hint).placeholder(hint, p.label).color(p.ink)
         .grow(1.0).min_w(0.0).single_line().on_edit(bind);
@@ -177,8 +188,7 @@ pub fn search_field(key: &'static str, edit: &TextEdit, hint: &'static str, widt
         .child(input)
         .child(search_icon(p.label).absolute(10.0, 8.0));
     if !edit.text.is_empty() {
-        let cross = canvas(Shape::new().view_box(14.0, 14.0).stroke_path(cached_path(&CROSS, "M4 4l6 6M10 4l-6 6"), 1.4, LineCap::Round, p.label)).size(14.0, 14.0);
-        field = field.child(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross).on_press(move |s: &mut App| *bind(s) = TextEdit::new("")));
+        field = field.child(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross(p.label)).on_press(move |s: &mut App| *bind(s) = TextEdit::new("")));
     }
     field
 }
