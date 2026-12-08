@@ -168,7 +168,8 @@ pub fn numbers_a_part(line: &str) -> bool {
     const PARTS: [&str; 10] = ["chapter", "part", "book", "volume", "section", "act", "scene", "canto", "letter", "appendix"];
     const ALONE: [&str; 7] = ["prologue", "epilogue", "introduction", "preface", "foreword", "afterword", "interlude"];
     const SPELLED: [&str; 20] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
-    let line = line.trim().trim_end_matches(['.', ':']).to_lowercase();
+    // "— One —" and "Chapter 1." have marks around them.
+    let line = line.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     let number = |word: &str| word.parse::<u32>().is_ok() || roman(word).is_some() || SPELLED.contains(&word);
     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
         [word] => number(word) || ALONE.contains(word),
@@ -283,6 +284,7 @@ mod tests {
         assert_eq!(label_of("IV.\nThe Nellie"), ("IV.", "The Nellie"));
         assert_eq!(label_of("PART ONE\nThe Sea"), ("PART ONE", "The Sea"));
         assert_eq!(label_of("Prologue\nThe Boy"), ("Prologue", "The Boy"));
+        assert_eq!(label_of("— ONE —\nThe Basics"), ("— ONE —", "The Basics"));
         assert_eq!(label_of("Ten Tales\nof Strategy"), ("", "Ten Tales\nof Strategy"));
         assert_eq!(label_of("10 Rules\nfor Life"), ("", "10 Rules\nfor Life"));
         assert_eq!(label_of("Avinash K. Dixit\nBarry J. Nalebuff"), ("", "Avinash K. Dixit\nBarry J. Nalebuff"));

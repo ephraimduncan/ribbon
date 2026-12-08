@@ -571,12 +571,15 @@ impl Flow {
             [label, title, ..] => matches!(label.kind, Kind::Heading(1..=5)) && matches!(title.kind, Kind::Heading(_)) && !label.text.contains('\n') && (numbers_a_part(&label.text) || !numbers_a_part(&title.text)),
             _ => false,
         };
+        // A title page or a dedication has its text in the middle, and its headings stay there.
+        let mut text = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
+        let middle = text.peek().is_some() && text.all(|block| block.align == Align::Center);
         let mut out: Vec<Laid> = Vec::with_capacity(blocks.len());
         for (i, block) in blocks.iter().enumerate() {
             // A paragraph that follows another is indented; one that opens a chapter or a scene is not.
             let after_text = out.last().is_some_and(|l| matches!(l.shape, Shape::Text { .. }));
             let opens = out.iter().rposition(|l| l.height > 0.0).is_some_and(|last| matches!(out[last].shape, Shape::Opening { .. }));
-            let laid = match block.kind {
+            let mut laid = match block.kind {
                 Kind::Heading(_) if i == 0 && joined => self.opening(&block.text, &blocks[1].text, &blocks[1]),
                 Kind::Heading(_) if i == 1 && joined => Laid::bare(Shape::Gap, 0.0),
                 Kind::Heading(1..=5) if i == 0 => {
@@ -584,6 +587,8 @@ impl Flow {
                     self.opening(label, title, block)
                 }
                 Kind::Heading(_) => self.text(block, Shape::Heading, 0.0, 0, hangs[i]),
+                // A rule under a heading is a part of the heading.
+                Kind::Break if i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) => Laid::bare(Shape::Gap, 0.0),
                 Kind::Break => Laid::bare(Shape::Gap, self.ty.line),
                 Kind::Image => {
                     let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
@@ -591,7 +596,9 @@ impl Flow {
                 }
                 Kind::Quote => self.text(block, Shape::Text { quote: true }, 0.0, 0, hangs[i]),
                 Kind::Para => {
-                    let indent = if self.indented && after_text && block.align == Align::Start && !block.spaced && !block.unindented { self.ty.indent() } else { 0.0 };
+                    // An entry under a part in a list of contents stands in as the entries after it do.
+                    let entry = i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) && linked(&blocks[i - 1]) && linked(block);
+                    let indent = if self.indented && (after_text || entry) && block.align == Align::Start && !block.spaced && !block.unindented { self.ty.indent() } else { 0.0 };
                     // A novel opens a chapter in small capitals; a book of headed points does not.
                     let novel = self.indented && block.marks.is_empty() && block.marker == 0 && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
                     // A line of three words is not where the text starts.
@@ -599,6 +606,9 @@ impl Flow {
                     self.text(block, Shape::Text { quote: false }, indent, caps, hangs[i])
                 }
             };
+            if middle && matches!(block.kind, Kind::Heading(_)) {
+                laid.align = block.align;
+            }
             out.push(laid);
         }
         // Where paragraphs follow each other with no space, a quotation with its source and a
@@ -785,6 +795,11 @@ pub fn labels_next(book: &Book, chapter: usize) -> bool {
     let alone = |chapter: &Chapter| matches!(chapter.blocks.as_slice(), [only] if heading(only) && numbers_a_part(&only.text));
     let (Some(this), Some(next)) = (book.chapters.get(chapter), book.chapters.get(chapter + 1)) else { return false };
     alone(this) && !alone(next) && next.blocks.first().is_some_and(heading)
+}
+
+/// The whole block is one link, as an entry in a list of contents is.
+fn linked(block: &Block) -> bool {
+    block.links.first().is_some_and(|link| link.range.start == 0) && block.links.last().is_some_and(|link| link.range.end == block.text.len())
 }
 
 /// How much of a chapter's first paragraph is set in small capitals: its first three words.
