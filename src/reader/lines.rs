@@ -28,6 +28,9 @@ pub struct Line {
 pub struct Breaker<'a> {
     pub width: f32,
     pub indent: f32,
+    /// Bytes at the start of the text that are in no line: the marker of a list item, which
+    /// stands beside its first line.
+    pub skip: usize,
     /// The width of a piece of text set in a face.
     pub measure: &'a mut dyn FnMut(&str, Face) -> f32,
     /// Appends byte offsets inside a word where it may be split with a hyphen.
@@ -102,10 +105,10 @@ impl Breaker<'_> {
         let mut raw_cuts: Vec<usize> = Vec::new();
         let mut face_cursor = 0usize;
 
-        let mut start = 0;
+        let mut start = self.skip;
         // Width of the line so far, and where its last word ends.
-        let (mut used, mut end) = (0.0, 0);
-        let mut at = 0;
+        let (mut used, mut end) = (0.0, start);
+        let mut at = start;
         let bytes = text.as_bytes();
         while at < bytes.len() {
             let mut stop = at;
@@ -267,7 +270,7 @@ mod tests {
             }
         };
         let faces = faces(text, &[], 0);
-        let mut breaker = Breaker { width, indent, measure: &mut measure, hyphenate: &mut hyphenate };
+        let mut breaker = Breaker { width, indent, skip: 0, measure: &mut measure, hyphenate: &mut hyphenate };
         breaker.lines(text, &faces).into_iter().map(|l| format!("{}{}", &text[l.range], if l.hyphen { "-" } else { "" })).collect()
     }
 

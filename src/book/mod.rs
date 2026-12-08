@@ -153,6 +153,47 @@ impl ImageStore {
     }
 }
 
+/// The line of a heading that numbers its part of the book, and the name under it:
+/// "Chapter 12" and "Biographical". A heading whose lines are all its name has no such line.
+pub fn label_of(heading: &str) -> (&str, &str) {
+    match heading.split_once('\n') {
+        Some((first, name)) if numbers_a_part(first) => (first, name),
+        _ => ("", heading),
+    }
+}
+
+/// "Chapter 12", "Part One", "IV" or "Prologue": a line that says which part of the book
+/// starts, and not what the part is called.
+pub fn numbers_a_part(line: &str) -> bool {
+    const PARTS: [&str; 10] = ["chapter", "part", "book", "volume", "section", "act", "scene", "canto", "letter", "appendix"];
+    const ALONE: [&str; 7] = ["prologue", "epilogue", "introduction", "preface", "foreword", "afterword", "interlude"];
+    const SPELLED: [&str; 20] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+    let line = line.trim().trim_end_matches(['.', ':']).to_lowercase();
+    let number = |word: &str| word.parse::<u32>().is_ok() || roman(word).is_some() || SPELLED.contains(&word);
+    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [word] => number(word) || ALONE.contains(word),
+        [part, word] => PARTS.contains(part) && (number(word) || word.len() == 1),
+        _ => false,
+    }
+}
+
+pub fn roman(word: &str) -> Option<u32> {
+    if word.is_empty() || word.len() > 9 {
+        return None;
+    }
+    let value = |c: char| match c.to_ascii_uppercase() {
+        'I' => Some(1),
+        'V' => Some(5),
+        'X' => Some(10),
+        'L' => Some(50),
+        'C' => Some(100),
+        _ => None,
+    };
+    let digits: Option<Vec<u32>> = word.chars().map(value).collect();
+    let digits = digits?;
+    Some(digits.iter().enumerate().map(|(i, d)| if digits.get(i + 1).is_some_and(|next| next > d) { -(*d as i32) } else { *d as i32 }).sum::<i32>() as u32)
+}
+
 pub fn format_of(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     EXTENSIONS.into_iter().find(|e| *e == ext)
@@ -213,7 +254,11 @@ impl Book {
                 if let Kind::Heading(level) = b.kind
                     && level <= 2
                 {
-                    toc.push(TocEntry { title: b.text.replace('\n', ": "), chapter, block, depth: 0 });
+                    let title = match label_of(&b.text) {
+                        ("", name) => name.replace('\n', " "),
+                        (label, name) => format!("{label}: {}", name.replace('\n', " ")),
+                    };
+                    toc.push(TocEntry { title, chapter, block, depth: 0 });
                 }
             }
             if toc.len() == before && !c.title.is_empty() {
@@ -225,5 +270,22 @@ impl Book {
 
     pub fn words(&self) -> usize {
         self.chapters.iter().flat_map(|c| &c.blocks).map(|b| b.text.split_whitespace().count()).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_heading_splits_at_the_line_that_numbers_it() {
+        assert_eq!(label_of("Chapter 12\nBiographical"), ("Chapter 12", "Biographical"));
+        assert_eq!(label_of("IV.\nThe Nellie"), ("IV.", "The Nellie"));
+        assert_eq!(label_of("PART ONE\nThe Sea"), ("PART ONE", "The Sea"));
+        assert_eq!(label_of("Prologue\nThe Boy"), ("Prologue", "The Boy"));
+        assert_eq!(label_of("Ten Tales\nof Strategy"), ("", "Ten Tales\nof Strategy"));
+        assert_eq!(label_of("10 Rules\nfor Life"), ("", "10 Rules\nfor Life"));
+        assert_eq!(label_of("Avinash K. Dixit\nBarry J. Nalebuff"), ("", "Avinash K. Dixit\nBarry J. Nalebuff"));
+        assert_eq!(label_of("Loomings"), ("", "Loomings"));
     }
 }

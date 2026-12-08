@@ -4,7 +4,7 @@ pub mod flow;
 pub mod lines;
 pub mod view;
 
-use crate::book::{Book, Kind};
+use crate::book::{Book, Kind, roman};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
 use crate::theme::Palette;
@@ -857,23 +857,6 @@ pub fn numbered(title: &str) -> (Option<u32>, String) {
         Some(n) if named => (Some(n), tail.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string()),
         _ => (None, title.to_string()),
     }
-}
-
-fn roman(word: &str) -> Option<u32> {
-    if word.is_empty() || word.len() > 9 {
-        return None;
-    }
-    let value = |c: char| match c.to_ascii_uppercase() {
-        'I' => Some(1),
-        'V' => Some(5),
-        'X' => Some(10),
-        'L' => Some(50),
-        'C' => Some(100),
-        _ => None,
-    };
-    let digits: Option<Vec<u32>> = word.chars().map(value).collect();
-    let digits = digits?;
-    Some(digits.iter().enumerate().map(|(i, d)| if digits.get(i + 1).is_some_and(|next| next > d) { -(*d as i32) } else { *d as i32 }).sum::<i32>() as u32)
 }
 
 #[cfg(test)]

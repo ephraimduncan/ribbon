@@ -4,7 +4,7 @@
 
 use super::lines::{Breaker, Face, Line, faces};
 use crate::book::html::Align;
-use crate::book::{Block, Book, Kind};
+use crate::book::{Block, Book, Chapter, Kind, Mark, label_of, numbers_a_part};
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use rune::text::{Run, TextSystem};
 use rune::{Family, TextStyle};
@@ -59,6 +59,11 @@ impl Type {
         self.size * 1.5
     }
 
+    /// The room between the bullet or the number of a list item and its text.
+    pub fn marker_gap(&self) -> f32 {
+        (self.size * 0.4).round()
+    }
+
     /// A chapter's title, and the room one line of it takes: 44 on 48 beside 18.
     pub fn title(&self) -> TextStyle {
         let size = (self.size * 44.0 / 18.0).round();
@@ -81,8 +86,10 @@ pub const TITLE_FOOT: f32 = 38.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    /// The head of a chapter: a small label over a large title.
-    Opening { label: String, title: String },
+    /// The head of a chapter: a small label over a large title. One of the two can be empty.
+    /// `italic` is the parts of the title that the book sets in italics, and `hang` is how
+    /// far the lines after the first stand in.
+    Opening { label: String, title: String, italic: Vec<Range<usize>>, hang: f32 },
     /// A heading inside a chapter, with one empty line over it.
     Heading,
     Text { quote: bool },
@@ -105,8 +112,20 @@ pub struct Laid {
     anchors: Vec<(usize, usize)>,
     /// Where each line starts in the book's text.
     pub lines: Vec<usize>,
+    /// How far the first line stands in from the others. It stands out to the left of them
+    /// where this is less than 0.
     pub indent: f32,
+    /// The bullet or the number of a list item. It stands at the left of the first line, in
+    /// the room that `hang` gives it, and is not in `display`.
+    pub marker: String,
+    /// Where a press on the marker leads, as a link in `links` does.
+    pub marker_link: Option<String>,
+    /// How far the lines stand in from the left: those of a list item, and those under the
+    /// first line of a hanging indent.
+    pub hang: f32,
     pub height: f32,
+    /// How much of the height is empty room under the last line.
+    pub air: f32,
     pub align: Align,
     /// Set in the caption's smaller type.
     pub small: bool,
@@ -118,7 +137,7 @@ pub struct Laid {
 impl Laid {
     /// A block with no text of its own.
     fn bare(shape: Shape, height: f32) -> Laid {
-        Laid { shape, display: String::new(), spans: Vec::new(), hyphens: Vec::new(), anchors: vec![(0, 0)], lines: vec![0], indent: 0.0, height, align: Align::Start, small: false, links: Vec::new() }
+        Laid { shape, display: String::new(), spans: Vec::new(), hyphens: Vec::new(), anchors: vec![(0, 0)], lines: vec![0], indent: 0.0, marker: String::new(), marker_link: None, hang: 0.0, height, air: 0.0, align: Align::Start, small: false, links: Vec::new() }
     }
 
     pub fn display_at(&self, source: usize) -> usize {
@@ -447,7 +466,13 @@ impl Flow {
         if let Some(column) = self.laid(chapter) {
             return column;
         }
-        let blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(&c.blocks, size)).unwrap_or_default();
+        let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(&c.blocks, size)).unwrap_or_default();
+        // A scroll shows such a label over the title it belongs to. Pages keep the page that
+        // the book gives it.
+        if self.ty.page == 0.0 && labels_next(book, chapter) {
+            let label = &book.chapters[chapter].blocks[0];
+            blocks[0] = self.opening(&label.text, "", label);
+        }
         let mut tops = Vec::with_capacity(blocks.len());
         let mut height: f32 = 0.0;
         let page = self.ty.page;
@@ -539,43 +564,95 @@ impl Flow {
 
     fn lay(&mut self, blocks: &[Block], size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> Vec<Laid> {
         self.prewarm_blocks(blocks);
+        let hangs = self.hangs(blocks);
+        // "Chapter 12" over the chapter's name, in two headings, is one opening. "Notes" over
+        // "Chapter 1" is not: there the second heading starts a part of the chapter.
+        let joined = match blocks {
+            [label, title, ..] => matches!(label.kind, Kind::Heading(1..=5)) && matches!(title.kind, Kind::Heading(_)) && !label.text.contains('\n') && (numbers_a_part(&label.text) || !numbers_a_part(&title.text)),
+            _ => false,
+        };
         let mut out: Vec<Laid> = Vec::with_capacity(blocks.len());
         for (i, block) in blocks.iter().enumerate() {
             // A paragraph that follows another is indented; one that opens a chapter or a scene is not.
             let after_text = out.last().is_some_and(|l| matches!(l.shape, Shape::Text { .. }));
             let opens = out.iter().rposition(|l| l.height > 0.0).is_some_and(|last| matches!(out[last].shape, Shape::Opening { .. }));
-            let heading = |b: &Block| matches!(b.kind, Kind::Heading(_));
             let laid = match block.kind {
-                // "Chapter 12" over the chapter's name, in two headings, is one opening.
-                Kind::Heading(_) if i == 0 && !block.text.contains('\n') && blocks.get(1).is_some_and(heading) => self.opening(&format!("{}\n{}", block.text, blocks[1].text)),
-                Kind::Heading(_) if i == 1 && !blocks[0].text.contains('\n') && heading(&blocks[0]) => Laid::bare(Shape::Gap, 0.0),
-                Kind::Heading(_) if i == 0 => self.opening(&block.text),
-                Kind::Heading(_) => self.text(block, Shape::Heading, 0.0, 0),
+                Kind::Heading(_) if i == 0 && joined => self.opening(&block.text, &blocks[1].text, &blocks[1]),
+                Kind::Heading(_) if i == 1 && joined => Laid::bare(Shape::Gap, 0.0),
+                Kind::Heading(1..=5) if i == 0 => {
+                    let (label, title) = label_of(&block.text);
+                    self.opening(label, title, block)
+                }
+                Kind::Heading(_) => self.text(block, Shape::Heading, 0.0, 0, hangs[i]),
                 Kind::Break => Laid::bare(Shape::Gap, self.ty.line),
                 Kind::Image => {
                     let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
                     self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?))), block.wide, caption)
                 }
-                Kind::Quote => self.text(block, Shape::Text { quote: true }, 0.0, 0),
+                Kind::Quote => self.text(block, Shape::Text { quote: true }, 0.0, 0, hangs[i]),
                 Kind::Para => {
-                    let indent = if self.indented && after_text && block.align == Align::Start { self.ty.indent() } else { 0.0 };
+                    let indent = if self.indented && after_text && block.align == Align::Start && !block.spaced && !block.unindented { self.ty.indent() } else { 0.0 };
                     // A novel opens a chapter in small capitals; a book of headed points does not.
-                    let novel = self.indented && block.marks.is_empty() && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
-                    self.text(block, Shape::Text { quote: false }, indent, if opens && novel { opening_words(&block.text) } else { 0 })
+                    let novel = self.indented && block.marks.is_empty() && block.marker == 0 && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
+                    // A line of three words is not where the text starts.
+                    let caps = Some(opening_words(&block.text)).filter(|caps| opens && novel && *caps < block.text.len()).unwrap_or(0);
+                    self.text(block, Shape::Text { quote: false }, indent, caps, hangs[i])
                 }
             };
             out.push(laid);
         }
-        // Where paragraphs follow each other with no space, a quotation and its source still
-        // stand apart from the text before and after them. Small text has that space already.
+        // Where paragraphs follow each other with no space, a quotation with its source and a
+        // list still stand apart from the text before and after them. Small text has that
+        // space already. Where paragraphs have space after them, the last item of a list has
+        // none of its own.
         let quoted = |i: usize| blocks[i].kind == Kind::Quote || (i > 0 && blocks[i].align == Align::End && blocks[i - 1].kind == Kind::Quote);
+        let apart = |i: usize| quoted(i) || hangs[i] > 0.0;
         for i in 0..blocks.len().saturating_sub(1) {
             let text = |laid: &Laid| matches!(laid.shape, Shape::Text { .. });
-            if self.indented && text(&out[i]) && text(&out[i + 1]) && !out[i].small && quoted(i) != quoted(i + 1) {
+            let ends = if self.indented { apart(i) != apart(i + 1) } else { hangs[i] > 0.0 && hangs[i + 1] == 0.0 && !blocks[i].paragraph };
+            if ends && text(&out[i]) && text(&out[i + 1]) && !out[i].small {
                 out[i].height += self.space();
+                out[i].air += self.space();
+            }
+        }
+        // Where the book sets space over a block, the block before it ends with that space.
+        for i in 1..blocks.len() {
+            let before = matches!(out[i - 1].shape, Shape::Text { .. } | Shape::Heading);
+            let short = self.space() - out[i - 1].air;
+            if blocks[i].spaced && before && matches!(out[i].shape, Shape::Text { .. }) && short > 0.0 {
+                out[i - 1].height += short;
+                out[i - 1].air += short;
             }
         }
         out
+    }
+
+    /// How far each block's lines stand in from the left: a list item's as far as its marker
+    /// asks, and those of a hanging indent as far as the book says. The items of one list
+    /// stand in as far as its widest marker asks, so that their text starts at one place.
+    fn hangs(&self, blocks: &[Block]) -> Vec<f32> {
+        let item = |block: &Block| block.marker > 0 && matches!(block.kind, Kind::Para | Kind::Quote);
+        let epoch = rune::text::font_epoch();
+        let mut hangs: Vec<f32> = CACHE.with_borrow_mut(|cache| {
+            let SharedCache { ts, fonts, .. } = cache;
+            blocks.iter().map(|block| {
+                let ty = if block.small { self.ty.small() } else { self.ty };
+                if !item(block) {
+                    return (block.hang * ty.size).min(ty.column / 3.0);
+                }
+                let metrics = fonts.entry(FaceKey::of(ty.body(), ty.family, epoch)).or_insert_with(|| FontMetrics::new(ts, ty.body()));
+                metrics.measure(ts, block.text[..block.marker].trim_end()) + ty.marker_gap()
+            }).collect()
+        });
+        let mut at = 0;
+        for list in blocks.chunk_by(|a, b| item(a) == item(b)) {
+            let hangs = &mut hangs[at..at + list.len()];
+            if item(&list[0]) {
+                hangs.fill(hangs.iter().copied().fold(0.0, f32::max));
+            }
+            at += list.len();
+        }
+        hangs
     }
 
     /// The space that sets one block apart from the next. Pages keep every block on the grid
@@ -584,17 +661,22 @@ impl Flow {
         if self.ty.page > 0.0 { self.ty.line } else { (self.ty.line * 0.6).round() }
     }
 
-    fn opening(&mut self, text: &str) -> Laid {
-        let (label, title) = match text.split_once('\n') {
-            Some((label, title)) => (label.to_string(), title.replace('\n', " ")),
-            None => (String::new(), text.to_string()),
-        };
-        let style = self.ty.title();
-        let column = self.ty.column;
-        let title_height = CACHE.with_borrow_mut(|cache| cache.ts.layout_rich(&title, &[], style, 1.0, Some(column)).height());
+    /// The head of a chapter. The title is the end of the text of `from`, and keeps the lines,
+    /// the italics and the hanging indent that the book gives it. A label with no title is as
+    /// tall as the label, so that the title in the next block stands under it.
+    fn opening(&mut self, label: &str, title: &str, from: &Block) -> Laid {
+        let (style, column) = (self.ty.title(), self.ty.column);
+        let hang = (from.hang * style.size).min(column / 3.0);
         let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
-        let height = ((label_height + title_height + TITLE_FOOT) / self.ty.line).ceil() * self.ty.line;
-        Laid::bare(Shape::Opening { label, title }, height)
+        let height = if title.is_empty() {
+            label_height
+        } else {
+            let title_height = CACHE.with_borrow_mut(|cache| cache.ts.layout_rich(title, &[], style, 1.0, Some(column - hang)).height());
+            ((label_height + title_height + TITLE_FOOT) / self.ty.line).ceil() * self.ty.line
+        };
+        let start = from.text.len().saturating_sub(title.len());
+        let italic = from.marks.iter().filter(|mark| mark.italic && mark.range.end > start).map(|mark| mark.range.start.max(start) - start..mark.range.end - start).collect();
+        Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
     }
 
     /// A picture with a line of air over it, and one under it unless its caption follows. A
@@ -612,13 +694,24 @@ impl Flow {
         Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + air)
     }
 
-    fn text(&mut self, block: &Block, shape: Shape, indent: f32, caps: usize) -> Laid {
+    /// `hang` is how far the lines stand in from the left. A list item's marker stands in that
+    /// room, and so does the start of the first line of a hanging indent.
+    fn text(&mut self, block: &Block, shape: Shape, indent: f32, caps: usize, hang: f32) -> Laid {
         let heading = shape == Shape::Heading;
         let small = block.small && !heading;
         let grid = self.ty.line;
         let ty = if small { self.ty.small() } else { self.ty };
-        let width = ty.column - if shape == (Shape::Text { quote: true }) { 2.0 * ty.indent() } else { 0.0 };
-        let faces = faces(&block.text, if heading { &[] } else { &block.marks }, caps);
+        let width = ty.column - hang - if shape == (Shape::Text { quote: true }) { 2.0 * ty.indent() } else { 0.0 };
+        let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
+        let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
+        // A heading is in one weight, and keeps the italics of a title in it.
+        let italics: Vec<Mark> = block.marks.iter().filter(|mark| mark.italic && heading).map(|mark| Mark { bold: false, ..mark.clone() }).collect();
+        let faces = faces(&block.text, if heading { &italics } else { &block.marks }, caps);
+        let face = |face: Face| match (heading, face) {
+            (true, Face::Italic) => ty.heading().italic(),
+            (true, _) => ty.heading(),
+            (false, face) => ty.face(face),
+        };
         let epoch = rune::text::font_epoch();
         let do_hyphenate = self.hyphenate && !heading;
         let lines = CACHE.with_borrow_mut(|cache| {
@@ -636,18 +729,18 @@ impl Flow {
                 hyphens.insert(word.to_string(), breaks);
             };
             if faces.len() == 1 && faces[0].1 != Face::Caps {
-                let style = if heading { ty.heading() } else { ty.face(faces[0].1) };
+                let style = face(faces[0].1);
                 let key = FaceKey::of(style, ty.family, epoch);
                 let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
                 let mut measure = |piece: &str, _: Face| -> f32 { metrics.measure(ts, piece) };
-                let mut breaker = Breaker { width: width - 1.0, indent, measure: &mut measure, hyphenate: &mut split };
+                let mut breaker = Breaker { width: width - 1.0, indent, skip, measure: &mut measure, hyphenate: &mut split };
                 return breaker.lines(&block.text, &faces);
             }
-            let mut measure = |piece: &str, face: Face| -> f32 {
-                let style = if heading { ty.heading() } else { ty.face(face) };
+            let mut measure = |piece: &str, of: Face| -> f32 {
+                let style = face(of);
                 let key = FaceKey::of(style, ty.family, epoch);
                 let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
-                if face == Face::Caps {
+                if of == Face::Caps {
                     let upper = piece.to_uppercase();
                     metrics.measure(ts, &upper)
                 } else {
@@ -655,28 +748,43 @@ impl Flow {
                 }
             };
             // Rune fits a line to the column a hair differently, so leave it a point to spare.
-            let mut breaker = Breaker { width: width - 1.0, indent, measure: &mut measure, hyphenate: &mut split };
+            let mut breaker = Breaker { width: width - 1.0, indent, skip, measure: &mut measure, hyphenate: &mut split };
             breaker.lines(&block.text, &faces)
         });
         let mut laid = compose(&block.text, &lines, caps);
-        laid.spans = faces.iter().filter(|(_, face)| *face != Face::Regular).map(|(range, face)| (laid.display_at(range.start)..laid.display_at(range.end), *face)).collect();
-        laid.links = block.links.iter().filter_map(|link| {
+        laid.spans = faces.iter().filter(|(_, face)| *face != Face::Regular).map(|(range, face)| (laid.display_at(range.start)..laid.display_at(range.end), *face)).filter(|(range, _)| !range.is_empty()).collect();
+        laid.marker = block.text[..skip].trim_end().to_string();
+        laid.hang = hang;
+        let links: Vec<(Range<usize>, String)> = block.links.iter().filter_map(|link| {
             let target = match link.to {
                 Some((chapter, block)) => format!("to:{chapter}:{block}"),
                 None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => format!("web:{}", link.href),
                 None => return None,
             };
-            Some((laid.display_at(link.range.start)..laid.display_at(link.range.end), target))
+            Some((link.range.clone(), target))
         }).collect();
+        laid.marker_link = links.iter().find(|(range, _)| range.start < skip).map(|(_, target)| target.clone());
+        laid.links = links.into_iter().map(|(range, target)| (laid.display_at(range.start)..laid.display_at(range.end), target)).filter(|(range, _)| !range.is_empty()).collect();
         laid.indent = indent;
         laid.align = if heading { Align::Start } else { block.align };
         laid.small = small;
         let apart = if !self.indented && block.paragraph && !heading { self.space() } else { 0.0 };
         // A caption's lines are tighter than the text's, so it ends on the text's grid with a line of air.
-        laid.height = if small { (lines.len() as f32 * ty.line / grid).ceil() * grid + grid } else { lines.len() as f32 * ty.line + if heading { ty.line } else { apart } };
+        let inked = lines.len() as f32 * ty.line;
+        laid.height = if small { (inked / grid).ceil() * grid + grid } else { inked + if heading { ty.line } else { apart } };
+        laid.air = if heading { 0.0 } else { laid.height - inked };
         laid.shape = shape;
         laid
     }
+}
+
+/// The chapter is one line that numbers a part of the book, and the next chapter opens with
+/// the part's title: "Chapter 1" in a file of its own.
+pub fn labels_next(book: &Book, chapter: usize) -> bool {
+    let heading = |block: &Block| matches!(block.kind, Kind::Heading(_));
+    let alone = |chapter: &Chapter| matches!(chapter.blocks.as_slice(), [only] if heading(only) && numbers_a_part(&only.text));
+    let (Some(this), Some(next)) = (book.chapters.get(chapter), book.chapters.get(chapter + 1)) else { return false };
+    alone(this) && !alone(next) && next.blocks.first().is_some_and(heading)
 }
 
 /// How much of a chapter's first paragraph is set in small capitals: its first three words.
