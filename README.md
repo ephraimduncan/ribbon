@@ -48,7 +48,7 @@ The search field accepts words and `field:value` terms.
 | Cmd-Z | Remove the last highlight |
 | Cmd-F | Search in the book |
 | Cmd-Shift-F | Start or stop the zen mode |
-| Escape | Close the open panel, then stop the zen mode, then go back to the library |
+| Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |
 
 ## Zen mode
 
@@ -64,6 +64,15 @@ Cmd-Plus and Cmd-Minus make all of the window larger or smaller, from 80% to 130
 
 Select text in a book to get the menu. A press on one of the six colours marks the text. The three letters set the stroke: a band of colour, a line below the text, or a line through it. Ribbon remembers the last colour and stroke. A press on a highlight in the text opens the same menu for that highlight. Use it to change the colour or the stroke, to edit the note, or to remove the highlight.
 
+## Bible
+
+**Aa** in the toolbar has the switch **Bible**. The switch is off at first. When it is on, the toolbar has the word **Bible**, which opens the Bible on the right of the book.
+
+Select a reference in a book, for example `John 14:12` or `Luke 22:28, 29`. The menu then has the item **Open John 14:12**. The Bible opens at that chapter, and the verse of the reference has a gray background. Ribbon also reads short names such as `1 Cor. 13:4-7`, and a chapter with no verse such as `Ps 23`.
+
+The name of the chapter at the top of the Bible opens a panel with three lists: **Book**, **Chapter** and **Verse**. The two arrows go to the chapter before and to the chapter after. The short name of the version opens the list of the 31 versions. Ribbon remembers the version and the chapter.
+
+Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
 ## Statistics
 
 Ribbon counts the time from one move through a book to the next, and the words that you pass in that time. A pause of more than five minutes is not counted. **Statistics** in the sidebar shows the totals, the last 30 days and each book. **Statistics…** in the menu of a book shows that book only.
@@ -122,5 +131,6 @@ The first command prints one line of counts for each book: the headings, the quo
 ## Files from other projects
 
 - `assets/fonts`: Literata, Newsreader and Inter, with their SIL Open Font License texts.
+- `assets/bibles`: the text of each version of the Bible, as gzip of JSON. The World English Bible comes from bible.helloao.org. The other versions come from FlowCast, and most of them have a copyright.
 - `fixtures/moby-dick.html`: the first chapters of Moby-Dick from the Standard Ebooks edition (CC0).
 - `fixtures/covers`: cover thumbnails from Standard Ebooks (CC0).

@@ -14,6 +14,7 @@ path = "src/main.rs"
 base64 = "0.23.1"
 chrono = "0.4.45"
 encoding_rs = "0.8.44"
+flate2 = "1.1.11"
 html-escape = "0.3.1"
 hyphenation = { version = "0.8.4", features = ["embed_en-us"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }

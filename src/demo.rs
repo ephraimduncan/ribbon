@@ -4,7 +4,7 @@
 use crate::book::{Book, Chapter, Meta, TocEntry, html};
 use crate::fetch::Match;
 use crate::library::Library;
-use crate::library::db::{Bookmark, Highlight, Place, Reading, Status};
+use crate::library::db::{Bookmark, Highlight, Place, Reading, Status, Stroke, Tint};
 use crate::reader::{Bar, Layout, Panel, Paper, Picked, Reader, Step};
 use crate::state::{App, Nav, Screen};
 use std::path::{Path, PathBuf};
@@ -278,6 +278,20 @@ pub fn reader_scroll(s: &mut App) {
     if let Some((start, end)) = find(r, chosen) {
         r.picked = Some(Picked { start, end, text: chosen.into() });
     }
+}
+
+/// The scroll layout with the Bible beside it: the verse that a reference names, and a
+/// verse with a mark.
+pub fn reader_bible(s: &mut App) {
+    if read(s, Layout::Scroll).is_none() {
+        return;
+    }
+    let (Some(lib), Some(r), Some(passage)) = (&s.lib, &mut s.reader, crate::bible::reference::find("Job 41:1")) else { return };
+    r.bible.on = true;
+    r.bible.go(&lib.db, passage);
+    r.bible.picked = Some(crate::bible::Picked { first: 7, last: 7, text: String::new() });
+    r.bible.mark(&lib.db, Some((Tint::Yellow, Stroke::Marker)));
+    r.retype();
 }
 
 pub fn reader_night(s: &mut App) {

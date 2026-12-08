@@ -1,6 +1,7 @@
 //! Ribbon, an ebook reader.
 
 mod actions;
+mod bible;
 mod book;
 #[cfg(debug_assertions)]
 mod demo;
@@ -38,6 +39,7 @@ fn main() {
             ("book", demo::book),
             ("reader-scroll", demo::reader_scroll),
             ("reader-night", demo::reader_night),
+            ("reader-bible", demo::reader_bible),
             ("fetch", demo::fetch),
             ("stats", demo::stats),
             ("book-stats", demo::book_stats),
