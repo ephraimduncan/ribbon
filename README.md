@@ -76,7 +76,7 @@ On a new machine, use **Restore a backup from GitHub…** on the first screen. Y
 
 ## Books from another library
 
-**Import books from another library…** on the first screen fetches the books of a different person from the GitHub backup of that person. Type the owner and the name of the repository, for example `ada/ribbon-library`. Your GitHub account must have access to that repository.
+**Import books from another library…** on the first screen fetches the books of a different person from the GitHub backup of that person. Paste the link to the repository, for example `https://github.com/ada/ribbon-library`. Your GitHub account must have access to that repository.
 
 Ribbon gets the book files, the shelves, the covers and the metadata, with the tags and the custom columns. It does not get the highlights, the notes, the bookmarks, the reading positions, the ratings, the statuses, the statistics, the saved searches or the settings. The new library is yours. It has no backup until you start one.
 

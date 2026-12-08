@@ -157,7 +157,7 @@ pub fn ask_backup(s: &mut App) {
 }
 
 pub fn ask_restore(s: &mut App, books_only: bool) {
-    // The backup of another reader has an owner to name, so the field starts empty.
+    // Nobody can guess the link to another reader's backup, so the field starts empty.
     let name = if books_only { "" } else { "ribbon-library" };
     s.sheet = Some(Sheet::Name(Naming::Restore { books_only }, TextEdit::new(name)));
 }
