@@ -230,11 +230,12 @@ fn find(r: &Reader, phrase: &str) -> Option<(Place, Place)> {
 pub fn reader(s: &mut App) {
     let now = NOW;
     let Some(r) = read(s, Layout::Pages) else { return };
-    r.bookmarks.push(Bookmark { place: r.place, label: "Chapter 1, Loomings".into(), created: now, ..Bookmark::default() });
+    r.bookmarks.push(Bookmark { place: r.place, label: "Chapter 1, Loomings".into(), page: r.page_number(r.place) as u32, created: now, ..Bookmark::default() });
 }
 
 /// A book file of your own, open in the reader: `RIBBON_BOOK` names the file, `RIBBON_AT` a
-/// contents entry to open at, and `RIBBON_LAYOUT=pages` the paged layout.
+/// contents entry or some words of the text to open at, and `RIBBON_LAYOUT=pages` the paged
+/// layout.
 pub fn book(s: &mut App) {
     empty(s);
     let Some(file) = std::env::var_os("RIBBON_BOOK").map(PathBuf::from) else { return };
@@ -247,8 +248,9 @@ pub fn book(s: &mut App) {
     let Some(lib) = &s.lib else { return };
     let Some(row) = s.data.books.first().cloned() else { return };
     let Ok(parsed) = crate::book::open(&lib.path_of(&row)) else { return };
-    let entry = parsed.toc.iter().find(|t| !at.is_empty() && t.title.contains(&at));
-    let place = entry.map_or(Place::default(), |t| Place { chapter: t.chapter, block: t.block, offset: 0 });
+    let entry = parsed.toc.iter().find(|t| !at.is_empty() && t.title.contains(&at)).map(|t| (t.chapter, t.block));
+    let words = || parsed.chapters.iter().enumerate().find_map(|(chapter, c)| Some((chapter, c.blocks.iter().position(|b| !at.is_empty() && b.text.contains(&at))?)));
+    let place = entry.or_else(words).map_or(Place::default(), |(chapter, block)| Place { chapter, block, offset: 0 });
     eprintln!("{}: {} chapters, {} contents entries, {} words, opens at {place:?}", row.title, parsed.chapters.len(), parsed.toc.len(), parsed.words());
     let mut reader = Reader::new(lib, row, parsed, place, None);
     if std::env::var("RIBBON_LAYOUT").is_ok_and(|l| l == "pages") {

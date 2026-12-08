@@ -1,6 +1,6 @@
 //! The reader on screen: pages or a scroll of text, the toolbar, and the panels it opens.
 
-use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
+use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape, labels_next};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
 use crate::book::html::Align as Side;
@@ -460,12 +460,17 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 });
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
-        Shape::Opening { label, title } => {
+        Shape::Opening { label, title, italic, hang } => {
             let mut head = col().key(key).w(width).h(laid.height);
             if !label.is_empty() {
                 head = head.child(running_head(label, p).h(LABEL_LINE).mb(LABEL_GAP));
             }
-            head.child(text(title).font(ty.title()).color(p.ink).w_full().wrap())
+            let italic = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
+            let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap();
+            if *hang > 0.0 {
+                words = words.pl(*hang).text_indent(-*hang);
+            }
+            head.child(words)
         }
         Shape::Heading | Shape::Text { .. } => {
             let heading = laid.shape == Shape::Heading;
@@ -497,8 +502,11 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
             let underlines = with(Stroke::Underline).map(|(range, h)| Span::new(range.start, range.end).underline(theme::tint(h.tint).1));
             let inset = if quote { ty.indent() } else { 0.0 };
-            let mut words = rich(laid.display.clone(), spans.chain(rules).chain(underlines).collect()).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
-                .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
+            let font = if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() };
+            // The first line of a hanging indent starts in the room at the left of the others.
+            let hung = if laid.marker.is_empty() { laid.hang } else { 0.0 };
+            let mut words = rich(laid.display.clone(), spans.chain(rules).chain(underlines).collect()).font(font).color(p.ink)
+                .w(width - 2.0 * inset - laid.hang + hung).pl(hung).wrap_greedy().selectable(true).selection_color(p.selection());
             words = match laid.align {
                 Side::Center => words.align(Align::Center),
                 Side::End => words.align(Align::End),
@@ -516,7 +524,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             if !laid.links.is_empty() || !marked.is_empty() {
                 words = words.on_link(follow);
             }
-            if laid.indent > 0.0 {
+            if laid.indent != 0.0 {
                 words = words.text_indent(laid.indent);
             }
             for hyphen in &laid.hyphens {
@@ -527,6 +535,12 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
             if heading {
                 el().key(key).w(width).pt(ty.line).child(words.key("words"))
+            } else if !laid.marker.is_empty() {
+                let mut marker = text(&laid.marker).font(font).color(p.ink).w(laid.hang);
+                if let Some(target) = laid.marker_link.clone() {
+                    marker = marker.role("link").cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx: &mut Tx| follow(s, &target, tx));
+                }
+                row().key(key).w(width).px(inset).items_start().child(marker).child(words.key("words"))
             } else if quote {
                 el().key(key).w(width).px(inset).child(words.key("words"))
             } else {
@@ -642,21 +656,24 @@ fn scroll_row(s: &App, i: usize) -> El {
     if let Some(float) = floating(r, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
         cell = cell.child(float);
     }
-    // A new chapter starts after some air, except at the top of the book.
-    let lead = if index == 0 && chapter > 0 { 3.0 * line } else { 0.0 };
+    // A new chapter starts after some air, except at the top of the book, and under the label
+    // that numbers it.
+    let lead = if index == 0 && chapter > 0 && !labels_next(&r.book, chapter - 1) { 3.0 * line } else { 0.0 };
     row().w_full().pt(lead).justify_center().child(cell)
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {
+    // The three lists are choices in a track, as the settings of the Aa panel are.
     let tab = |key: &'static str, name: &'static str, panel: Panel| {
         let on = r.panel == Some(panel);
-        let cell = row().key(key).role("tab").h(32.0).center_y().child(ui::label(name, p).color(if on { p.ink } else { p.label }))
+        let cell = row().key(key).role("tab").checked(on).focusable(true).w_frac(1.0 / 3.0).h(28.0).center().radius(4.0)
+            .child(ui::label(name, p).color(if on { p.ink } else { p.label }))
             .on_press(move |s: &mut App| {
                 if let Some(r) = &mut s.reader {
                     r.panel = Some(panel);
                 }
             });
-        if on { cell.border_sides([0.0, 0.0, 2.0, 0.0], p.ink) } else { cell }
+        if on { cell.fill(p.segment) } else { cell }
     };
     let list = match r.panel {
         Some(Panel::Bookmarks) => bookmarks(r, p),
@@ -666,7 +683,7 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
     };
     let mut side = col().key("side").w(SIDE).h_full().px(12.0).pt(16.0).gap(12.0).border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
     if r.panel != Some(Panel::Search) {
-        side = side.child(row().key("tabs").h(32.0).px(8.0).gap(20.0).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        side = side.child(row().key("tabs").role("tablist").padding(2.0).radius(RADIUS_CONTROL).fill(p.track)
             .child(tab("tab-contents", "Contents", Panel::Contents))
             .child(tab("tab-bookmarks", "Bookmarks", Panel::Bookmarks))
             .child(tab("tab-highlights", "Highlights", Panel::Highlights)));
@@ -687,19 +704,39 @@ fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
     }
 }
 
-/// A row of a side list: a number where the list has a column of them, a name, the leader
-/// and a page.
-fn side_row(key: String, number: Option<String>, name: &str, page: Option<usize>, here: bool, p: &Palette) -> El {
+/// An entry of the contents.
+struct Entry<'a> {
+    /// The number of the chapter, where the list has a column of them. It is empty for an
+    /// entry that has no number.
+    number: Option<String>,
+    name: &'a str,
+    page: Option<usize>,
+    /// The reader is in this part of the book.
+    here: bool,
+    /// The entry has entries of its own under it, as "Part I" has its chapters.
+    part: bool,
+    depth: usize,
+}
+
+/// A row of the contents: a number, a name, the leader and a page. A long name goes on to
+/// the next line. A part is a label over its chapters.
+fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
     let figures = tabular(face(12.0, 400.0, 16.0));
-    let mut line = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
-        .children(number.map(|number| text(number).font(figures).color(p.label).w(18.0)))
-        .child(ui::name(name.replace('\n', " "), p).shrink().truncate())
-        .child(ui::leader(p))
-        .child(text(page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label));
-    if here {
-        line = line.child(ui::tick());
+    let page = text(entry.page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label);
+    let line = row().role("link").min_h(32.0).px(8.0).py(8.0).gap(8.0).items_start().radius(RADIUS_CONTROL);
+    let line = if entry.here { line.fill(p.plinth) } else { line.hover_fill(p.hover()) };
+    let name = entry.name.replace('\n', " ");
+    if entry.part {
+        let label = text(name).font(small_caps(tracked(face(13.0, 500.0, 16.0), 0.06))).color(p.label).shrink().truncate();
+        return el().key(key).w_full().pt(8.0).child(line.key("part").child(label).child(el().grow(1.0)).child(page));
     }
-    line
+    // Where the entries have no numbers, an entry under another stands in from it.
+    let step = if entry.number.is_some() { 0.0 } else { 14.0 * entry.depth.min(3) as f32 };
+    line.key(key).pl(8.0 + step)
+        .children(entry.number.map(|number| text(number).font(figures).color(p.label).w(18.0)))
+        .child(text(name).font(face(13.0, if entry.here { 500.0 } else { 400.0 }, 16.0)).color(p.ink).shrink().wrap().max_lines(3))
+        .child(ui::leader(p).mt(4.0))
+        .child(page)
 }
 
 fn contents(r: &Reader) -> El {
@@ -725,7 +762,8 @@ fn contents(r: &Reader) -> El {
                     let (number, parsed_name) = &r.toc_parsed[i];
                     let number = r.toc_has_numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
                     let name = if parsed_name.is_empty() { entry.title.as_str() } else { parsed_name.as_str() };
-                    side_row(format!("toc-{i}"), number, name, page, here, &p).on_press_tx(go_to(place))
+                    let part = r.book.toc.get(i + 1).is_some_and(|next| next.depth > entry.depth);
+                    contents_row(format!("toc-{i}"), Entry { number, name, page, here, part, depth: entry.depth }, &p).on_press_tx(go_to(place))
                 })
             },
         )
@@ -741,7 +779,13 @@ fn bookmarks(r: &Reader, p: &Palette) -> El {
     }
     col().key("bookmarks").w_full().children(r.bookmarks.iter().map(|mark| {
         let id = mark.id;
-        side_row(format!("bookmark-{id}"), None, &mark.label, Some(mark.page as usize), false, p).on_press_tx(go_to(mark.place))
+        // The part of the book over the page and the day: two bookmarks in one chapter differ in those.
+        let page = format!("Page {}", mark.page);
+        let (name, at) = if mark.label.is_empty() { (page, String::new()) } else { (mark.label.clone(), format!("{page} · ")) };
+        col().key(format!("bookmark-{id}")).role("link").px(8.0).py(8.0).gap(2.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+            .child(ui::name(name, p).w_full().wrap().max_lines(2))
+            .child(text(format!("{at}{}", crate::views::day(mark.created))).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
+            .on_press_tx(go_to(mark.place))
             .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
                 tx.popup_menu(PopupMenu::new().item(PopupItem::new("remove", "Remove bookmark")), press, move |s: &mut App, picked, _| {
                     if picked.is_some() {

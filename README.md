@@ -98,6 +98,8 @@ To open your own file in a scene:
 RIBBON_BOOK=book.epub RIBBON_AT="Chapter 2" cargo run -- --scene book --snap book.png
 ```
 
+`RIBBON_AT` is the name of an entry in the contents, or some words of the text.
+
 To see what the reader makes of each book in a folder, use a debug build:
 
 ```sh
