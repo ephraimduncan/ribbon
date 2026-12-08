@@ -56,11 +56,13 @@ fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
         Naming::Search => ("Save this search", "Name of the search", "Save search"),
         Naming::Column => ("Add a column", "Name of the column", "Add column"),
         Naming::Backup => ("Back up to GitHub", "Name of the repository", "Create and back up"),
-        Naming::Restore => ("Restore from GitHub", "Name of the repository", "Restore"),
+        Naming::Restore { books_only: false } => ("Restore from GitHub", "Name of the repository", "Restore"),
+        Naming::Restore { books_only: true } => ("Import books from GitHub", "https://github.com/owner/repository", "Import books"),
     };
     let about = match naming {
         Naming::Backup => Some("Ribbon makes a private repository on your GitHub account, and keeps your books, highlights, notes and reading positions in it. After that it saves the library once a day. A press on Backup in the sidebar saves it at once."),
-        Naming::Restore => Some("Ribbon fetches the backup into the location you chose and opens it. Give the name of the repository, with its owner if it is not yours."),
+        Naming::Restore { books_only: false } => Some("Ribbon fetches the backup into the location you chose and opens it. Give the name of the repository, with its owner if it is not yours."),
+        Naming::Restore { books_only: true } => Some("Ribbon fetches the books from the backup of another reader into the location you chose, with their shelves, covers and details. The highlights, notes, bookmarks, reading positions and statistics of that reader stay behind. Paste the link to the repository on GitHub."),
         _ => None,
     };
     let about = about.map(|words| text(words).font(face(13.0, 400.0, 19.0)).color(Palette::day().ink).w_full().wrap());

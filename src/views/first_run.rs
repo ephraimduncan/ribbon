@@ -27,8 +27,10 @@ pub fn view(s: &App) -> El {
         .child(ui::primary("create", "Create library").default_button().on_press(App::create_library))
         .child(text("Opens EPUB, MOBI, AZW3 and FB2.").font(face(12.0, 400.0, 16.0)).color(p.label));
     // At the foot, away from the three steps of a new library.
-    let restore = ui::word("restore", "Restore a backup from GitHub…", false, &p).pin(Some(54.0), None, None, Some(28.0)).on_press(crate::actions::ask_restore);
-    let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(location).child(create).child(restore);
+    let foot = col().items_start().pin(Some(54.0), None, None, Some(28.0))
+        .child(ui::word("import", "Import books from another library…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, true)))
+        .child(ui::word("restore", "Restore a backup from GitHub…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, false)));
+    let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(location).child(create).child(foot);
     if let Some(notice) = &s.notice {
         left = left.child(text(notice).font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap());
     }

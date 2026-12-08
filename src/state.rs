@@ -80,8 +80,8 @@ pub enum Naming {
     Column,
     /// The repository on GitHub to make for the backup.
     Backup,
-    /// The repository on GitHub to fetch a library from.
-    Restore,
+    /// The repository on GitHub to fetch a library from: all of it, or only its books.
+    Restore { books_only: bool },
 }
 
 /// Where the backup of the library stands.
@@ -485,14 +485,15 @@ impl App {
         news
     }
 
-    /// Fetches a backup from GitHub into the place where the library goes, on a thread.
-    pub fn restore(&mut self, repository: String) {
+    /// Fetches a backup from GitHub into the place where the library goes, on a thread. With
+    /// `books_only`, what its reader did with the books stays behind.
+    pub fn restore(&mut self, repository: String, books_only: bool) {
         let (send, done) = std::sync::mpsc::channel();
         let (into, waker) = (self.location.clone(), self.waker.clone());
         self.notice = Some(format!("Fetching {repository} from GitHub…"));
         self.restoring = Some(done);
         std::thread::spawn(move || {
-            let _ = send.send(backup::restore(&repository, &into).map(|()| into));
+            let _ = send.send(backup::restore(&repository, &into, books_only).map(|()| into));
             if let Some(wake) = waker {
                 wake();
             }
