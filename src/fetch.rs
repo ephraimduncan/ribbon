@@ -6,7 +6,7 @@ use crate::book::Meta;
 use crate::book::html::{self, Token};
 use crate::library::db::BookRow;
 use crate::state::{App, decode};
-use crate::theme::{self, Palette, RADIUS_COVER, face, italic, tabular};
+use crate::theme::{self, Palette, RADIUS_COVER, RADIUS_SHEET, face, italic, tabular};
 use crate::ui;
 use crate::views;
 use rune::{El, Key, KeyEvent, Pixels, ScrollSpec, Waker, col, el, row, text};
@@ -257,7 +257,7 @@ pub fn view(s: &App) -> Option<El> {
     let job = fetch.jobs.get(fetch.at)?;
     let sources = format!("{}. {APPLE_BOOKS}, {GOODREADS}, {OPEN_LIBRARY} and {LIBGEN}.", views::plural(fetch.jobs.len(), "book", "books"));
     let heading = col().gap(4.0)
-        .child(text("Fetch metadata").font(face(15.0, 600.0, 20.0)).color(p.ink))
+        .child(text("Fetch metadata").font(face(15.0, 500.0, 20.0)).color(p.ink))
         .child(text(sources).font(face(13.0, 400.0, 18.0)).color(p.label).w_full().wrap());
     let card = if fetch.jobs.len() == 1 {
         col().w(740.0).max_h(720.0).child(heading.px(40.0).pt(28.0)).child(detail(s, fetch, job, &p))
@@ -280,7 +280,7 @@ pub fn view(s: &App) -> Option<El> {
             .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
         row().w_full().max_w(1040.0).h(720.0).child(side).child(detail(s, fetch, job, &p).grow(1.0).min_w(0.0).h_full())
     };
-    Some(ui::dialog(card.key("fetch").shrink().min_h(0.0).radius(10.0).fill(p.wall).clip_rounded(10.0), leave))
+    Some(ui::dialog(card.key("fetch").shrink().min_h(0.0).radius(RADIUS_SHEET).fill(p.wall).clip_rounded(RADIUS_SHEET), leave))
 }
 
 fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
@@ -452,7 +452,7 @@ fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, 
 }
 
 /// Words for a query string: letters and digits, joined by `+`.
-fn query(words: &str) -> String {
+pub(crate) fn query(words: &str) -> String {
     let plain: String = words.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     plain.split_whitespace().map(|w| w.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("+")
 }

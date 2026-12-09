@@ -8,7 +8,7 @@ use rune::{El, FileDialogOptions, Tx, col, row, text};
 pub fn view(s: &App) -> El {
     let p = Palette::day();
     let intro = col().gap(14.0)
-        .child(text("Your library is a folder.").font(tracked(face(30.0, 500.0, 36.0), -0.01)).color(p.ink))
+        .child(text("Your library is a folder.").font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
         .child(text("Open a book from anywhere and Ribbon copies it here. The original stays where it was. A shelf is a folder: make one in the app or in Finder, and it shows up in both.").font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
     let path = row().key("location").grow(1.0).min_w(0.0).h(32.0).px(12.0).center_y().radius(RADIUS_CONTROL).fill(p.wall).box_shadow(theme::inner_edge(p.field_edge()))
         .child(text(s.tilde(&s.location)).font(face(13.0, 400.0, 16.0)).color(p.ink).truncate_middle());
@@ -27,8 +27,10 @@ pub fn view(s: &App) -> El {
         .child(ui::primary("create", "Create library").default_button().on_press(App::create_library))
         .child(text("Opens EPUB, MOBI, AZW3 and FB2.").font(face(12.0, 400.0, 16.0)).color(p.label));
     // At the foot, away from the three steps of a new library.
-    let restore = ui::word("restore", "Restore a backup from GitHub…", false, &p).pin(Some(54.0), None, None, Some(28.0)).on_press(crate::actions::ask_restore);
-    let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(location).child(create).child(restore);
+    let foot = col().items_start().pin(Some(54.0), None, None, Some(28.0))
+        .child(ui::word("import", "Import books from another library…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, true)))
+        .child(ui::word("restore", "Restore a backup from GitHub…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, false)));
+    let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(location).child(create).child(foot);
     if let Some(notice) = &s.notice {
         left = left.child(text(notice).font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap());
     }
@@ -37,7 +39,7 @@ pub fn view(s: &App) -> El {
 
 /// A picture of the folder Ribbon will make, as Finder would list it.
 fn folder(p: &Palette) -> El {
-    let name = |indent: f32, title: &str| row().h(28.0).pl(indent).center_y().child(text(title).font(face(13.0, 600.0, 16.0)).color(p.ink));
+    let name = |indent: f32, title: &str| row().h(28.0).pl(indent).center_y().child(text(title).font(face(13.0, 500.0, 16.0)).color(p.ink));
     let file = |indent: f32, title: &str, size: &str| {
         row().h(28.0).pl(indent).gap(8.0).center_y()
             .child(text(title).font(face(13.0, 400.0, 16.0)).color(p.ink))

@@ -4,7 +4,7 @@
 use crate::book::{Book, Chapter, Meta, TocEntry, html};
 use crate::fetch::Match;
 use crate::library::Library;
-use crate::library::db::{Bookmark, Highlight, Place, Reading, Status};
+use crate::library::db::{Bookmark, Highlight, Place, Reading, Status, Stroke, Tint};
 use crate::reader::{Bar, Layout, Panel, Paper, Picked, Reader, Step};
 use crate::state::{App, Nav, Screen};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,8 @@ pub fn survey(folder: &Path, dump: Option<&str>) {
         if dump.is_some_and(|text| name.contains(text)) {
             for (chapter, block) in book.chapters.iter().enumerate().flat_map(|(i, c)| c.blocks.iter().map(move |b| (i, b))) {
                 let marks: String = block.marks.iter().map(|m| format!(" {}{}{}..{}", if m.bold { "b" } else { "" }, if m.italic { "i" } else { "" }, m.range.start, m.range.end)).collect();
-                println!("  {chapter} {:?} {:?}{}{}{marks} | {}", block.kind, block.align, if block.small { " small" } else { "" }, if block.paragraph { " p" } else { "" }, block.text.chars().take(150).collect::<String>().replace('\n', "⏎"));
+                let marker = if block.marker > 0 { format!(" m{}", block.marker) } else { String::new() };
+                println!("  {chapter} {:?} {:?}{}{}{marker}{marks} | {}", block.kind, block.align, if block.small { " small" } else { "" }, if block.paragraph { " p" } else { "" }, block.text.chars().take(150).collect::<String>().replace('\n', "⏎"));
             }
         }
     }
@@ -230,11 +231,12 @@ fn find(r: &Reader, phrase: &str) -> Option<(Place, Place)> {
 pub fn reader(s: &mut App) {
     let now = NOW;
     let Some(r) = read(s, Layout::Pages) else { return };
-    r.bookmarks.push(Bookmark { place: r.place, label: "Chapter 1, Loomings".into(), created: now, ..Bookmark::default() });
+    r.bookmarks.push(Bookmark { place: r.place, label: "Chapter 1, Loomings".into(), page: r.page_number(r.place) as u32, created: now, ..Bookmark::default() });
 }
 
 /// A book file of your own, open in the reader: `RIBBON_BOOK` names the file, `RIBBON_AT` a
-/// contents entry to open at, and `RIBBON_LAYOUT=pages` the paged layout.
+/// contents entry or some words of the text to open at, and `RIBBON_LAYOUT=pages` the paged
+/// layout.
 pub fn book(s: &mut App) {
     empty(s);
     let Some(file) = std::env::var_os("RIBBON_BOOK").map(PathBuf::from) else { return };
@@ -247,8 +249,9 @@ pub fn book(s: &mut App) {
     let Some(lib) = &s.lib else { return };
     let Some(row) = s.data.books.first().cloned() else { return };
     let Ok(parsed) = crate::book::open(&lib.path_of(&row)) else { return };
-    let entry = parsed.toc.iter().find(|t| !at.is_empty() && t.title.contains(&at));
-    let place = entry.map_or(Place::default(), |t| Place { chapter: t.chapter, block: t.block, offset: 0 });
+    let entry = parsed.toc.iter().find(|t| !at.is_empty() && t.title.contains(&at)).map(|t| (t.chapter, t.block));
+    let words = || parsed.chapters.iter().enumerate().find_map(|(chapter, c)| Some((chapter, c.blocks.iter().position(|b| !at.is_empty() && b.text.contains(&at))?)));
+    let place = entry.or_else(words).map_or(Place::default(), |(chapter, block)| Place { chapter, block, offset: 0 });
     eprintln!("{}: {} chapters, {} contents entries, {} words, opens at {place:?}", row.title, parsed.chapters.len(), parsed.toc.len(), parsed.words());
     let mut reader = Reader::new(lib, row, parsed, place, None);
     if std::env::var("RIBBON_LAYOUT").is_ok_and(|l| l == "pages") {
@@ -276,6 +279,20 @@ pub fn reader_scroll(s: &mut App) {
     if let Some((start, end)) = find(r, chosen) {
         r.picked = Some(Picked { start, end, text: chosen.into() });
     }
+}
+
+/// The scroll layout with the Bible beside it: the verse that a reference names, and a
+/// verse with a mark.
+pub fn reader_bible(s: &mut App) {
+    if read(s, Layout::Scroll).is_none() {
+        return;
+    }
+    let (Some(lib), Some(r), Some(passage)) = (&s.lib, &mut s.reader, crate::bible::reference::find("Job 41:1")) else { return };
+    r.bible.on = true;
+    r.bible.go(&lib.db, passage);
+    r.bible.picked = Some(crate::bible::Picked { first: 7, last: 7, text: String::new() });
+    r.bible.mark(&lib.db, Some((Tint::Yellow, Stroke::Marker)));
+    r.retype();
 }
 
 pub fn reader_night(s: &mut App) {

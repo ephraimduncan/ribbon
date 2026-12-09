@@ -122,7 +122,7 @@ fn dash<T: ToString>(value: Option<T>) -> String {
 
 fn figure(name: &str, value: String, p: &Palette) -> El {
     col().w(152.0).gap(2.0)
-        .child(text(value).font(tabular(tracked(face(24.0, 500.0, 30.0), -0.01))).color(p.ink))
+        .child(text(value).font(tabular(tracked(face(24.0, 400.0, 30.0), -0.01))).color(p.ink))
         .child(text(name).font(italic(12.0, 16.0)).color(p.label))
 }
 
@@ -165,7 +165,7 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         let bar = match *read {
             // A day with no reading keeps its place on the line as a dot.
             0 => el().size(3.0, 3.0).radius(1.5).mb(3.0).fill(p.leader),
-            read => el().w_full().max_w(14.0).h((HEIGHT * read as f32 / top as f32).max(3.0)).corners([3.0, 3.0, 0.0, 0.0]).fill(if day == today { theme::ribbon() } else { p.ink }),
+            read => el().w_full().max_w(8.0).h((HEIGHT * read as f32 / top as f32).max(3.0)).corners([2.0, 2.0, 0.0, 0.0]).fill(if day == today { theme::ribbon() } else { p.ink }),
         };
         let apart = pointed.is_some_and(|pointed| pointed != day);
         col().grow(1.0).min_w(0.0).h(HEIGHT).px(2.0).justify_end().items_center()
@@ -241,7 +241,7 @@ pub fn page(s: &App, p: &Palette) -> El {
             move |s: &App, i| stats_row(s, i, today),
         );
     super::library::main("stats", 28.0)
-        .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 600.0, 20.0)).color(p.ink)))
+        .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)))
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()))
 }
 
@@ -309,7 +309,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
     let about = row().gap(16.0)
         .child(cover(s, book, 56.0, 84.0, false))
         .child(col().grow(1.0).min_w(0.0).gap(2.0).pt(2.0)
-            .child(text(&book.title).font(tracked(face(20.0, 500.0, 26.0), -0.01)).color(p.ink).w_full().wrap().max_lines(2))
+            .child(text(&book.title).font(tracked(face(20.0, 450.0, 26.0), -0.01)).color(p.ink).w_full().wrap().max_lines(2))
             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label))
             .child(text(format!("{:.0}% read", book.progress * 100.0)).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
     // The library keeps the time left at 250 words a minute. The reader's own speed is truer.

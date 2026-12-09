@@ -1,3 +1,5 @@
+<img src="assets/logo/icon.png" width="128" alt="The Ribbon icon: a bookmark drawn in ink">
+
 # Ribbon
 
 Ribbon is a desktop ebook reader for macOS, Windows and Linux. It uses Rust and [Rune](https://github.com/anomalyco/rune).
@@ -45,12 +47,32 @@ The search field accepts words and `field:value` terms.
 | Space (auto-scroll layout) | Start or stop the scroll |
 | Cmd-Z | Remove the last highlight |
 | Cmd-F | Search in the book |
-| Escape | Close the open panel, then go back to the library |
+| Cmd-Shift-F | Start or stop the zen mode |
+| Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |
+
+## Zen mode
+
+**Zen** in the toolbar of the reader starts the zen mode. The window goes to full screen and shows only the text of the book. Ribbon does not show the running heads, the page numbers or the progress through the book. To see the toolbar, move the pointer to the top of the screen.
+
+To stop the zen mode, press Escape or press **Zen** again. Then the window goes out of full screen. Cmd-Shift-F also starts and stops the zen mode. On macOS, the **View** menu has the item **Zen Mode**.
+
+## Zoom
+
+Cmd-Plus and Cmd-Minus make all of the window larger or smaller, from 80% to 130%. Cmd-0 sets it back to 100%. On macOS, the **View** menu has the same three items. The text of a book also becomes larger, in addition to the size that you set in the reader. The library keeps the zoom.
 
 ## Highlights
 
 Select text in a book to get the menu. A press on one of the six colours marks the text. The three letters set the stroke: a band of colour, a line below the text, or a line through it. Ribbon remembers the last colour and stroke. A press on a highlight in the text opens the same menu for that highlight. Use it to change the colour or the stroke, to edit the note, or to remove the highlight.
 
+## Bible
+
+**Aa** in the toolbar has the switch **Bible**. The switch is off at first. When it is on, the toolbar has the word **Bible**, which opens the Bible on the right of the book.
+
+Select a reference in a book, for example `John 14:12` or `Luke 22:28, 29`. The menu then has the item **Open John 14:12**. The Bible opens at that chapter, and the verse of the reference has a gray background. Ribbon also reads short names such as `1 Cor. 13:4-7`, and a chapter with no verse such as `Ps 23`.
+
+The name of the chapter at the top of the Bible opens a panel with three lists: **Book**, **Chapter** and **Verse**. The two arrows go to the chapter before and to the chapter after. The short name of the version opens the list of the 31 versions. Ribbon remembers the version and the chapter.
+
+Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
 ## Statistics
 
 Ribbon counts the time from one move through a book to the next, and the words that you pass in that time. A pause of more than five minutes is not counted. **Statistics** in the sidebar shows the totals, the last 30 days and each book. **Statistics…** in the menu of a book shows that book only.
@@ -60,6 +82,16 @@ Ribbon counts the time from one move through a book to the next, and the words t
 **Back up to GitHub…** at the foot of the sidebar makes a private repository on your GitHub account. It uses the `gh` tool, which must be installed and signed in. The repository holds the book files, the covers and `library.json`: the metadata, the highlights, the notes, the bookmarks, the reading positions and the statistics. After that, Ribbon commits and pushes the library one time each day. A press on **Backup** in the sidebar does it immediately. A book file larger than 95 MB stays out of the backup, because GitHub refuses it.
 
 On a new machine, use **Restore a backup from GitHub…** on the first screen. You can also clone the repository and choose its folder as the library.
+
+## Books from another library
+
+**Import books from another library…** on the first screen fetches the books of a different person from the GitHub backup of that person. Paste the link to the repository, for example `https://github.com/ada/ribbon-library`. Your GitHub account must have access to that repository.
+
+Ribbon gets the book files, the shelves, the covers and the metadata, with the tags and the custom columns. It does not get the highlights, the notes, the bookmarks, the reading positions, the ratings, the statuses, the statistics, the saved searches or the settings. The new library is yours. It has no backup until you start one.
+
+## Find books
+
+**Find books…** in the toolbar searches Project Gutenberg for public-domain books. Type words, press **Search**, and press **Download** on a result. Ribbon downloads the EPUB and puts it in the library, on the shelf you are on. No account is needed. Books that are not in the public domain are not here. Add those files yourself.
 
 ## Metadata
 
@@ -81,6 +113,8 @@ To open your own file in a scene:
 RIBBON_BOOK=book.epub RIBBON_AT="Chapter 2" cargo run -- --scene book --snap book.png
 ```
 
+`RIBBON_AT` is the name of an entry in the contents, or some words of the text.
+
 To see what the reader makes of each book in a folder, use a debug build:
 
 ```sh
@@ -90,8 +124,13 @@ cargo run -- --survey ~/Books/Ribbon --dump "Moby"
 
 The first command prints one line of counts for each book: the headings, the quotations, the pictures and the joined words. The second command also prints each block of the books that have `Moby` in their file names.
 
+## Logo
+
+`assets/logo/ribbon.svg` is the mark: a bookmark drawn in ink. `assets/logo/icon.png` is the app icon that the Dock, the taskbar and the window switchers show. The Paper design file has the source of the two files: the board "Ribbon — logo explorations" (08 Sketch) and the board "Ribbon — app icon".
+
 ## Files from other projects
 
 - `assets/fonts`: Literata, Newsreader and Inter, with their SIL Open Font License texts.
+- `assets/bibles`: the text of each version of the Bible, as gzip of JSON. The World English Bible comes from bible.helloao.org. The other versions come from FlowCast, and most of them have a copyright.
 - `fixtures/moby-dick.html`: the first chapters of Moby-Dick from the Standard Ebooks edition (CC0).
 - `fixtures/covers`: cover thumbnails from Standard Ebooks (CC0).

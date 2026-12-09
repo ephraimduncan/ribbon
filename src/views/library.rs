@@ -4,7 +4,7 @@ use super::{cover, day, megabytes, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookRow, Highlight, Status};
 use crate::state::{App, Backup, Nav, Sheet, Sort, SortBy};
-use crate::theme::{self, Palette, face, italic, tabular, tracked};
+use crate::theme::{self, Palette, RADIUS_SHEET, face, italic, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
 use rune::{El, GrowthSpec, PopupItem, PopupMenu, ScrollSpec, Span, TextCase, Tx, col, el, rich, row, text};
@@ -19,8 +19,14 @@ pub fn view(s: &App) -> El {
         (_, false) if s.table => table(s, &p),
         (_, false) => covers(s, &p),
     };
-    row().key("library").w_full().h_full().fill(p.wall).child(sidebar(s, &p)).child(content)
+    // The page is a sheet of paper on the desk that the sidebar is part of.
+    let page = row().grow(1.0).min_w(0.0).h_full().radius(RADIUS_SHEET).continuous_corners().fill(p.wall).child(content);
+    let page = theme::page().into_iter().fold(page, El::box_shadow);
+    row().key("library").w_full().h_full().fill(p.plinth).child(sidebar(s, &p)).child(row().grow(1.0).min_w(0.0).h_full().py(PAGE_INSET).pr(PAGE_INSET).child(page))
 }
+
+/// The desk that shows around the page.
+const PAGE_INSET: f32 = 6.0;
 
 fn sidebar(s: &App, p: &Palette) -> El {
     let backup = s.backup();
@@ -89,7 +95,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
         let summary = if s.data.books.is_empty() { "Empty".to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
         let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
         let foot = col().key("folder").px(20.0)
-            .child(text(root).font(face(12.0, 500.0, 17.0)).color(p.ink).truncate_middle())
+            .child(text(root).font(face(12.0, 400.0, 17.0)).color(p.ink).truncate_middle())
             .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
             .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
         // The backup is a row like the rows above it: a name, the leader, and how it stands. A
@@ -108,7 +114,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
             Backup::Failed(_) => "See why the backup failed",
         };
         let backup_row = row().key("backup").role("button").label("Backup").help(hint).h(32.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
-            .child(ui::label("Backup", p))
+            .child(ui::name("Backup", p))
             .child(ui::leader(p))
             .child(text(stands).font(tabular(face(12.0, 400.0, 16.0))).color(colour))
             .focusable(true).focus_ring(2.0, -2.0, p.ink)
@@ -187,17 +193,18 @@ fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> E
 
 fn layout_and_add(s: &App) -> El {
     let layout = ui::segments("layout", ["Covers", "Table"], usize::from(s.table), |s, i| s.set_table(i == 1));
-    row().gap(12.0).center_y().child(layout).child(add_books(s))
+    row().gap(12.0).center_y().child(layout).child(add_books(s)).child(ui::button("find-books", "Find books…", s).on_press(actions::find_books))
 }
 
 pub(super) fn main(key: &'static str, gap: f32) -> El {
-    col().key(key).grow(1.0).min_w(0.0).h_full().px(56.0).pt(20.0).gap(gap)
+    // The margins count from the edge of the window, as the boards do.
+    col().key(key).grow(1.0).min_w(0.0).h_full().pl(56.0).pr(56.0 - PAGE_INSET).pt(20.0 - PAGE_INSET).gap(gap)
 }
 
 fn empty(s: &App, p: &Palette) -> El {
     let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
     let words = col().gap(12.0)
-        .child(text("No books yet.").font(tracked(face(30.0, 500.0, 36.0), -0.01)).color(p.ink))
+        .child(text("No books yet.").font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
         .child(text(format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window, or open one from Finder. Ribbon copies each book into {root} and leaves the original where it was.")).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
     let buttons = row().gap(12.0)
         .child(ui::primary("add-first", "Add books…").on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx)))
@@ -338,14 +345,14 @@ fn sort_name(sort: Sort) -> &'static str {
 fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
     let titles = col().gap(6.0)
-        .child(text(&book.title).font(tracked(face(30.0, 500.0, 36.0), -0.01)).color(p.ink).w_full().wrap().max_lines(2))
-        .child(text(&book.author).font(face(14.0, 400.0, 20.0)).color(p.label));
+        .child(text(&book.title).font(tracked(face(34.0, 400.0, 40.0), -0.015)).color(p.ink).w_full().wrap().max_lines(2))
+        .child(text(&book.author).font(face(15.0, 400.0, 22.0)).color(p.label));
     let bar = row().w_full().h(2.0).fill(p.hairline).child(el().w_frac(book.progress.clamp(0.0, 1.0) as f32).min_w(2.0).h(2.0).fill(theme::ribbon()));
     let r = &book.reading;
     let pages = if r.pages == 0 { String::new() } else { [format!("Page {} of {}", r.page, r.pages), time_left(r.minutes_left)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ") };
     let stand = row().gap(16.0).center_y()
         .child(ui::primary("continue", "Continue").on_press(move |s: &mut App| actions::open(s, id)))
-        .child(text(&r.label).font(face(13.0, 500.0, 16.0)).color(p.ink).grow(1.0).min_w(0.0).truncate())
+        .child(text(&r.label).font(face(13.0, 400.0, 16.0)).color(p.ink).grow(1.0).min_w(0.0).truncate())
         .child(text(pages).font(tabular(face(13.0, 400.0, 16.0))).color(p.label));
     let details = col().w(560.0).py(2.0).justify_between()
         .child(titles)
@@ -383,7 +390,7 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
         picture = picture.child(el().absolute(0.0, 0.0).size(156.0, 234.0).radius(theme::RADIUS_COVER).box_shadow(ring));
     }
     let caption = col().gap(2.0)
-        .child(text(&book.title).font(face(13.0, 600.0, 18.0)).color(p.ink).w_full().truncate())
+        .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate())
         .child(row().gap(8.0).justify_between()
             .child(text(&book.author).font(face(12.0, 400.0, 16.0)).color(p.label).shrink().truncate())
             .child(text(standing(book)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)));
@@ -409,9 +416,9 @@ fn narrows(cell: El) -> El {
 fn table(s: &App, p: &Palette) -> El {
     let (shown, shown_rev) = s.shown_indices();
     let head = |key: &'static str, name: &str, width: Option<f32>, by: SortBy| {
-        let sorted = (s.table_sort.by == by).then_some(!s.table_sort.down);
+        let sorted = s.table_sort.filter(|sort| sort.by == by).map(|sort| !sort.down);
         let cell = text(name).key(key).role("columnheader").font(italic(13.0, 16.0)).color(p.label).sorted(sorted)
-            .on_press(move |s: &mut App| s.table_sort = Sort { by, down: s.table_sort.by == by && !s.table_sort.down });
+            .on_press(move |s: &mut App| s.sort_table(by));
         match width {
             Some(width) => cell.w(width),
             None => cell.grow(1.0).min_w(0.0),
@@ -432,7 +439,7 @@ fn table(s: &App, p: &Palette) -> El {
     for column in &s.data.columns {
         let id = column.id;
         let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(13.0, 16.0)).color(p.label)
-            .on_press(move |s: &mut App| s.table_sort = Sort { by: SortBy::Column(id), down: s.table_sort.by == SortBy::Column(id) && !s.table_sort.down });
+            .on_press(move |s: &mut App| s.sort_table(SortBy::Column(id)));
         header = header.child(cell.w(140.0));
     }
     let header = header.on_secondary_press(|s: &mut App, press, tx: &mut Tx| actions::column_menu(s, press, tx));
@@ -559,7 +566,7 @@ fn highlights(s: &App, p: &Palette) -> El {
                     let about = row().w(296.0).gap(16.0)
                         .child(cover(s, book, 56.0, 84.0, false))
                         .child(col().max_w(224.0).gap(2.0).pt(2.0)
-                            .child(text(&book.title).font(face(15.0, 600.0, 20.0)).color(p.ink).max_w(224.0).truncate())
+                            .child(text(&book.title).font(face(15.0, 500.0, 20.0)).color(p.ink).max_w(224.0).truncate())
                             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label).max_w(224.0).truncate())
                             .child(text(plural(mark_indices.len(), "highlight", "highlights")).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
                     let quotes = col().w(600.0).gap(24.0).children(mark_indices.iter().map(|&idx| quote(&s.data.highlights[idx], &p)));

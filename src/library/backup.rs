@@ -19,6 +19,11 @@ use std::process::Command;
 
 pub const RECORDS: &str = "library.json";
 const COVERS: &str = ".ribbon/covers";
+/// The parts of the records that say what the books are. The other parts say what their
+/// reader did with them.
+const ABOUT_BOOKS: [&str; 4] = ["books", "columns", "tags", "cells"];
+/// The same for the fields of one book.
+const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_index", "description", "published", "translator"];
 /// GitHub takes no file larger than 100 MB.
 const LARGEST: u64 = 95_000_000;
 
@@ -821,28 +826,54 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     write_if_changed(&root.join(LAST), now.to_string().as_bytes())
 }
 
-/// Fetches a backup from GitHub into a folder that is not there yet.
-pub fn restore(repository: &str, into: &Path) -> Result<(), String> {
+/// Fetches a backup from GitHub into a folder that is not there yet. With `books_only`, the
+/// library is for a reader other than the one who made the backup.
+pub fn restore(repository: &str, into: &Path, books_only: bool) -> Result<(), String> {
     let parent = into.parent().ok_or("The library needs a folder to go in.")?;
     fs::create_dir_all(parent).map_err(fail)?;
-    run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy()]).map(drop)
+    run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy()])?;
+    if books_only {
+        // A folder that kept the marks would open as a full restore on the next try.
+        only_books(into).inspect_err(|_| drop(fs::remove_dir_all(into)))?;
+    }
+    Ok(())
+}
+
+/// Takes from a fetched backup all that its reader did with the books: the highlights, the
+/// notes, the bookmarks, the places, the ratings and the statistics. The folder also stops
+/// being a repository, so that the new library does not go to that reader's GitHub.
+fn only_books(root: &Path) -> Result<(), String> {
+    fs::remove_dir_all(root.join(".git")).map_err(fail)?;
+    let file = root.join(RECORDS);
+    // A repository of book files with no records has nothing of a reader in it.
+    let Ok(text) = fs::read_to_string(&file) else { return Ok(()) };
+    let mut records: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
+    records.retain(|part, _| ABOUT_BOOKS.contains(&part.as_str()));
+    for book in records.get_mut("books").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+        if let Some(fields) = book.as_object_mut() {
+            fields.retain(|field, _| ABOUT_A_BOOK.contains(&field.as_str()));
+        }
+    }
+    fs::write(&file, serde_json::to_string_pretty(&records).map_err(fail)?).map_err(fail)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::db::{Highlight, Place, Read};
+    use crate::book::Meta;
+    use crate::library::db::{Highlight, Place, Read, Status};
     use serde_json::{Value, json};
+
+    const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
 
     #[test]
     fn a_library_comes_back_from_its_records_and_its_commits() {
         let scratch = std::env::temp_dir().join(format!("ribbon-backup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         let (first, second, remote) = (scratch.join("first"), scratch.join("second"), scratch.join("remote.git"));
-        let book = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
         let lib = Library::open(&first).unwrap();
         fs::create_dir_all(first.join("Sea stories")).unwrap();
-        fs::write(first.join("Sea stories/heart.fb2"), book).unwrap();
+        fs::write(first.join("Sea stories/heart.fb2"), BOOK).unwrap();
         lib.sync(10).unwrap();
         let id = lib.db.books().unwrap()[0].id;
         let place = Place { chapter: 0, block: 0, offset: 4 };
@@ -907,6 +938,43 @@ mod tests {
         import(&lib).unwrap();
         let b = lib.db.books().unwrap().into_iter().find(|b| b.path == "A/B.fb2").unwrap();
         assert_eq!(b.tags, ["sea"]);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn another_reader_gets_the_books_and_not_the_marks() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-books-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let (first, second) = (scratch.join("first"), scratch.join("second"));
+        let lib = Library::open(&first).unwrap();
+        fs::write(first.join("heart.fb2"), BOOK).unwrap();
+        lib.sync(10).unwrap();
+        let id = lib.db.books().unwrap()[0].id;
+        lib.db.set_meta(id, &Meta { title: "Heart of Darkness (1899)".into(), tags: vec!["sea".into()], ..Meta::default() }).unwrap();
+        lib.db.set_cover(id, b"a cover").unwrap();
+        lib.db.set_status(id, Status::Finished).unwrap();
+        lib.db.set_rating(id, 4).unwrap();
+        let place = Place { chapter: 0, block: 0, offset: 4 };
+        lib.db.add_highlight(&Highlight { book: id, start: place, end: place, text: "Nellie".into(), note: "A yawl.".into(), created: 20, ..Highlight::default() }).unwrap();
+        lib.db.add_reading(Read { book: id, day: 739_000, seconds: 600, words: 2_400 }).unwrap();
+        lib.db.set_setting("layout", "table").unwrap();
+
+        run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(first.join(".gitignore"), format!("{DB_NAME}*\n")).unwrap();
+        commit(&lib).unwrap();
+        run(&scratch, "git", &["clone", "-q", "first", "second"]).unwrap();
+        only_books(&second).unwrap();
+
+        assert!(!second.join(".git").exists(), "the copy must not go to the first reader's GitHub");
+        let copy = Library::open(&second).unwrap();
+        copy.sync(30).unwrap();
+        import(&copy).unwrap();
+        let books = copy.db.books().unwrap();
+        assert_eq!((books[0].title.as_str(), books[0].tags.as_slice(), books[0].has_cover), ("Heart of Darkness (1899)", ["sea".to_string()].as_slice(), true));
+        assert_eq!((books[0].status, books[0].rating, books[0].added), (Status::None, 0, 30));
+        assert!(copy.db.highlights(None).unwrap().is_empty());
+        assert!(copy.db.reading().unwrap().is_empty());
+        assert_eq!(copy.db.setting("layout"), None);
         let _ = fs::remove_dir_all(&scratch);
     }
 }

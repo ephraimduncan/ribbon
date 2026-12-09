@@ -1,10 +1,12 @@
 //! Ribbon, an ebook reader.
 
 mod actions;
+mod bible;
 mod book;
 #[cfg(debug_assertions)]
 mod demo;
 mod fetch;
+mod find;
 mod hash;
 mod keys;
 mod library;
@@ -14,7 +16,7 @@ mod theme;
 mod ui;
 mod views;
 
-use rune::{AppSpec, Chrome};
+use rune::{AppSpec, Chrome, MenuItem, Tx};
 use state::App;
 
 fn main() {
@@ -38,6 +40,7 @@ fn main() {
             ("book", demo::book),
             ("reader-scroll", demo::reader_scroll),
             ("reader-night", demo::reader_night),
+            ("reader-bible", demo::reader_bible),
             ("fetch", demo::fetch),
             ("stats", demo::stats),
             ("book-stats", demo::book_stats),
@@ -63,16 +66,27 @@ fn main() {
             }
             let read = s.reader.as_mut().is_some_and(|r| r.tick(clock, tx));
             let fetched = fetch::poll(s);
+            let found = find::poll(s);
             let restored = s.finish_restore();
-            copied || read || fetched || restored || s.backup_news()
+            copied || read || fetched || found || restored || s.backup_news()
         }),
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)
     };
+    rune::set_app_icon(include_bytes!("../assets/logo/icon.png")).expect("the app icon is a PNG");
     rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((20.0, 20.0)), drag_regions: true })
+        .menu_item(view_item("Actual Size", "mod+0", |s, _| s.set_zoom(1.0)))
+        .menu_item(view_item("Zoom In", "mod+=", |s, _| s.set_zoom(s.zoom + 0.1)))
+        .menu_item(view_item("Zoom Out", "mod+-", |s, _| s.set_zoom(s.zoom - 0.1)))
+        .menu_item(MenuItem::separator().menu("View"))
+        .menu_item(view_item("Zen Mode", "mod+shift+f", reader::view::toggle_zen))
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
         .run();
+}
+
+fn view_item(title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem<App> {
+    MenuItem::new(title, action).menu("View").key_equivalent(keys.parse().expect("a valid shortcut"))
 }
 
 /// A headless run draws a scene, so it must not open the library of the person at the keyboard.

@@ -4,7 +4,8 @@ pub mod flow;
 pub mod lines;
 pub mod view;
 
-use crate::book::{Book, Kind, count_words, html::{find_ascii_ci, find_byte, find_byte2}};
+use crate::bible::{self, Bible};
+use crate::book::{Book, Kind, count_words, html::{find_ascii_ci, find_byte, find_byte2}, roman};
 use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
@@ -163,6 +164,8 @@ pub const BODY_TOP: f32 = 40.0;
 pub const FOOT: f32 = 90.0;
 pub const PAGE_GAP: f32 = 96.0;
 pub const SIDE: f32 = 320.0;
+/// The least width that the panels leave to the book.
+const BOOK_LEAST: f32 = 360.0;
 /// Where the scroll layout's first line sits under the toolbar's band.
 pub const SCROLL_TOP: f32 = 60.0;
 
@@ -175,6 +178,7 @@ pub struct Reader {
     pub bar: Bar,
     pub panel: Option<Panel>,
     pub appearance: bool,
+    pub bible: Bible,
     pub highlights: Vec<Highlight>,
     /// The colour and the stroke of the next highlight: those of the last one made.
     pub pen: Pen,
@@ -187,6 +191,8 @@ pub struct Reader {
     pub ended: bool,
     /// The picture opened to fill the window, by its name in the book's file.
     pub zoomed: Option<String>,
+    /// Only the text shows. The window goes to full screen when this starts, and back when it stops.
+    pub zen: bool,
     /// Highlights made in this sitting, newest last, for ⌘Z.
     pub undo: Vec<i64>,
     pub find: TextEdit,
@@ -338,13 +344,16 @@ impl Reader {
             Some((*Tint::ALL.get(tint.parse::<usize>().ok()?)?, *Stroke::ALL.get(stroke.parse::<usize>().ok()?)?))
         });
         let init_window = (1440.0f32, 900.0f32);
-        let init_ty = type_for(&look, publisher, init_window, false);
+        let bible = Bible::new(&lib.db);
+        let init_bible = if bible.open { bible.width.clamp(bible::NARROWEST, (init_window.0 - BOOK_LEAST).max(bible::NARROWEST)).round() } else { 0.0 };
+        let init_ty = type_for(&look, publisher, init_window, false, init_bible);
         let mut reader = Reader {
             highlights: lib.db.highlights(Some(row.id)).unwrap_or_default(),
             pen: pen.unwrap_or_default(),
             words: total_words,
             moved: Cell::new((crate::state::now(), row.progress)),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
+            bible,
             flow: RefCell::new(Flow::with_chapter_bytes(init_ty, &book, chapter_bytes)),
             row,
             book,
@@ -358,6 +367,7 @@ impl Reader {
             marked: None,
             ended: false,
             zoomed: None,
+            zen: false,
             undo: Vec::new(),
             find: TextEdit::new(""),
             found: Vec::new(),
@@ -408,12 +418,35 @@ impl Reader {
         }
     }
 
+    /// The width of the window less the side panel.
+    fn room(&self) -> f32 {
+        self.window.get().0 - if self.panel.is_some() { SIDE } else { 0.0 }
+    }
+
+    /// The width that the Bible takes from the book: nothing while it is shut.
+    pub fn bible_width(&self) -> f32 {
+        if !self.bible.open {
+            return 0.0;
+        }
+        self.bible.width.clamp(bible::NARROWEST, (self.room() - BOOK_LEAST).max(bible::NARROWEST)).round()
+    }
+
+    fn margin_in(&self, room: f32) -> f32 {
+        (room * self.look.margin()).round().max(32.0)
+    }
+
+    /// The margin of the page with no Bible beside it. The line over the scroll layout keeps
+    /// this margin, so that it stays in place when the Bible opens.
+    pub fn still_margin(&self) -> f32 {
+        self.margin_in(self.room())
+    }
+
     pub fn spread(&self) -> Spread {
-        spread_for(&self.look, self.window.get(), self.panel.is_some())
+        spread_for(&self.look, self.window.get(), self.panel.is_some(), self.bible_width())
     }
 
     fn ty(&self) -> Type {
-        type_for(&self.look, self.publisher, self.window.get(), self.panel.is_some())
+        type_for(&self.look, self.publisher, self.window.get(), self.panel.is_some(), self.bible_width())
     }
 
     /// Lays the book out again when the type or the column has changed.
@@ -594,6 +627,18 @@ impl Reader {
         self.jump = Some(self.place);
         self.picked = None;
         self.marked = None;
+    }
+
+    /// How far under the top of the scroll a block of the open chapter is, as near as the
+    /// layout tells: the first block on screen can be part of the way off it.
+    pub fn depth_of(&self, place: Place) -> f32 {
+        let height = self.window.get().1 - BAR_HEIGHT;
+        if place.chapter != self.place.chapter {
+            return (height * 0.4).round();
+        }
+        let column = self.column(place.chapter);
+        let under = column.tops.get(place.block).zip(column.tops.get(self.place.block)).map_or(0.0, |(at, top)| at - top);
+        under.clamp(SCROLL_TOP, (height * 0.6).round())
     }
 
     /// The row of the scroll layout that holds a block.
@@ -958,8 +1003,8 @@ impl Reader {
 /// Points a second: a line of 18-point type every two seconds.
 const AUTO_SPEED: f32 = 14.0;
 
-fn spread_for(look: &Look, (width, height): (f32, f32), has_panel: bool) -> Spread {
-    let room = width - if has_panel { SIDE } else { 0.0 };
+fn spread_for(look: &Look, (width, height): (f32, f32), has_panel: bool, bible_width: f32) -> Spread {
+    let room = width - if has_panel { SIDE } else { 0.0 } - bible_width;
     let line = look.line();
     let lines = ((height - HEAD - BODY_TOP - FOOT) / line).floor().max(4.0);
     let margin = (room * look.margin()).round().max(32.0);
@@ -970,8 +1015,8 @@ fn spread_for(look: &Look, (width, height): (f32, f32), has_panel: bool) -> Spre
     Spread { pages, margin, gap, column, height: lines * line }
 }
 
-fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), has_panel: bool) -> Type {
-    let spread = spread_for(look, window, has_panel);
+fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), has_panel: bool, bible_width: f32) -> Type {
+    let spread = spread_for(look, window, has_panel, bible_width);
     let family = match look.font {
         Font::Literata => "Literata",
         Font::Newsreader => "Newsreader",
@@ -999,23 +1044,6 @@ pub fn numbered(title: &str) -> (Option<u32>, String) {
         Some(n) if named => (Some(n), tail.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string()),
         _ => (None, title.to_string()),
     }
-}
-
-fn roman(word: &str) -> Option<u32> {
-    if word.is_empty() || word.len() > 9 {
-        return None;
-    }
-    let value = |c: char| match c.to_ascii_uppercase() {
-        'I' => Some(1),
-        'V' => Some(5),
-        'X' => Some(10),
-        'L' => Some(50),
-        'C' => Some(100),
-        _ => None,
-    };
-    let digits: Option<Vec<u32>> = word.chars().map(value).collect();
-    let digits = digits?;
-    Some(digits.iter().enumerate().map(|(i, d)| if digits.get(i + 1).is_some_and(|next| next > d) { -(*d as i32) } else { *d as i32 }).sum::<i32>() as u32)
 }
 
 #[cfg(test)]

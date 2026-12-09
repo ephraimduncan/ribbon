@@ -2,6 +2,7 @@
 
 use crate::book::{self, html::find_byte};
 use crate::fetch::Fetch;
+use crate::find::Find;
 use crate::hash::{FastMap, FastSet};
 use crate::library::Library;
 use crate::library::backup;
@@ -80,8 +81,8 @@ pub enum Naming {
     Column,
     /// The repository on GitHub to make for the backup.
     Backup,
-    /// The repository on GitHub to fetch a library from.
-    Restore,
+    /// The repository on GitHub to fetch a library from: all of it, or only its books.
+    Restore { books_only: bool },
 }
 
 /// Where the backup of the library stands.
@@ -243,9 +244,12 @@ pub struct App {
     pub data_rev: u64,
     pub index: Index,
     pub nav: Nav,
+    /// The size of everything in the window, as a browser's page zoom: 1 is the design's size.
+    pub zoom: f32,
     pub table: bool,
     pub grid_sort: Sort,
-    pub table_sort: Sort,
+    /// The column that the table is sorted by, once one is chosen.
+    pub table_sort: Option<Sort>,
     pub search: TextEdit,
     pub highlight_search: TextEdit,
     /// The shelf the books on screen are narrowed to, with the empty name for the books on none.
@@ -267,6 +271,7 @@ pub struct App {
     pub sheet: Option<Sheet>,
     pub reader: Option<Reader>,
     pub fetch: Option<Fetch>,
+    pub find: Option<Find>,
     /// Books waiting to be copied in, and how many there were when the copying began.
     pub incoming: VecDeque<PathBuf>,
     pub incoming_total: usize,
@@ -305,9 +310,10 @@ impl App {
             data_rev: 0,
             index: Index::default(),
             nav: Nav::All,
+            zoom: 1.0,
             table: false,
             grid_sort: Sort { by: SortBy::Opened, down: true },
-            table_sort: Sort { by: SortBy::Added, down: true },
+            table_sort: None,
             search: TextEdit::new(""),
             highlight_search: TextEdit::new(""),
             shelf: None,
@@ -324,6 +330,7 @@ impl App {
             sheet: None,
             reader: None,
             fetch: None,
+            find: None,
             incoming: VecDeque::new(),
             incoming_total: 0,
             notice: None,
@@ -359,6 +366,9 @@ impl App {
                     self.notice = Some(e);
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
+                if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
+                    self.zoom = zoom.clamp(0.8, 1.3);
+                }
                 self.folded = lib.db.setting("folded").unwrap_or_default().split('|').filter(|title| !title.is_empty()).map(String::from).collect();
                 self.lib = Some(lib);
                 self.ask_backup = None;
@@ -489,14 +499,15 @@ impl App {
         news
     }
 
-    /// Fetches a backup from GitHub into the place where the library goes, on a thread.
-    pub fn restore(&mut self, repository: String) {
+    /// Fetches a backup from GitHub into the place where the library goes, on a thread. With
+    /// `books_only`, what its reader did with the books stays behind.
+    pub fn restore(&mut self, repository: String, books_only: bool) {
         let (send, done) = std::sync::mpsc::channel();
         let (into, waker) = (self.location.clone(), self.waker.clone());
         self.notice = Some(format!("Fetching {repository} from GitHub…"));
         self.restoring = Some(done);
         std::thread::spawn(move || {
-            let _ = send.send(backup::restore(&repository, &into).map(|()| into));
+            let _ = send.send(backup::restore(&repository, &into, books_only).map(|()| into));
             if let Some(wake) = waker {
                 wake();
             }
@@ -641,6 +652,17 @@ impl App {
         }
     }
 
+    /// The order of the books on screen. The table keeps the order of its page until a press
+    /// on the name of a column: the book read last is first in "Reading now", and the book
+    /// added last is first in the other pages.
+    fn sort(&self) -> Sort {
+        if !self.table {
+            return self.grid_sort;
+        }
+        let by = if self.nav == Nav::Reading { SortBy::Opened } else { SortBy::Added };
+        self.table_sort.unwrap_or(Sort { by, down: true })
+    }
+
     /// Cached sorted indices of the books on screen, plus a version number that bumps whenever
     /// the list changes.
     pub fn shown_indices(&self) -> (Rc<Vec<usize>>, u64) {
@@ -650,7 +672,7 @@ impl App {
 
     /// Cached sorted indices, version number, and "Continue reading" hero `(pos_in_shown, book_idx)`.
     pub fn shown_with_hero(&self) -> (Rc<Vec<usize>>, u64, Option<(usize, usize)>) {
-        let sort = if self.table { self.table_sort } else { self.grid_sort };
+        let sort = self.sort();
         {
             let cache = self.shown_cache.borrow();
             if cache.data_rev == self.data_rev
@@ -954,6 +976,21 @@ impl App {
         if let Some(lib) = &self.lib {
             let _ = lib.db.set_setting("layout", if table { "table" } else { "covers" });
         }
+    }
+
+    /// Sets the zoom in steps of 10%, from 80% to 130%, and remembers it. More zoom clips the
+    /// columns of the library in a window of the default size.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = ((zoom * 10.0).round() / 10.0).clamp(0.8, 1.3);
+        if let Some(lib) = &self.lib {
+            let _ = lib.db.set_setting("zoom", &self.zoom.to_string());
+        }
+    }
+
+    /// A press on the name of a column sorts the table by it, and a second press turns the order.
+    pub fn sort_table(&mut self, by: SortBy) {
+        let down = self.table_sort.is_some_and(|sort| sort.by == by && !sort.down);
+        self.table_sort = Some(Sort { by, down });
     }
 
     pub fn go(&mut self, nav: Nav) {

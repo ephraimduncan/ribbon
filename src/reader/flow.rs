@@ -6,7 +6,7 @@ use super::lines::{Breaker, Face, cuts_into, faces, has_break_dash};
 #[cfg(test)]
 use super::lines::Line;
 use crate::book::html::Align;
-use crate::book::{Block, Book, Kind};
+use crate::book::{Block, Book, Chapter, Kind, Mark, label_of, numbers_a_part};
 use crate::hash::{FastMap, FastSet};
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use rune::text::{Run, TextSystem};
@@ -61,6 +61,11 @@ impl Type {
         self.size * 1.5
     }
 
+    /// The room between the bullet or the number of a list item and its text.
+    pub fn marker_gap(&self) -> f32 {
+        (self.size * 0.4).round()
+    }
+
     /// A chapter's title, and the room one line of it takes: 44 on 48 beside 18.
     pub fn title(&self) -> TextStyle {
         let size = (self.size * 44.0 / 18.0).round();
@@ -83,8 +88,10 @@ pub const TITLE_FOOT: f32 = 38.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    /// The head of a chapter: a small label over a large title.
-    Opening { label: String, title: String },
+    /// The head of a chapter: a small label over a large title. One of the two can be empty.
+    /// `italic` is the parts of the title that the book sets in italics, and `hang` is how
+    /// far the lines after the first stand in.
+    Opening { label: String, title: String, italic: Vec<Range<usize>>, hang: f32 },
     /// A heading inside a chapter, with one empty line over it.
     Heading,
     Text { quote: bool },
@@ -160,19 +167,43 @@ pub struct Laid {
     pub shape: Shape,
     lines: Vec<LineSpan>,
     caps: u32,
+    /// How far the first line stands in from the others. It stands out to the left of them
+    /// where this is less than 0.
     pub indent: f32,
+    /// The bullet or the number of a list item. It stands at the left of the first line, in
+    /// the room that `hang` gives it, and is not in `display`.
+    pub marker: String,
+    /// Where a press on the marker leads, as a link in `links` does.
+    pub marker_link: Option<String>,
+    /// How far the lines stand in from the left: those of a list item, and those under the
+    /// first line of a hanging indent.
+    pub hang: f32,
     pub height: f32,
+    /// How much of the height is empty room under the last line.
+    pub air: f32,
     pub align: Align,
     /// Set in the caption's smaller type.
     pub small: bool,
-    extra_space: bool,
     composed: OnceCell<Composed>,
 }
 
 impl Laid {
     /// A block with no text of its own.
     fn bare(shape: Shape, height: f32) -> Laid {
-        Laid { shape, lines: vec![LineSpan::new(0, 0, false)], caps: 0, indent: 0.0, height, align: Align::Start, small: false, extra_space: false, composed: OnceCell::new() }
+        Laid {
+            shape,
+            lines: vec![LineSpan::new(0, 0, false)],
+            caps: 0,
+            indent: 0.0,
+            marker: String::new(),
+            marker_link: None,
+            hang: 0.0,
+            height,
+            air: 0.0,
+            align: Align::Start,
+            small: false,
+            composed: OnceCell::new(),
+        }
     }
 
     #[cfg(test)]
@@ -202,12 +233,24 @@ impl Laid {
             let heading = self.shape == Shape::Heading;
             let caps = self.caps as usize;
             let mut out = compose_spans(&block.text, &self.lines, caps);
-            if !heading && (!block.marks.is_empty() || caps > 0) {
+            if heading {
+                if block.marks.iter().any(|mark| mark.italic) {
+                    let italics: Vec<Mark> = block.marks.iter().filter(|mark| mark.italic).map(|mark| Mark { bold: false, ..mark.clone() }).collect();
+                    let block_faces = faces(&block.text, &italics, 0);
+                    out.spans = block_faces
+                        .iter()
+                        .filter(|(_, face)| *face != Face::Regular)
+                        .map(|(range, face)| (out.display_at(range.start)..out.display_at(range.end), *face))
+                        .filter(|(range, _)| !range.is_empty())
+                        .collect();
+                }
+            } else if !block.marks.is_empty() || caps > 0 {
                 let block_faces = faces(&block.text, &block.marks, caps);
                 out.spans = block_faces
                     .iter()
                     .filter(|(_, face)| *face != Face::Regular)
                     .map(|(range, face)| (out.display_at(range.start)..out.display_at(range.end), *face))
+                    .filter(|(range, _)| !range.is_empty())
                     .collect();
             }
             if !block.links.is_empty() {
@@ -215,12 +258,9 @@ impl Laid {
                     .links
                     .iter()
                     .filter_map(|link| {
-                        let target = match link.to {
-                            Some((chapter, block)) => format!("to:{chapter}:{block}"),
-                            None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => format!("web:{}", link.href),
-                            None => return None,
-                        };
-                        Some((out.display_at(link.range.start)..out.display_at(link.range.end), target))
+                        let target = link_target(link)?;
+                        let range = out.display_at(link.range.start)..out.display_at(link.range.end);
+                        (!range.is_empty()).then_some((range, target))
                     })
                     .collect();
             }
@@ -280,6 +320,12 @@ impl FaceKey {
     #[inline]
     fn of(style: TextStyle, family: &'static str, epoch: u64) -> FaceKey {
         FaceKey { epoch, family, size: style.size.to_bits(), weight: style.weight.to_bits(), italic: style.italic }
+    }
+
+    #[inline]
+    fn style(self, line_height: f32) -> TextStyle {
+        let base = TextStyle { line_height, ..TextStyle::new(f32::from_bits(self.size), f32::from_bits(self.weight)) }.family(Family::Named(self.family));
+        if self.italic { base.italic() } else { base }
     }
 }
 
@@ -724,6 +770,7 @@ fn break_from_words(
     words: &[WordRun],
     width: f32,
     indent: f32,
+    skip: usize,
     do_hyphenate: bool,
     metrics: &mut FontMetrics,
     ts: &mut TextSystem,
@@ -733,13 +780,14 @@ fn break_from_words(
 ) -> Vec<LineSpan> {
     let bytes = text.as_bytes();
     let len = bytes.len();
+    let skip = skip.min(len);
     let mut lines = Vec::with_capacity((len / 64).max(1));
     let space_w = metrics.space;
     let hyphen_w = metrics.hyphen;
     let min_hyphen_room = metrics.min_hyphen_room;
-    let mut start = 0usize;
+    let mut start = skip;
     let mut used = 0.0f32;
-    let mut end = 0usize;
+    let mut end = skip;
 
     for &w in words {
         let mut word_start = w.start();
@@ -841,6 +889,7 @@ fn break_single_face(
     text: &str,
     width: f32,
     indent: f32,
+    skip: usize,
     do_hyphenate: bool,
     metrics: &mut FontMetrics,
     ts: &mut TextSystem,
@@ -851,14 +900,15 @@ fn break_single_face(
 ) -> Vec<LineSpan> {
     let bytes = text.as_bytes();
     let len = bytes.len();
+    let skip = skip.min(len);
     let mut lines = Vec::with_capacity((len / 64).max(1));
     let space_w = metrics.space;
     let hyphen_w = metrics.hyphen;
     let min_hyphen_room = metrics.min_hyphen_room;
-    let mut start = 0usize;
+    let mut start = skip;
     let mut used = 0.0f32;
-    let mut end = 0usize;
-    let mut at = 0usize;
+    let mut end = skip;
+    let mut at = skip;
 
     while at < len {
         let mut p = at;
@@ -1132,7 +1182,8 @@ impl Flow {
             for (ch, slot) in self.columns.iter_mut().enumerate() {
                 let Some(col_rc) = slot else { continue };
                 let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. }));
-                if line_changed && has_opening_or_pic {
+                let page_mode_changed = (old.page > 0.0) != (ty.page > 0.0);
+                if line_changed && (has_opening_or_pic || (page_mode_changed && labels_next(book, ch))) {
                     *slot = None;
                     if ch < self.next_pending {
                         self.next_pending = ch;
@@ -1148,23 +1199,29 @@ impl Flow {
                                 if laid.height > 0.0 {
                                     laid.height = grid;
                                 }
+                                laid.air = 0.0;
                             }
                             Shape::Heading => {
                                 laid.height = laid.lines.len() as f32 * grid + grid;
+                                laid.air = 0.0;
                             }
                             Shape::Text { .. } => {
                                 if laid.small {
-                                    laid.height = (laid.lines.len() as f32 * small_line / grid).ceil() * grid + grid;
+                                    let inked = laid.lines.len() as f32 * small_line;
+                                    laid.height = (inked / grid).ceil() * grid + grid;
+                                    laid.air = laid.height - inked;
                                 } else {
                                     let is_para = chapter_blocks.get(i).is_some_and(|b| b.paragraph);
+                                    let inked = laid.lines.len() as f32 * grid;
                                     let apart = if !self.indented && is_para { apart_space } else { 0.0 };
-                                    let extra = if laid.extra_space { apart_space } else { 0.0 };
-                                    laid.height = laid.lines.len() as f32 * grid + apart + extra;
+                                    laid.height = inked + apart;
+                                    laid.air = apart;
                                 }
                             }
                             Shape::Opening { .. } | Shape::Picture { .. } => {}
                         }
                     }
+                    apply_spacing(chapter_blocks, &mut blocks, self.indented, apart_space);
                 }
                 let (tops, height) = stack_blocks(&blocks, page);
                 *slot = Some(Rc::new(Column { blocks, tops, height }));
@@ -1210,7 +1267,13 @@ impl Flow {
         if let Some(column) = self.laid(chapter) {
             return column;
         }
-        let blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(chapter, &c.blocks, size)).unwrap_or_default();
+        let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(chapter, &c.blocks, size)).unwrap_or_default();
+        // A scroll shows such a label over the title it belongs to. Pages keep the page that
+        // the book gives it.
+        if self.ty.page == 0.0 && labels_next(book, chapter) {
+            let label = &book.chapters[chapter].blocks[0];
+            blocks[0] = CACHE.with_borrow_mut(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
+        }
         let (tops, height) = stack_blocks(&blocks, self.ty.page);
         let column = Rc::new(Column { blocks, tops, height });
         if let Some(slot) = self.columns.get_mut(chapter) {
@@ -1302,7 +1365,17 @@ impl Flow {
         let mut by_key: FastMap<FaceKey, (Vec<(u8, u8)>, Vec<&str>)> = FastMap::default();
         for (i, block) in blocks.iter().enumerate() {
             match block.kind {
-                Kind::Heading(_) if i > 0 => collect(ts, fonts, &mut by_key, self.ty.family, epoch, self.ty.heading(), &block.text),
+                Kind::Heading(level) if i > 0 || level == 6 => {
+                    if block.marks.iter().any(|m| m.italic) {
+                        let italics: Vec<Mark> = block.marks.iter().filter(|m| m.italic).map(|m| Mark { bold: false, ..m.clone() }).collect();
+                        for (range, face) in faces(&block.text, &italics, 0) {
+                            let style = if face == Face::Italic { self.ty.heading().italic() } else { self.ty.heading() };
+                            collect(ts, fonts, &mut by_key, self.ty.family, epoch, style, &block.text[range]);
+                        }
+                    } else {
+                        collect(ts, fonts, &mut by_key, self.ty.family, epoch, self.ty.heading(), &block.text);
+                    }
+                }
                 Kind::Para | Kind::Quote => {
                     let ty = if block.small { small_ty } else { self.ty };
                     if block.marks.is_empty() {
@@ -1331,8 +1404,6 @@ impl Flow {
         let small_ty = ty.small();
         let body_style = ty.body();
         let body_key = FaceKey::of(body_style, ty.family, epoch);
-        let heading_style = ty.heading();
-        let heading_key = FaceKey::of(heading_style, ty.family, epoch);
         let title_style = ty.title();
         let indented = self.indented;
         let hyphenate = self.hyphenate;
@@ -1348,6 +1419,16 @@ impl Flow {
         let mut new_words: Vec<WordRun> = if building { Vec::with_capacity(blocks.len() * 16) } else { Vec::new() };
         let mut new_blocks: Vec<MeasuredBlock> = if building { Vec::with_capacity(blocks.len()) } else { Vec::new() };
 
+        // "Chapter 12" over the chapter's name, in two headings, is one opening. "Notes" over
+        // "Chapter 1" is not: there the second heading starts a part of the chapter.
+        let joined = match blocks {
+            [label, title, ..] => matches!(label.kind, Kind::Heading(1..=5)) && matches!(title.kind, Kind::Heading(_)) && !label.text.contains('\n') && (numbers_a_part(&label.text) || !numbers_a_part(&title.text)),
+            _ => false,
+        };
+        // A title page or a dedication has its text in the middle, and its headings stay there.
+        let mut text_blocks = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
+        let middle = text_blocks.peek().is_some() && text_blocks.all(|block| block.align == Align::Center);
+
         // Single thread-local borrow for the entire chapter.
         CACHE.with_borrow_mut(|cache| {
             if building {
@@ -1355,43 +1436,57 @@ impl Flow {
             }
             let SharedCache { ts, fonts, hyphens, raw_cuts, cuts_buf } = cache;
             fonts.entry(body_key).or_insert_with(|| FontMetrics::new(ts, body_style));
+            let hangs = compute_hangs(blocks, ty, small_ty, epoch, ts, fonts);
 
             for (i, block) in blocks.iter().enumerate() {
                 let after_text = out.last().is_some_and(|l| matches!(l.shape, Shape::Text { .. }));
                 let opens = out.iter().rposition(|l| l.height > 0.0).is_some_and(|last| matches!(out[last].shape, Shape::Opening { .. }));
-                let is_heading = |b: &Block| matches!(b.kind, Kind::Heading(_));
                 let cached_block = existing_measured.as_ref().and_then(|m| m.blocks.get(i).copied());
-                let laid = match block.kind {
-                    Kind::Heading(_) if i == 0 && !block.text.contains('\n') && blocks.get(1).is_some_and(is_heading) => {
-                        lay_opening_cached(&format!("{}\n{}", block.text, blocks[1].text), title_style, ty.column, ty.line, ts, cached_block, building.then_some(&mut new_blocks))
+                let mut laid = match block.kind {
+                    Kind::Heading(_) if i == 0 && joined => {
+                        lay_opening_cached(&block.text, &blocks[1].text, &blocks[1], title_style, ty.column, ty.line, ts, cached_block, building.then_some(&mut new_blocks))
                     }
-                    Kind::Heading(_) if i == 1 && !blocks[0].text.contains('\n') && is_heading(&blocks[0]) => {
+                    Kind::Heading(_) if i == 1 && joined => {
                         if building {
                             new_blocks.push(MeasuredBlock::Other);
                         }
                         Laid::bare(Shape::Gap, 0.0)
                     }
-                    Kind::Heading(_) if i == 0 => {
-                        lay_opening_cached(&block.text, title_style, ty.column, ty.line, ts, cached_block, building.then_some(&mut new_blocks))
+                    Kind::Heading(1..=5) if i == 0 => {
+                        let (label, title) = label_of(&block.text);
+                        lay_opening_cached(label, title, block, title_style, ty.column, ty.line, ts, cached_block, building.then_some(&mut new_blocks))
                     }
                     Kind::Heading(_) => {
-                        let lines = match (existing_measured.as_ref(), cached_block) {
-                            (Some(m), Some(MeasuredBlock::Single { start, end, key })) => {
-                                let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, heading_style));
-                                break_from_words(&block.text, &m.words[start as usize..end as usize], ty.column - 1.0, 0.0, false, metrics, ts, hyphens, raw_cuts, cuts_buf)
-                            }
-                            _ => {
-                                let metrics = fonts.entry(heading_key).or_insert_with(|| FontMetrics::new(ts, heading_style));
-                                let ws = new_words.len() as u32;
-                                let lines = break_single_face(&block.text, ty.column - 1.0, 0.0, false, metrics, ts, hyphens, raw_cuts, cuts_buf, &mut new_words);
-                                if building {
-                                    new_blocks.push(MeasuredBlock::Single { start: ws, end: new_words.len() as u32, key: heading_key });
-                                }
-                                lines
-                            }
-                        };
-                        let height = lines.len() as f32 * ty.line + ty.line;
-                        Laid { shape: Shape::Heading, lines, caps: 0, indent: 0.0, height, align: Align::Start, small: false, extra_space: false, composed: OnceCell::new() }
+                        lay_text_block(
+                            block,
+                            Shape::Heading,
+                            0.0,
+                            0,
+                            hangs[i],
+                            ty,
+                            small_ty,
+                            epoch,
+                            indented,
+                            false,
+                            extra,
+                            existing_measured.as_ref(),
+                            cached_block,
+                            building,
+                            &mut new_words,
+                            &mut new_blocks,
+                            fonts,
+                            ts,
+                            hyphens,
+                            raw_cuts,
+                            cuts_buf,
+                        )
+                    }
+                    // A rule under a heading is a part of the heading.
+                    Kind::Break if i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) => {
+                        if building {
+                            new_blocks.push(MeasuredBlock::Other);
+                        }
+                        Laid::bare(Shape::Gap, 0.0)
                     }
                     Kind::Break => {
                         if building {
@@ -1406,111 +1501,74 @@ impl Flow {
                         let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
                         self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?))), block.wide, caption)
                     }
-                    Kind::Quote | Kind::Para => {
-                        let quote = block.kind == Kind::Quote;
-                        let indent = if !quote && indented && after_text && block.align == Align::Start { ty.indent() } else { 0.0 };
-                        let novel = !quote && indented && block.marks.is_empty() && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
-                        let caps = if !quote && opens && novel { opening_words(&block.text) } else { 0 };
-                        let small = block.small;
-                        let bty = if small { small_ty } else { ty };
-                        let width = bty.column - if quote { 2.0 * bty.indent() } else { 0.0 };
-                        let lines = match (existing_measured.as_ref(), cached_block) {
-                            (Some(m), Some(MeasuredBlock::Single { start, end, key })) => {
-                                let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, bty.body()));
-                                break_from_words(&block.text, &m.words[start as usize..end as usize], width - 1.0, indent, hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf)
-                            }
-                            (Some(m), Some(MeasuredBlock::Multi { start, end, key })) => {
-                                break_multi_from_words(block, caps, &m.words[start as usize..end as usize], width - 1.0, indent, hyphenate, bty, epoch, key, fonts, ts, hyphens, raw_cuts, cuts_buf)
-                            }
-                            _ if block.marks.is_empty() && caps == 0 => {
-                                let key = if small { FaceKey::of(bty.body(), bty.family, epoch) } else { body_key };
-                                let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, bty.body()));
-                                let ws = new_words.len() as u32;
-                                let lines = break_single_face(&block.text, width - 1.0, indent, hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf, &mut new_words);
-                                if building {
-                                    new_blocks.push(MeasuredBlock::Single { start: ws, end: new_words.len() as u32, key });
-                                }
-                                lines
-                            }
-                            _ => {
-                                let block_faces = faces(&block.text, &block.marks, caps);
-                                if block_faces.len() == 1 && block_faces[0].1 != Face::Caps {
-                                    let style = bty.face(block_faces[0].1);
-                                    let key = FaceKey::of(style, bty.family, epoch);
-                                    let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
-                                    let ws = new_words.len() as u32;
-                                    let lines = break_single_face(&block.text, width - 1.0, indent, hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf, &mut new_words);
-                                    if building {
-                                        new_blocks.push(MeasuredBlock::Single { start: ws, end: new_words.len() as u32, key });
-                                    }
-                                    lines
-                                } else {
-                                    let key = if small { FaceKey::of(bty.body(), bty.family, epoch) } else { body_key };
-                                    // Record per-word widths if all inter-word spaces use the regular body face
-                                    // (true for >99% of paragraphs with inline italics/bold/caps).
-                                    let uniform_spaces = all_spaces_regular(&block.text, &block_faces);
-                                    let ws = new_words.len() as u32;
-                                    if uniform_spaces && building {
-                                        measure_multi_words(&block.text, &block_faces, bty, epoch, fonts, ts, &mut new_words);
-                                        new_blocks.push(MeasuredBlock::Multi { start: ws, end: new_words.len() as u32, key });
-                                        break_multi_from_words(block, caps, &new_words[ws as usize..], width - 1.0, indent, hyphenate, bty, epoch, key, fonts, ts, hyphens, raw_cuts, cuts_buf)
-                                    } else {
-                                        if building {
-                                            new_blocks.push(MeasuredBlock::Other);
-                                        }
-                                        let mut split = |word: &str, out: &mut Vec<usize>| {
-                                            if hyphenate {
-                                                hyphenate_cached(hyphens, word, out);
-                                            }
-                                        };
-                                        let mut measure = |piece: &str, face: Face| -> f32 {
-                                            let style = bty.face(face);
-                                            let key = FaceKey::of(style, bty.family, epoch);
-                                            let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
-                                            if face == Face::Caps {
-                                                let upper = piece.to_uppercase();
-                                                metrics.measure(ts, &upper)
-                                            } else {
-                                                metrics.measure(ts, piece)
-                                            }
-                                        };
-                                        let mut breaker = Breaker { width: width - 1.0, indent, measure: &mut measure, hyphenate: &mut split };
-                                        breaker.lines(&block.text, &block_faces).into_iter().map(|l| LineSpan::new(l.range.start, l.range.end, l.hyphen)).collect()
-                                    }
-                                }
-                            }
-                        };
-                        let apart = if !indented && block.paragraph { extra } else { 0.0 };
-                        let height = if small { (lines.len() as f32 * bty.line / ty.line).ceil() * ty.line + ty.line } else { lines.len() as f32 * ty.line + apart };
-                        Laid {
-                            shape: Shape::Text { quote },
-                            lines,
-                            caps: caps as u32,
+                    Kind::Quote => {
+                        lay_text_block(
+                            block,
+                            Shape::Text { quote: true },
+                            0.0,
+                            0,
+                            hangs[i],
+                            ty,
+                            small_ty,
+                            epoch,
+                            indented,
+                            hyphenate,
+                            extra,
+                            existing_measured.as_ref(),
+                            cached_block,
+                            building,
+                            &mut new_words,
+                            &mut new_blocks,
+                            fonts,
+                            ts,
+                            hyphens,
+                            raw_cuts,
+                            cuts_buf,
+                        )
+                    }
+                    Kind::Para => {
+                        // An entry under a part in a list of contents stands in as the entries after it do.
+                        let entry = i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) && linked(&blocks[i - 1]) && linked(block);
+                        let indent = if indented && (after_text || entry) && block.align == Align::Start && !block.spaced && !block.unindented { ty.indent() } else { 0.0 };
+                        // A novel opens a chapter in small capitals; a book of headed points does not.
+                        let novel = indented && block.marks.is_empty() && block.marker == 0 && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
+                        // A line of three words is not where the text starts.
+                        let caps = if opens && novel { Some(opening_words(&block.text)).filter(|c| *c < block.text.len()).unwrap_or(0) } else { 0 };
+                        lay_text_block(
+                            block,
+                            Shape::Text { quote: false },
                             indent,
-                            height,
-                            align: block.align,
-                            small,
-                            extra_space: false,
-                            composed: OnceCell::new(),
-                        }
+                            caps,
+                            hangs[i],
+                            ty,
+                            small_ty,
+                            epoch,
+                            indented,
+                            hyphenate,
+                            extra,
+                            existing_measured.as_ref(),
+                            cached_block,
+                            building,
+                            &mut new_words,
+                            &mut new_blocks,
+                            fonts,
+                            ts,
+                            hyphens,
+                            raw_cuts,
+                            cuts_buf,
+                        )
                     }
                 };
+                if middle && matches!(block.kind, Kind::Heading(_)) {
+                    laid.align = block.align;
+                }
                 out.push(laid);
             }
         });
         if let Some(slot) = self.measured.get_mut(chapter) {
             *slot = existing_measured.or_else(|| Some(MeasuredChapter { words: new_words, blocks: new_blocks }));
         }
-        // Where paragraphs follow each other with no space, a quotation and its source still
-        // stand apart from the text before and after them. Small text has that space already.
-        let quoted = |i: usize| blocks[i].kind == Kind::Quote || (i > 0 && blocks[i].align == Align::End && blocks[i - 1].kind == Kind::Quote);
-        for i in 0..blocks.len().saturating_sub(1) {
-            let text = |laid: &Laid| matches!(laid.shape, Shape::Text { .. });
-            if indented && text(&out[i]) && text(&out[i + 1]) && !out[i].small && quoted(i) != quoted(i + 1) {
-                out[i].height += extra;
-                out[i].extra_space = true;
-            }
-        }
+        apply_spacing(blocks, &mut out, indented, extra);
         out
     }
 
@@ -1536,8 +1594,209 @@ impl Flow {
     }
 }
 
+fn link_target(link: &crate::book::html::Link) -> Option<String> {
+    match link.to {
+        Some((chapter, block)) => Some(format!("to:{chapter}:{block}")),
+        None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => Some(format!("web:{}", link.href)),
+        None => None,
+    }
+}
+
+/// How far each block's lines stand in from the left: a list item's as far as its marker
+/// asks, and those of a hanging indent as far as the book says. The items of one list
+/// stand in as far as its widest marker asks, so that their text starts at one place.
+fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mut TextSystem, fonts: &mut FastMap<FaceKey, FontMetrics>) -> Vec<f32> {
+    let item = |block: &Block| block.marker > 0 && matches!(block.kind, Kind::Para | Kind::Quote);
+    let mut hangs: Vec<f32> = blocks
+        .iter()
+        .map(|block| {
+            let bty = if block.small { small_ty } else { ty };
+            if !item(block) {
+                return (block.hang * bty.size).min(bty.column / 3.0);
+            }
+            let metrics = fonts.entry(FaceKey::of(bty.body(), bty.family, epoch)).or_insert_with(|| FontMetrics::new(ts, bty.body()));
+            metrics.measure(ts, block.text[..block.marker].trim_end()) + bty.marker_gap()
+        })
+        .collect();
+    let mut at = 0;
+    for list in blocks.chunk_by(|a, b| item(a) == item(b)) {
+        let slice = &mut hangs[at..at + list.len()];
+        if item(&list[0]) {
+            slice.fill(slice.iter().copied().fold(0.0, f32::max));
+        }
+        at += list.len();
+    }
+    hangs
+}
+
+/// Adds vertical separation around quotations, lists, and blocks with explicit top spacing.
+fn apply_spacing(blocks: &[Block], out: &mut [Laid], indented: bool, space: f32) {
+    // Where paragraphs follow each other with no space, a quotation with its source and a
+    // list still stand apart from the text before and after them. Small text has that
+    // space already. Where paragraphs have space after them, the last item of a list has
+    // none of its own.
+    let quoted = |i: usize| blocks[i].kind == Kind::Quote || (i > 0 && blocks[i].align == Align::End && blocks[i - 1].kind == Kind::Quote);
+    let apart = |i: usize, laid: &[Laid]| quoted(i) || laid[i].hang > 0.0;
+    let is_text = |laid: &Laid| matches!(laid.shape, Shape::Text { .. });
+    for i in 0..blocks.len().saturating_sub(1) {
+        let ends = if indented { apart(i, out) != apart(i + 1, out) } else { out[i].hang > 0.0 && out[i + 1].hang == 0.0 && !blocks[i].paragraph };
+        if ends && is_text(&out[i]) && is_text(&out[i + 1]) && !out[i].small {
+            out[i].height += space;
+            out[i].air += space;
+        }
+    }
+    // Where the book sets space over a block, the block before it ends with that space.
+    for i in 1..blocks.len() {
+        let before = matches!(out[i - 1].shape, Shape::Text { .. } | Shape::Heading);
+        let short = space - out[i - 1].air;
+        if blocks[i].spaced && before && is_text(&out[i]) && short > 0.0 {
+            out[i - 1].height += short;
+            out[i - 1].air += short;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lay_text_block(
+    block: &Block,
+    shape: Shape,
+    indent: f32,
+    caps: usize,
+    hang: f32,
+    ty: Type,
+    small_ty: Type,
+    epoch: u64,
+    indented: bool,
+    do_hyphenate: bool,
+    extra: f32,
+    existing_measured: Option<&MeasuredChapter>,
+    cached_block: Option<MeasuredBlock>,
+    building: bool,
+    new_words: &mut Vec<WordRun>,
+    new_blocks: &mut Vec<MeasuredBlock>,
+    fonts: &mut FastMap<FaceKey, FontMetrics>,
+    ts: &mut TextSystem,
+    hyphens: &mut FastMap<Box<str>, SmallBreaks>,
+    raw_cuts: &mut Vec<usize>,
+    cuts_buf: &mut Vec<(usize, bool)>,
+) -> Laid {
+    let heading = shape == Shape::Heading;
+    let small = block.small && !heading;
+    let bty = if small { small_ty } else { ty };
+    let quote = shape == Shape::Text { quote: true };
+    let width = bty.column - hang - if quote { 2.0 * bty.indent() } else { 0.0 };
+    let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
+    let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
+    let base_style = if heading { ty.heading() } else { bty.body() };
+    let base_key = FaceKey::of(base_style, bty.family, epoch);
+    let has_marks = if heading { block.marks.iter().any(|m| m.italic) } else { !block.marks.is_empty() };
+
+    let lines = match (existing_measured, cached_block) {
+        (Some(m), Some(MeasuredBlock::Single { start, end, key })) => {
+            let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, key.style(bty.line)));
+            break_from_words(&block.text, &m.words[start as usize..end as usize], width - 1.0, indent, skip, do_hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf)
+        }
+        (Some(m), Some(MeasuredBlock::Multi { start, end, key })) => {
+            break_multi_from_words(block, heading, caps, &m.words[start as usize..end as usize], width - 1.0, indent, skip, do_hyphenate, bty, epoch, key, fonts, ts, hyphens, raw_cuts, cuts_buf)
+        }
+        _ if !has_marks && caps == 0 => {
+            let metrics = fonts.entry(base_key).or_insert_with(|| FontMetrics::new(ts, base_style));
+            let ws = new_words.len() as u32;
+            let lines = break_single_face(&block.text, width - 1.0, indent, skip, do_hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf, new_words);
+            if building {
+                new_blocks.push(MeasuredBlock::Single { start: ws, end: new_words.len() as u32, key: base_key });
+            }
+            lines
+        }
+        _ => {
+            let italics: Vec<Mark> = if heading {
+                block.marks.iter().filter(|mark| mark.italic).map(|mark| Mark { bold: false, ..mark.clone() }).collect()
+            } else {
+                Vec::new()
+            };
+            let block_faces = faces(&block.text, if heading { &italics } else { &block.marks }, caps);
+            let face_style = |face: Face| match (heading, face) {
+                (true, Face::Italic) => ty.heading().italic(),
+                (true, _) => ty.heading(),
+                (false, face) => bty.face(face),
+            };
+            if block_faces.len() == 1 && block_faces[0].1 != Face::Caps {
+                let style = face_style(block_faces[0].1);
+                let key = FaceKey::of(style, bty.family, epoch);
+                let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
+                let ws = new_words.len() as u32;
+                let lines = break_single_face(&block.text, width - 1.0, indent, skip, do_hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf, new_words);
+                if building {
+                    new_blocks.push(MeasuredBlock::Single { start: ws, end: new_words.len() as u32, key });
+                }
+                lines
+            } else {
+                let uniform_spaces = all_spaces_regular(&block.text, skip, &block_faces);
+                let ws = new_words.len() as u32;
+                if uniform_spaces && building {
+                    measure_multi_words(&block.text, skip, heading, &block_faces, bty, epoch, fonts, ts, new_words);
+                    new_blocks.push(MeasuredBlock::Multi { start: ws, end: new_words.len() as u32, key: base_key });
+                    break_multi_from_words(block, heading, caps, &new_words[ws as usize..], width - 1.0, indent, skip, do_hyphenate, bty, epoch, base_key, fonts, ts, hyphens, raw_cuts, cuts_buf)
+                } else {
+                    if building {
+                        new_blocks.push(MeasuredBlock::Other);
+                    }
+                    let mut split = |word: &str, out: &mut Vec<usize>| {
+                        if do_hyphenate {
+                            hyphenate_cached(hyphens, word, out);
+                        }
+                    };
+                    let mut measure = |piece: &str, face: Face| -> f32 {
+                        let style = face_style(face);
+                        let key = FaceKey::of(style, bty.family, epoch);
+                        let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
+                        if face == Face::Caps {
+                            let upper = piece.to_uppercase();
+                            metrics.measure(ts, &upper)
+                        } else {
+                            metrics.measure(ts, piece)
+                        }
+                    };
+                    let mut breaker = Breaker { width: width - 1.0, indent, skip, measure: &mut measure, hyphenate: &mut split };
+                    breaker.lines(&block.text, &block_faces).into_iter().map(|l| LineSpan::new(l.range.start, l.range.end, l.hyphen)).collect()
+                }
+            }
+        }
+    };
+    let apart = if !indented && block.paragraph && !heading { extra } else { 0.0 };
+    let inked = lines.len() as f32 * bty.line;
+    let height = if small { (inked / ty.line).ceil() * ty.line + ty.line } else { inked + if heading { ty.line } else { apart } };
+    let air = if heading { 0.0 } else { height - inked };
+    let marker = if skip > 0 { block.text[..skip].trim_end().to_string() } else { String::new() };
+    let marker_link = if skip > 0 && !block.links.is_empty() {
+        block.links.iter().find(|link| link.range.start < skip).and_then(link_target)
+    } else {
+        None
+    };
+    Laid {
+        shape,
+        lines,
+        caps: caps as u32,
+        indent,
+        marker,
+        marker_link,
+        hang,
+        height,
+        air,
+        align: if heading { Align::Start } else { block.align },
+        small,
+        composed: OnceCell::new(),
+    }
+}
+
+/// The head of a chapter. The title is the end of the text of `from`, and keeps the lines,
+/// the italics and the hanging indent that the book gives it. A label with no title is as
+/// tall as the label, so that the title in the next block stands under it.
+#[allow(clippy::too_many_arguments)]
 fn lay_opening_cached(
-    text: &str,
+    label: &str,
+    title: &str,
+    from: &Block,
     style: TextStyle,
     column: f32,
     line: f32,
@@ -1545,44 +1804,60 @@ fn lay_opening_cached(
     cached: Option<MeasuredBlock>,
     out_blocks: Option<&mut Vec<MeasuredBlock>>,
 ) -> Laid {
-    let (label, title) = match text.split_once('\n') {
-        Some((label, title)) => (label.to_string(), title.replace('\n', " ")),
-        None => (String::new(), text.to_string()),
-    };
-    let title_height = match cached {
-        Some(MeasuredBlock::Opening { one_line_width, one_line_height }) if one_line_width <= column - 1.0 => one_line_height,
-        _ => {
-            let layout = ts.layout_rich(&title, &[], style, 1.0, Some(column));
-            let h = layout.height();
-            if let Some(blocks) = out_blocks {
-                // If it fits on one line, remember its measured width so wider/same columns skip layout_rich.
-                if h <= style.line_height + 0.5 {
-                    let w = ts.measure(&title, style, 1.0).0;
-                    blocks.push(MeasuredBlock::Opening { one_line_width: w, one_line_height: h });
-                } else {
-                    blocks.push(MeasuredBlock::Other);
-                }
-            }
-            h
-        }
-    };
+    let hang = (from.hang * style.size).min(column / 3.0);
     let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
-    let height = ((label_height + title_height + TITLE_FOOT) / line).ceil() * line;
-    Laid::bare(Shape::Opening { label, title }, height)
+    let height = if title.is_empty() {
+        if let Some(blocks) = out_blocks {
+            blocks.push(MeasuredBlock::Other);
+        }
+        label_height
+    } else {
+        let avail = column - hang;
+        let title_height = match cached {
+            Some(MeasuredBlock::Opening { one_line_width, one_line_height }) if one_line_width <= avail - 1.0 => one_line_height,
+            _ => {
+                let layout = ts.layout_rich(title, &[], style, 1.0, Some(avail));
+                let h = layout.height();
+                if let Some(blocks) = out_blocks {
+                    // If it fits on one line, remember its measured width so wider/same columns skip layout_rich.
+                    if !title.contains('\n') && h <= style.line_height + 0.5 {
+                        let w = ts.measure(title, style, 1.0).0;
+                        blocks.push(MeasuredBlock::Opening { one_line_width: w, one_line_height: h });
+                    } else {
+                        blocks.push(MeasuredBlock::Other);
+                    }
+                }
+                h
+            }
+        };
+        ((label_height + title_height + TITLE_FOOT) / line).ceil() * line
+    };
+    let start = from.text.len().saturating_sub(title.len());
+    let italic = from
+        .marks
+        .iter()
+        .filter(|mark| mark.italic && mark.range.end > start)
+        .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
+        .collect();
+    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
 }
 
-/// True when every ASCII space in `text` belongs to `Face::Regular`, so `space_w` is uniform.
-fn all_spaces_regular(text: &str, block_faces: &[(Range<usize>, Face)]) -> bool {
+/// True when every ASCII space after `skip` in `text` belongs to `Face::Regular`, so `space_w` is uniform.
+fn all_spaces_regular(text: &str, skip: usize, block_faces: &[(Range<usize>, Face)]) -> bool {
     let bytes = text.as_bytes();
     for (range, face) in block_faces {
-        if *face != Face::Regular && bytes[range.clone()].contains(&b' ') {
-            return false;
+        if *face != Face::Regular {
+            let start = range.start.max(skip);
+            if start < range.end && bytes[start..range.end].contains(&b' ') {
+                return false;
+            }
         }
     }
     true
 }
 
-fn measure_span(text: &str, range: Range<usize>, block_faces: &[(Range<usize>, Face)], cursor: &mut usize, ty: Type, epoch: u64, fonts: &mut FastMap<FaceKey, FontMetrics>, ts: &mut TextSystem) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn measure_span(text: &str, range: Range<usize>, heading: bool, block_faces: &[(Range<usize>, Face)], cursor: &mut usize, ty: Type, epoch: u64, fonts: &mut FastMap<FaceKey, FontMetrics>, ts: &mut TextSystem) -> f32 {
     while *cursor < block_faces.len() && block_faces[*cursor].0.end <= range.start {
         *cursor += 1;
     }
@@ -1591,7 +1866,11 @@ fn measure_span(text: &str, range: Range<usize>, block_faces: &[(Range<usize>, F
     while i < block_faces.len() && block_faces[i].0.start < range.end {
         let (r, face) = &block_faces[i];
         let part = &text[r.start.max(range.start)..r.end.min(range.end)];
-        let style = ty.face(*face);
+        let style = match (heading, *face) {
+            (true, Face::Italic) => ty.heading().italic(),
+            (true, _) => ty.heading(),
+            (false, f) => ty.face(f),
+        };
         let key = FaceKey::of(style, ty.family, epoch);
         let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
         total += if *face == Face::Caps {
@@ -1605,10 +1884,11 @@ fn measure_span(text: &str, range: Range<usize>, block_faces: &[(Range<usize>, F
     total
 }
 
-fn measure_multi_words(text: &str, block_faces: &[(Range<usize>, Face)], ty: Type, epoch: u64, fonts: &mut FastMap<FaceKey, FontMetrics>, ts: &mut TextSystem, out: &mut Vec<WordRun>) {
+#[allow(clippy::too_many_arguments)]
+fn measure_multi_words(text: &str, skip: usize, heading: bool, block_faces: &[(Range<usize>, Face)], ty: Type, epoch: u64, fonts: &mut FastMap<FaceKey, FontMetrics>, ts: &mut TextSystem, out: &mut Vec<WordRun>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut at = 0usize;
+    let mut at = skip.min(len);
     let mut cursor = 0usize;
     while at < len {
         let mut stop = at;
@@ -1616,7 +1896,7 @@ fn measure_multi_words(text: &str, block_faces: &[(Range<usize>, Face)], ty: Typ
             stop += 1;
         }
         let hard = stop < len && bytes[stop] == b'\n';
-        let w = measure_span(text, at..stop, block_faces, &mut cursor, ty, epoch, fonts, ts);
+        let w = measure_span(text, at..stop, heading, block_faces, &mut cursor, ty, epoch, fonts, ts);
         let dash = has_break_dash(&text[at..stop]);
         out.push(WordRun::new(at, stop, hard, dash, w));
         at = (stop + 1).min(len);
@@ -1628,10 +1908,12 @@ fn measure_multi_words(text: &str, block_faces: &[(Range<usize>, Face)], ty: Typ
 #[allow(clippy::too_many_arguments)]
 fn break_multi_from_words(
     block: &Block,
+    heading: bool,
     caps: usize,
     words: &[WordRun],
     width: f32,
     indent: f32,
+    skip: usize,
     do_hyphenate: bool,
     ty: Type,
     epoch: u64,
@@ -1645,15 +1927,24 @@ fn break_multi_from_words(
     let text = &block.text;
     let bytes = text.as_bytes();
     let len = bytes.len();
+    let skip = skip.min(len);
     let mut lines = Vec::with_capacity((len / 64).max(1));
     let (space_w, hyphen_w, min_hyphen_room) = {
-        let m = fonts.entry(body_key).or_insert_with(|| FontMetrics::new(ts, ty.body()));
+        let m = fonts.entry(body_key).or_insert_with(|| FontMetrics::new(ts, body_key.style(ty.line)));
         (m.space, m.hyphen, m.min_hyphen_room)
     };
     let mut block_faces: Option<Vec<(Range<usize>, Face)>> = None;
-    let mut start = 0usize;
+    let make_faces = || {
+        if heading {
+            let italics: Vec<Mark> = block.marks.iter().filter(|m| m.italic).map(|m| Mark { bold: false, ..m.clone() }).collect();
+            faces(text, &italics, 0)
+        } else {
+            faces(text, &block.marks, caps)
+        }
+    };
+    let mut start = skip;
     let mut used = 0.0f32;
-    let mut end = 0usize;
+    let mut end = skip;
 
     for &w in words {
         let mut word_start = w.start();
@@ -1689,13 +1980,13 @@ fn break_multi_from_words(
                         end = stop;
                         break;
                     }
-                    let bf = block_faces.get_or_insert_with(|| faces(text, &block.marks, caps));
+                    let bf = block_faces.get_or_insert_with(make_faces);
                     let mut picked = None;
                     for &(rel, hyphen) in cuts_buf.iter().rev() {
                         let cut = word_start + rel;
                         let extra = if hyphen { hyphen_w } else { 0.0 };
                         let mut c = 0usize;
-                        if measure_span(text, word_start..cut, bf, &mut c, ty, epoch, fonts, ts) + extra <= room {
+                        if measure_span(text, word_start..cut, heading, bf, &mut c, ty, epoch, fonts, ts) + extra <= room {
                             picked = Some((cut, hyphen));
                             break;
                         }
@@ -1710,9 +2001,9 @@ fn break_multi_from_words(
                         word_start = cut;
                         start = cut;
                         (used, end) = (0.0, start);
-                        let bf = block_faces.get_or_insert_with(|| faces(text, &block.marks, caps));
+                        let bf = block_faces.get_or_insert_with(make_faces);
                         let mut c = 0usize;
-                        word_width = measure_span(text, word_start..stop, bf, &mut c, ty, epoch, fonts, ts);
+                        word_width = measure_span(text, word_start..stop, heading, bf, &mut c, ty, epoch, fonts, ts);
                         word_dash = has_break_dash(&text[word_start..stop]);
                     }
                     None if end == start => {
@@ -1759,6 +2050,20 @@ fn stack_blocks(blocks: &[Laid], page: f32) -> (Vec<f32>, f32) {
         height += laid.height;
     }
     (tops, height)
+}
+
+/// The chapter is one line that numbers a part of the book, and the next chapter opens with
+/// the part's title: "Chapter 1" in a file of its own.
+pub fn labels_next(book: &Book, chapter: usize) -> bool {
+    let heading = |block: &Block| matches!(block.kind, Kind::Heading(_));
+    let alone = |chapter: &Chapter| matches!(chapter.blocks.as_slice(), [only] if heading(only) && numbers_a_part(&only.text));
+    let (Some(this), Some(next)) = (book.chapters.get(chapter), book.chapters.get(chapter + 1)) else { return false };
+    alone(this) && !alone(next) && next.blocks.first().is_some_and(heading)
+}
+
+/// The whole block is one link, as an entry in a list of contents is.
+fn linked(block: &Block) -> bool {
+    block.links.first().is_some_and(|link| link.range.start == 0) && block.links.last().is_some_and(|link| link.range.end == block.text.len())
 }
 
 /// How much of a chapter's first paragraph is set in small capitals: its first three words.
@@ -2010,6 +2315,28 @@ mod tests {
                         paragraph: true,
                         ..Block::default()
                     },
+                    Block {
+                        kind: Kind::Heading(3),
+                        text: "A note on Moby-Dick and whales".into(),
+                        marks: vec![crate::book::Mark { range: 10..19, italic: true, bold: false }],
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: Kind::Para,
+                        text: "12. A numbered list item that is long enough to wrap onto a second line cleanly.".into(),
+                        links: vec![crate::book::html::Link { range: 0..3, href: "#n12".into(), to: Some((0, 0)) }],
+                        marker: 4,
+                        paragraph: true,
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: Kind::Para,
+                        text: "Hanging paragraph after a spaced break, long enough to wrap onto more than one line.".into(),
+                        hang: 2.0,
+                        spaced: true,
+                        paragraph: true,
+                        ..Block::default()
+                    },
                 ],
             }],
             indented: true,
@@ -2021,6 +2348,7 @@ mod tests {
         for next in [
             Type { column: 440.0, ..base },
             Type { page: 725.0, column: 440.0, ..base },
+            Type { page: 0.0, column: 440.0, ..base },
             Type { justify: false, column: 440.0, ..base },
             Type { size: 20.0, line: 32.0, ..base },
         ] {
@@ -2031,9 +2359,18 @@ mod tests {
             assert_eq!(a.tops, b.tops);
             assert_eq!(a.height, b.height);
             assert_eq!(a.blocks.len(), b.blocks.len());
-            for (la, lb) in a.blocks.iter().zip(&b.blocks) {
+            for (i, (la, lb)) in a.blocks.iter().zip(&b.blocks).enumerate() {
                 assert_eq!(la.lines, lb.lines);
                 assert_eq!(la.height, lb.height);
+                assert_eq!(la.air, lb.air);
+                assert_eq!(la.hang, lb.hang);
+                assert_eq!(la.marker, lb.marker);
+                assert_eq!(la.marker_link, lb.marker_link);
+                let ca = la.composed(&book.chapters[0].blocks[i]);
+                let cb = lb.composed(&book.chapters[0].blocks[i]);
+                assert_eq!(ca.display, cb.display);
+                assert_eq!(ca.spans, cb.spans);
+                assert_eq!(ca.links, cb.links);
             }
         }
     }

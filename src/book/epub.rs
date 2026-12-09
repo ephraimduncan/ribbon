@@ -1,7 +1,7 @@
 //! EPUB 2 and 3: a zip holding an OPF package, XHTML chapters and a table of contents.
 
 use super::html::{self, Token};
-use super::{Book, Chapter, Meta, TocEntry};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry};
 use crate::hash::FastMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -22,8 +22,8 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let package = Package::parse(&opf, &opf_path);
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
-    // Where each spine file landed: its chapter and the ids inside it.
-    let mut placed: FastMap<String, (usize, HashMap<String, usize>)> = FastMap::default();
+    // Where each spine file landed: its chapter, its first block there and the ids inside it.
+    let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
     let base_styles = html::Styles::parse(&css);
@@ -61,23 +61,40 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     };
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
+    // The last chapter is a file with one note, or some of them.
+    let mut notes = false;
     for (path, mut parsed) in read {
         parsed.settle(&usual);
-        if !parsed.blocks.is_empty() {
-            placed.insert(path.clone(), (book.chapters.len(), parsed.anchors));
+        if parsed.blocks.is_empty() {
+            continue;
+        }
+        // Some books keep each note in a file of its own. The notes that follow each other
+        // are one chapter, so that they read as a list.
+        let note = is_note(&parsed.blocks);
+        let (chapter, first) = match book.chapters.last() {
+            Some(last) if note && notes => (book.chapters.len() - 1, last.blocks.len()),
+            _ => (book.chapters.len(), 0),
+        };
+        parsed.anchors.values_mut().for_each(|block| *block += first);
+        placed.insert(path.clone(), (chapter, first, parsed.anchors));
+        notes = note;
+        files.push((path, chapter, first..first + parsed.blocks.len()));
+        if first == 0 {
             book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
-            files.push(path);
+        } else {
+            parsed.blocks[0].spaced = true;
+            book.chapters[chapter].blocks.append(&mut parsed.blocks);
         }
     }
     let count = book.chapters.len();
     // The chapter and block a path with a fragment names.
     let find = |href: &str| {
         let (path, fragment) = href.split_once('#').unwrap_or((href, ""));
-        let (chapter, anchors) = placed.get(path)?;
-        (*chapter < count).then(|| (*chapter, anchors.get(fragment).copied().unwrap_or(0)))
+        let (chapter, first, anchors) = placed.get(path)?;
+        (*chapter < count).then(|| (*chapter, anchors.get(fragment).copied().unwrap_or(*first)))
     };
-    for (chapter, file) in book.chapters.iter_mut().zip(&files) {
-        for block in &mut chapter.blocks {
+    for (file, chapter, blocks) in files {
+        for block in &mut book.chapters[chapter].blocks[blocks] {
             for link in block.links.iter_mut().filter(|l| !l.href.contains(':')) {
                 link.to = find(&join(file, &link.href));
             }
@@ -104,6 +121,13 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     book.cover = cover.and_then(|path| bytes_of(&mut zip, &path));
     book.fonts = package.fonts.iter().filter_map(|path| bytes_of(&mut zip, path)).collect();
     Ok(book)
+}
+
+/// A file that is one note: a few lines, of which the first starts with the mark that links
+/// back to the note's place in the text.
+fn is_note(blocks: &[Block]) -> bool {
+    let marked = |block: &Block| block.links.first().is_some_and(|link| link.range.start == 0 && link.range.len() <= 4);
+    blocks.len() <= 4 && blocks.first().is_some_and(marked) && blocks.iter().all(|block| matches!(block.kind, Kind::Para | Kind::Quote))
 }
 
 #[derive(Default)]
@@ -240,7 +264,8 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
     for token in html::tokens(source) {
         match token {
             Token::Tag(tag) => match (tag.name.as_ref(), tag.close) {
-                ("navpoint", false) => depth += 1,
+                // The title of the document comes before the entries, and is not the start of one.
+                ("navpoint", false) => (depth, label) = (depth + 1, None),
                 ("navpoint", true) => depth = depth.saturating_sub(1),
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
                 ("content", false) if ncx => {
@@ -382,7 +407,7 @@ mod tests {
             <item id="c2" href="text/ch%202.xhtml" media-type="application/xhtml+xml"/>
             <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
             </manifest><spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#;
-        let ncx = r#"<ncx><navMap><navPoint><navLabel><text>Loomings</text></navLabel><content src="text/ch1.xhtml"/></navPoint>
+        let ncx = r#"<ncx><docTitle><text>Moby-Dick</text></docTitle><navMap><navPoint><navLabel><text>Loomings</text></navLabel><content src="text/ch1.xhtml"/></navPoint>
             <navPoint><navLabel><text>The Carpet-Bag</text></navLabel><content src="text/ch%202.xhtml#start"/>
             <navPoint><navLabel><text>Inside</text></navLabel><content src="text/ch%202.xhtml#in"/></navPoint></navPoint></navMap></ncx>"#;
         let book = read(&epub(&[
@@ -466,5 +491,28 @@ mod tests {
         assert_eq!(book.meta.series_index, 0.0);
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
         assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
+    }
+
+    #[test]
+    fn notes_in_files_of_their_own_are_one_chapter() {
+        let opf = r#"<package><manifest>
+            <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="n1" href="n1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="n2" href="n2.xhtml" media-type="application/xhtml+xml"/>
+            </manifest><spine><itemref idref="c1"/><itemref idref="n1"/><itemref idref="n2"/></spine></package>"#;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/ch1.xhtml", "<p>One<a href='n1.xhtml#a'>*</a> and two<a href='n2.xhtml'>†</a>.</p>"),
+            ("OEBPS/n1.xhtml", "<p id='a'><a href='ch1.xhtml'>*</a> The first note.</p><p>More of it.</p>"),
+            ("OEBPS/n2.xhtml", "<p><a href='ch1.xhtml'>†</a> The second note.</p>"),
+        ]))
+        .unwrap();
+        let notes: Vec<_> = book.chapters[1].blocks.iter().map(|b| (b.text.as_str(), b.spaced)).collect();
+        assert_eq!(book.chapters.len(), 2);
+        assert_eq!(notes, [("* The first note.", false), ("More of it.", false), ("† The second note.", true)]);
+        let to: Vec<_> = book.chapters[0].blocks[0].links.iter().map(|link| link.to).collect();
+        assert_eq!(to, [Some((1, 0)), Some((1, 2))]);
+        assert_eq!(book.chapters[1].blocks[2].links[0].to, Some((0, 0)));
     }
 }

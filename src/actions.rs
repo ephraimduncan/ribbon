@@ -157,8 +157,10 @@ pub fn ask_backup(s: &mut App) {
     s.sheet = Some(Sheet::Name(Naming::Backup, TextEdit::new("ribbon-library")));
 }
 
-pub fn ask_restore(s: &mut App) {
-    s.sheet = Some(Sheet::Name(Naming::Restore, TextEdit::new("ribbon-library")));
+pub fn ask_restore(s: &mut App, books_only: bool) {
+    // Nobody can guess the link to another reader's backup, so the field starts empty.
+    let name = if books_only { "" } else { "ribbon-library" };
+    s.sheet = Some(Sheet::Name(Naming::Restore { books_only }, TextEdit::new(name)));
 }
 
 pub fn name_search(s: &mut App) {
@@ -174,7 +176,7 @@ pub fn confirm_name(s: &mut App) {
     }
     match naming {
         Naming::Backup => return s.keep_backup(Some(name)),
-        Naming::Restore => return s.restore(name),
+        Naming::Restore { books_only } => return s.restore(name, books_only),
         _ => {}
     }
     let Some(lib) = &s.lib else { return };
@@ -182,7 +184,7 @@ pub fn confirm_name(s: &mut App) {
         Naming::Shelf(_) => lib.add_shelf(&name).map_err(|e| e.to_string()),
         Naming::Search => lib.db.save_search(&name, s.search.text.trim()).map_err(|e| e.to_string()),
         Naming::Column => lib.db.add_column(&name).map(drop).map_err(|e| e.to_string()),
-        Naming::Backup | Naming::Restore => Ok(()),
+        Naming::Backup | Naming::Restore { .. } => Ok(()),
     };
     report(s, result);
     if let Naming::Shelf(ids) = naming
@@ -270,6 +272,11 @@ pub fn save_edit(s: &mut App) {
     let books = rows(s, &form.ids);
     let result = lib.db.transaction(|_| books.iter().try_for_each(save)).map_err(|e| e.to_string());
     report(s, result);
+}
+
+/// Opens the dialog to find public-domain books and download them.
+pub fn find_books(s: &mut App) {
+    crate::find::open(s);
 }
 
 pub fn fetch(s: &mut App, ids: Vec<BookId>) {

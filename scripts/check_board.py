@@ -2,7 +2,7 @@
 """Compare a headless element tree of a Ribbon screen with its design board.
 
 design/boards.json holds each board of the Paper file as Paper reports it: every node's
-rectangle, text and computed styles. A tree comes from `ribbon --scene NAME --tree FILE`.
+rectangle, text and computed styles. A tree comes from `Ribbon --scene NAME --tree FILE`.
 Text nodes are matched by what they say, then compared in position, size, type and colour.
 Painted boxes (a fill, a border or a shadow) are matched by rectangle and compared in fill
 and corner radius.
@@ -20,9 +20,9 @@ import sys
 from pathlib import Path
 
 TOKENS = {
-    "wall": (1.0, 0, 0), "ink": (0.17, 0, 0), "label": (0.46, 0, 0), "plinth": (0.965, 0, 0),
-    "hairline": (0.91, 0, 0), "ribbon": (0.6, 0.21, 31), "night": (0, 0, 0), "night-ink": (0.92, 0, 0),
-    "night-label": (0.72, 0, 0), "night-hairline": (0.27, 0, 0), "leader": (0.82, 0, 0), "mark": (0.93, 0.14, 100),
+    "wall": (1.0, 0, 0), "ink": (0.2, 0.004, 60), "label": (0.46, 0.004, 60), "plinth": (0.962, 0.003, 80),
+    "hairline": (0.93, 0.002, 80), "ribbon": (0.6, 0.21, 31), "night": (0, 0, 0), "night-ink": (0.92, 0, 0),
+    "night-label": (0.72, 0, 0), "night-hairline": (0.27, 0, 0), "leader": (0.86, 0.003, 80), "mark": (0.93, 0.14, 100),
 }
 RADII = {"cover": 2.0, "control": 6.0}
 LIGHTS = {"#FF5F57", "#FEBC2E", "#28C840"}

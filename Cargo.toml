@@ -1,14 +1,20 @@
 [package]
 name = "ribbon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "A native desktop ebook reader"
+
+# macOS shows the name of the executable in the menu bar, the Dock and the app switcher.
+[[bin]]
+name = "Ribbon"
+path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23.1"
 chrono = "0.4.45"
 encoding_rs = "0.8.44"
+flate2 = "1.1.11"
 html-escape = "0.3.1"
 hyphenation = { version = "0.8.4", features = ["embed_en-us"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }

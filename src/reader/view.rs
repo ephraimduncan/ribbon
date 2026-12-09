@@ -1,18 +1,19 @@
 //! The reader on screen: pages or a scroll of text, the toolbar, and the panels it opens.
 
-use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
+use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape, labels_next};
 use super::lines::Face;
-use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
+use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
+use crate::bible;
 use crate::book::html::Align as Side;
 use crate::hash::FastHasher;
 use crate::library::Library;
-use crate::library::db::{Highlight, Place, Stroke, Tint};
+use crate::library::db::{Highlight, Pen, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
-use crate::theme::{self, Palette, RADIUS_CONTROL, face, family, old_style, tabular, tracked};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, old_style, small_caps, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
-use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
@@ -22,7 +23,7 @@ pub fn block_key(prefix: &str, chapter: usize, block: usize) -> String {
 }
 
 /// Runs a reader action that needs the library and the time.
-fn act(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64)) {
+pub(crate) fn act(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64)) {
     let now = s.time();
     if let (Some(lib), Some(reader)) = (&s.lib, &mut s.reader) {
         f(reader, lib, now);
@@ -39,11 +40,24 @@ fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
     });
 }
 
-pub fn close(s: &mut App) {
+pub fn close(s: &mut App, tx: &mut Tx) {
     act(s, |r, lib, now| r.save(lib, now));
-    s.reader = None;
+    if s.reader.take().is_some_and(|r| r.zen) {
+        tx.set_full_screen(false);
+    }
     s.screen = Screen::Library;
     s.refresh();
+}
+
+/// Starts or stops the zen mode. It starts with the panels and the toolbar put away.
+pub fn toggle_zen(s: &mut App, tx: &mut Tx) {
+    let Some(r) = &mut s.reader else { return };
+    r.zen = !r.zen;
+    if r.zen {
+        (r.panel, r.appearance, r.bar) = (None, false, Bar::Hidden);
+        r.retype();
+    }
+    tx.set_full_screen(r.zen);
 }
 
 pub fn turn(s: &mut App, forward: bool, tx: &mut Tx) {
@@ -114,7 +128,7 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
 }
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
-    let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press(close);
+    let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press_tx(close);
     let toggle = |panel: Panel| move |s: &mut App| {
         if let Some(r) = &mut s.reader {
             r.panel = if r.panel == Some(panel) { None } else { Some(panel) };
@@ -133,19 +147,21 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         }))
         .child(ui::word("tool-search", "Search", r.panel == Some(Panel::Search), p).on_press(toggle(Panel::Search)))
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
+        .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).on_press_tx(bible::view::toggle)))
         .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
             // The time up to this moment counts, so the page is saved before the sheet reads the figures.
             act(s, |r, lib, now| r.save(lib, now));
             s.refresh();
             s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
         }))
+        .child(ui::word("tool-zen", "Zen", r.zen, p).on_press_tx(toggle_zen))
         .child(ui::word("tool-look", "Aa", r.appearance, p).on_press(|s: &mut App| {
             if let Some(r) = &mut s.reader {
                 r.appearance = !r.appearance;
             }
         }));
     let title = row().gap(8.0).center_y()
-        .child(text(&r.row.title).font(face(13.0, 600.0, 16.0)).color(p.ink))
+        .child(text(&r.row.title).font(face(13.0, 500.0, 16.0)).color(p.ink))
         .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label));
     row().key("toolbar").absolute(0.0, 0.0).w_full().h(BAR_HEIGHT).pl(20.0).pr(12.0).center_y().fill(p.wall).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).window_drag()
         .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back))
@@ -153,8 +169,8 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         .child(tools)
 }
 
-fn running_head(s: impl Into<String>, p: &Palette) -> El {
-    text(s).font(tracked(face(11.0, 500.0, 16.0), 0.08)).text_case(TextCase::Uppercase).color(p.label)
+pub(crate) fn running_head(s: impl Into<String>, p: &Palette) -> El {
+    text(s).font(small_caps(tracked(face(14.0, 400.0, 16.0), 0.06))).color(p.label)
 }
 
 fn paged(r: &Reader, p: &Palette) -> El {
@@ -165,9 +181,9 @@ fn paged(r: &Reader, p: &Palette) -> El {
     let (before, _) = r.page_counts(chapter);
     let two = spread.pages == 2;
     let name = r.toc_at(r.place).and_then(|i| r.toc_parsed.get(i)).map(|(_, name)| name.as_str()).unwrap_or_default();
-    let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() { 0.0 } else { 1.0 })
+    let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() || r.zen { 0.0 } else { 1.0 })
         .child(running_head(&r.row.title, p).w(spread.column).truncate());
-    let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap)
+    let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap).opacity(if r.zen { 0.0 } else { 1.0 })
         .child(text((before + first + 1).to_string()).font(old_style(face(13.0, 400.0, 16.0))).color(p.label).w(spread.column));
     let mut pages = row().h(spread.height + BODY_TOP).px(spread.margin).pt(BODY_TOP).gap(spread.gap).child(page(r, p, &column, chapter, first, "left-"));
     if two {
@@ -190,10 +206,10 @@ fn paged(r: &Reader, p: &Palette) -> El {
         let ribbon = Drawing::new().view_box(14.0, 52.0).fill_area(area, theme::ribbon());
         sheet = sheet.child(canvas(ribbon).key("bookmark").size(14.0, 52.0).pin(None, Some(0.0), Some(110.0), None));
     }
-    match r.panel {
-        Some(_) => row().w_full().h_full().child(side_panel(r, p)).child(sheet),
-        None => sheet,
+    if r.panel.is_none() && !r.bible.open {
+        return sheet;
     }
+    row().w_full().h_full().children(r.panel.map(|_| side_panel(r, p))).child(sheet).children(r.bible.open.then(|| bible::view::pane(r, p)))
 }
 
 /// A swipe drags the page with the fingers. Let go past a quarter of the width and it turns;
@@ -290,16 +306,10 @@ fn floating(r: &Reader, chapter: usize, line_top: impl Fn(usize, usize) -> Optio
 /// and what else can be done. Over a selection a colour makes the highlight. Over a
 /// highlight the colours and the strokes change it, and the last item removes it.
 fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
-    let day = Palette::day();
     let on = mark.map(|mark| mark.id);
     let (tint, stroke) = mark.map_or(r.pen, |mark| (mark.tint, mark.stroke));
-    let chosen = theme::rgb(0x3A3A3A);
     let colours = Tint::ALL.into_iter().map(|t| {
-        let mut dot = el().size(16.0, 16.0).radius(8.0).fill(theme::tint(t).0);
-        if t == tint {
-            dot = dot.box_shadow(theme::ring(2.0, day.ink)).box_shadow(theme::ring(3.5, day.wall));
-        }
-        ui::pressable(row().key(format!("tint-{}", t.name())).role("button").label(format!("{} in {}", stroke.name(), t.name().to_lowercase())).size(26.0, 28.0).center().radius(5.0).child(dot))
+        tint_dot(t, (tint, stroke))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 act(s, |r, lib, now| {
                     r.set_pen(lib, (t, stroke));
@@ -313,17 +323,8 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                 }
             })
     });
-    // Each stroke shows on a letter, in the colour that is chosen.
     let strokes = Stroke::ALL.into_iter().map(|st| {
-        let (band, line) = theme::tint(tint);
-        let letter = rich("A", if st == Stroke::Underline { vec![Span::new(0, 1).underline(line)] } else { Vec::new() }).font(face(14.0, 600.0, 18.0)).color(day.wall);
-        let letter = match st {
-            Stroke::Marker => letter.text_highlights([TextHighlight::new(0..1, band).radius(3.0).pad(3.0).vpad(0.0).color(day.ink)]),
-            Stroke::Underline => letter,
-            Stroke::Strike => letter.strike(0, 1, Some(line)),
-        };
-        let item = row().key(format!("stroke-{}", st.name())).role("radio").label(st.name()).checked(st == stroke).size(28.0, 28.0).center().radius(5.0).hover_fill(chosen).child(letter);
-        ui::pressable(if st == stroke { item.fill(chosen) } else { item }).on_press(move |s: &mut App| {
+        stroke_letter(st, (tint, stroke)).on_press(move |s: &mut App| {
             act(s, |r, lib, _| {
                 r.set_pen(lib, (tint, st));
                 if let Some(id) = on {
@@ -332,13 +333,14 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
             })
         })
     });
-    let rule = || el().w(1.0).h(16.0).mx(5.0).fill(theme::rgb(0x4A4A4A));
     let bar = ui::floating_bar(if on.is_some() { "highlight-menu" } else { "selection-menu" })
         .child(row().key("tints").role("group").px(4.0).children(colours))
-        .child(rule())
+        .child(bar_rule())
         .child(row().key("strokes").role("radiogroup").gap(2.0).children(strokes))
-        .child(rule());
+        .child(bar_rule());
     let Some(mark) = mark else {
+        // While the Bible is on, a reference in the selected words opens there.
+        let passage = r.picked.as_ref().filter(|_| r.bible.on).and_then(|picked| bible::reference::find(&picked.text));
         let under: Vec<i64> = r.picked.iter().flat_map(|picked| r.highlights.iter().filter(move |h| h.start.chapter == picked.start.chapter && h.start < picked.end && picked.start < h.end)).map(|h| h.id).collect();
         return bar.keeps_text_selection()
             .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
@@ -371,7 +373,11 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                     r.picked = None;
                 });
                 tx.clear_text_selection();
-            })));
+            })))
+            .children(passage.map(|passage| {
+                let item = ui::bar_item("menu-bible", &format!("Open {}", passage.label())).on_press_tx(move |s: &mut App, tx: &mut Tx| bible::view::open(s, passage.clone(), tx));
+                row().center_y().child(bar_rule()).child(item)
+            }));
     };
     let (id, words, note) = (mark.id, mark.text.clone(), mark.note.clone());
     bar.child(ui::bar_item("menu-note", if note.is_empty() { "Add note" } else { "Edit note" }).on_press_tx(move |s: &mut App, tx: &mut Tx| {
@@ -396,6 +402,35 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                 None => tx.live_only(),
             }
         })
+}
+
+/// A colour of the pen in a dark bar. The colour of the pen has a ring.
+pub(crate) fn tint_dot(tint: Tint, pen: Pen) -> El {
+    let day = Palette::day();
+    let mut dot = el().size(16.0, 16.0).radius(8.0).fill(theme::tint(tint).0);
+    if tint == pen.0 {
+        dot = dot.box_shadow(theme::ring(2.0, day.ink)).box_shadow(theme::ring(3.5, day.wall));
+    }
+    ui::pressable(row().key(format!("tint-{}", tint.name())).role("button").label(format!("{} in {}", pen.1.name(), tint.name().to_lowercase())).size(26.0, 28.0).center().radius(5.0).child(dot))
+}
+
+/// A stroke of the pen in a dark bar. It shows on a letter, in the colour of the pen.
+pub(crate) fn stroke_letter(stroke: Stroke, pen: Pen) -> El {
+    let day = Palette::day();
+    let chosen = theme::rgb(0x3A3A3A);
+    let (band, line) = theme::tint(pen.0);
+    let letter = rich("A", if stroke == Stroke::Underline { vec![Span::new(0, 1).underline(line)] } else { Vec::new() }).font(face(14.0, 600.0, 18.0)).color(day.wall);
+    let letter = match stroke {
+        Stroke::Marker => letter.text_highlights([TextHighlight::new(0..1, band).radius(3.0).pad(3.0).vpad(0.0).color(day.ink)]),
+        Stroke::Underline => letter,
+        Stroke::Strike => letter.strike(0, 1, Some(line)),
+    };
+    let item = row().key(format!("stroke-{}", stroke.name())).role("radio").label(stroke.name()).checked(stroke == pen.1).size(28.0, 28.0).center().radius(5.0).hover_fill(chosen).child(letter);
+    ui::pressable(if stroke == pen.1 { item.fill(chosen) } else { item })
+}
+
+pub(crate) fn bar_rule() -> El {
+    el().w(1.0).h(16.0).mx(5.0).fill(theme::rgb(0x4A4A4A))
 }
 
 /// Opens the system dictionary on a Mac, and Wiktionary elsewhere.
@@ -451,13 +486,23 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 });
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
-        Shape::Opening { label, title } => {
+        Shape::Opening { label, title, italic, hang } => {
             memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p), || {
+                let placed = |words: El| match laid.align {
+                    Side::Center => words.align(Align::Center),
+                    Side::End => words.align(Align::End),
+                    Side::Start => words,
+                };
                 let mut head = col().key(key.clone()).w(width).h(laid.height);
                 if !label.is_empty() {
-                    head = head.child(running_head(label, p).h(LABEL_LINE).mb(LABEL_GAP));
+                    head = head.child(placed(running_head(label, p).w_full()).h(LABEL_LINE).mb(LABEL_GAP));
                 }
-                head.child(text(title).font(ty.title()).color(p.ink).w_full().wrap())
+                let italic = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
+                let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap();
+                if *hang > 0.0 {
+                    words = words.pl(*hang).text_indent(-*hang);
+                }
+                head.child(placed(words))
             })
         }
         Shape::Heading | Shape::Text { .. } => {
@@ -503,8 +548,11 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
                 let underlines = with(Stroke::Underline).map(|(range, h)| Span::new(range.start, range.end).underline(theme::tint(h.tint).1));
                 let inset = if quote { ty.indent() } else { 0.0 };
-                let mut words = rich(composed.display.clone(), spans.chain(rules).chain(underlines).collect()).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
-                    .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
+                let font = if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() };
+                // The first line of a hanging indent starts in the room at the left of the others.
+                let hung = if laid.marker.is_empty() { laid.hang } else { 0.0 };
+                let mut words = rich(composed.display.clone(), spans.chain(rules).chain(underlines).collect()).font(font).color(p.ink)
+                    .w(width - 2.0 * inset - laid.hang + hung).pl(hung).wrap_greedy().selectable(true).selection_color(p.selection());
                 words = match laid.align {
                     Side::Center => words.align(Align::Center),
                     Side::End => words.align(Align::End),
@@ -522,7 +570,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 if !composed.links.is_empty() || !marked.is_empty() {
                     words = words.on_link(follow);
                 }
-                if laid.indent > 0.0 {
+                if laid.indent != 0.0 {
                     words = words.text_indent(laid.indent);
                 }
                 for hyphen in &composed.hyphens {
@@ -533,6 +581,12 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
                 if heading {
                     el().key(key.clone()).w(width).pt(ty.line).child(words.key("words"))
+                } else if !laid.marker.is_empty() {
+                    let mut marker = text(&laid.marker).font(font).color(p.ink).w(laid.hang);
+                    if let Some(target) = laid.marker_link.clone() {
+                        marker = marker.role("link").cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx: &mut Tx| follow(s, &target, tx));
+                    }
+                    row().key(key.clone()).w(width).px(inset).items_start().child(marker).child(words.key("words"))
                 } else if quote {
                     el().key(key.clone()).w(width).px(inset).child(words.key("words"))
                 } else {
@@ -606,18 +660,18 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             }
             false
         });
-    let mut body = row().grow(1.0).min_h(0.0);
-    if r.panel.is_some() {
-        body = body.child(side_panel(r, p));
-    }
+    let body = row().grow(1.0).min_h(0.0).children(r.panel.map(|_| side_panel(r, p))).child(sheet).children(r.bible.open.then(|| bible::view::pane(r, p)));
     // Where the paged layout has running heads, the scroll says how far the reader has come.
     // The toolbar covers this band while it shows.
     let (through, left) = r.standing();
     let side = if r.panel.is_some() { SIDE } else { 0.0 };
-    let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.spread().margin).pr(r.spread().margin).justify_between().center_y()
+    let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.still_margin()).pr(r.still_margin()).justify_between().center_y().opacity(if r.zen { 0.0 } else { 1.0 })
         .child(running_head(through, p))
         .child(running_head(left, p));
-    col().w_full().h_full().child(head).child(body.child(sheet))
+    // While the Bible is open, the line under the toolbar stays when the toolbar goes, so
+    // that the edge of the Bible ends on it.
+    let head = if r.bible.open { head.border_sides([0.0, 0.0, 1.0, 0.0], p.hairline) } else { head };
+    col().w_full().h_full().child(head).child(body)
 }
 
 /// A row of the scroll layout: one block, centred, with its notes in the margin.
@@ -636,7 +690,7 @@ fn scroll_row(s: &App, i: usize) -> El {
     let width = r.flow.borrow().ty.column;
     // The block's height holds the air under a paragraph or a caption, which the text alone does not.
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
-    let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - width) / 2.0;
+    let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
         let marks = r.chapter_highlights(chapter);
         let at = marks.partition_point(|h| h.start.block < index);
@@ -651,21 +705,20 @@ fn scroll_row(s: &App, i: usize) -> El {
     if let Some(float) = floating(r, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
         cell = cell.child(float);
     }
-    // A new chapter starts after some air, except at the top of the book.
-    let lead = if index == 0 && chapter > 0 { 3.0 * line } else { 0.0 };
+    // A new chapter starts after some air, except at the top of the book, and under the label
+    // that numbers it.
+    let lead = if index == 0 && chapter > 0 && !labels_next(&r.book, chapter - 1) { 3.0 * line } else { 0.0 };
     row().w_full().pt(lead).justify_center().child(cell)
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {
-    let tab = |key: &'static str, name: &'static str, panel: Panel| {
-        let on = r.panel == Some(panel);
-        let cell = row().key(key).role("tab").h(32.0).center_y().child(ui::label(name, p).color(if on { p.ink } else { p.label }))
-            .on_press(move |s: &mut App| {
-                if let Some(r) = &mut s.reader {
-                    r.panel = Some(panel);
-                }
-            });
-        if on { cell.border_sides([0.0, 0.0, 2.0, 0.0], p.ink) } else { cell }
+    // The three lists are choices in a track, as the settings of the Aa panel are.
+    let choice = |key: &'static str, name: &'static str, panel: Panel| {
+        tab(key, name, r.panel == Some(panel), p).on_press(move |s: &mut App| {
+            if let Some(r) = &mut s.reader {
+                r.panel = Some(panel);
+            }
+        })
     };
     let list = match r.panel {
         Some(Panel::Bookmarks) => bookmarks(r, p),
@@ -675,13 +728,19 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
     };
     let mut side = col().key("side").w(SIDE).h_full().px(12.0).pt(16.0).gap(12.0).border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
     if r.panel != Some(Panel::Search) {
-        side = side.child(row().key("tabs").h(32.0).px(8.0).gap(20.0).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-            .child(tab("tab-contents", "Contents", Panel::Contents))
-            .child(tab("tab-bookmarks", "Bookmarks", Panel::Bookmarks))
-            .child(tab("tab-highlights", "Highlights", Panel::Highlights)));
+        side = side.child(row().key("tabs").role("tablist").padding(2.0).radius(RADIUS_CONTROL).fill(p.track)
+            .child(choice("tab-contents", "Contents", Panel::Contents))
+            .child(choice("tab-bookmarks", "Bookmarks", Panel::Bookmarks))
+            .child(choice("tab-highlights", "Highlights", Panel::Highlights)));
     }
     let side = side.child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()));
     if r.look.pages() { el().h_full().pt(BAR_HEIGHT).child(side) } else { side }
+}
+
+/// One of three lists to choose from, in a track over them.
+pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) -> El {
+    let cell = row().key(key).role("tab").checked(on).focusable(true).w_frac(1.0 / 3.0).h(28.0).center().radius(4.0).child(ui::label(name, p).color(if on { p.ink } else { p.label }));
+    if on { cell.fill(p.segment) } else { cell }
 }
 
 fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
@@ -696,19 +755,39 @@ fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
     }
 }
 
-/// A row of a side list: a number where the list has a column of them, a name, the leader
-/// and a page.
-fn side_row(key: String, number: Option<String>, name: &str, page: Option<usize>, here: bool, p: &Palette) -> El {
+/// An entry of the contents.
+struct Entry<'a> {
+    /// The number of the chapter, where the list has a column of them. It is empty for an
+    /// entry that has no number.
+    number: Option<String>,
+    name: &'a str,
+    page: Option<usize>,
+    /// The reader is in this part of the book.
+    here: bool,
+    /// The entry has entries of its own under it, as "Part I" has its chapters.
+    part: bool,
+    depth: usize,
+}
+
+/// A row of the contents: a number, a name, the leader and a page. A long name goes on to
+/// the next line. A part is a label over its chapters.
+fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
     let figures = tabular(face(12.0, 400.0, 16.0));
-    let mut line = row().key(key).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
-        .children(number.map(|number| text(number).font(figures).color(p.label).w(18.0)))
-        .child(ui::label(name.replace('\n', " "), p).shrink().truncate())
-        .child(ui::leader(p))
-        .child(text(page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label));
-    if here {
-        line = line.child(ui::tick());
+    let page = text(entry.page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label);
+    let line = row().role("link").min_h(32.0).px(8.0).py(8.0).gap(8.0).items_start().radius(RADIUS_CONTROL);
+    let line = if entry.here { line.fill(p.plinth) } else { line.hover_fill(p.hover()) };
+    let name = entry.name.replace('\n', " ");
+    if entry.part {
+        let label = text(name).font(small_caps(tracked(face(13.0, 500.0, 16.0), 0.06))).color(p.label).shrink().truncate();
+        return el().key(key).w_full().pt(8.0).child(line.key("part").child(label).child(el().grow(1.0)).child(page));
     }
-    line
+    // Where the entries have no numbers, an entry under another stands in from it.
+    let step = if entry.number.is_some() { 0.0 } else { 14.0 * entry.depth.min(3) as f32 };
+    line.key(key).pl(8.0 + step)
+        .children(entry.number.map(|number| text(number).font(figures).color(p.label).w(18.0)))
+        .child(text(name).font(face(13.0, if entry.here { 500.0 } else { 400.0 }, 16.0)).color(p.ink).shrink().wrap().max_lines(3))
+        .child(ui::leader(p).mt(4.0))
+        .child(page)
 }
 
 fn contents(r: &Reader) -> El {
@@ -734,7 +813,8 @@ fn contents(r: &Reader) -> El {
                     let (number, parsed_name) = &r.toc_parsed[i];
                     let number = r.toc_has_numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
                     let name = if parsed_name.is_empty() { entry.title.as_str() } else { parsed_name.as_str() };
-                    side_row(format!("toc-{i}"), number, name, page, here, &p).on_press_tx(go_to(place))
+                    let part = r.book.toc.get(i + 1).is_some_and(|next| next.depth > entry.depth);
+                    contents_row(format!("toc-{i}"), Entry { number, name, page, here, part, depth: entry.depth }, &p).on_press_tx(go_to(place))
                 })
             },
         )
@@ -750,7 +830,13 @@ fn bookmarks(r: &Reader, p: &Palette) -> El {
     }
     col().key("bookmarks").w_full().children(r.bookmarks.iter().map(|mark| {
         let id = mark.id;
-        side_row(format!("bookmark-{id}"), None, &mark.label, Some(mark.page as usize), false, p).on_press_tx(go_to(mark.place))
+        // The part of the book over the page and the day: two bookmarks in one chapter differ in those.
+        let page = format!("Page {}", mark.page);
+        let (name, at) = if mark.label.is_empty() { (page, String::new()) } else { (mark.label.clone(), format!("{page} · ")) };
+        col().key(format!("bookmark-{id}")).role("link").px(8.0).py(8.0).gap(2.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+            .child(ui::name(name, p).w_full().wrap().max_lines(2))
+            .child(text(format!("{at}{}", crate::views::day(mark.created))).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
+            .on_press_tx(go_to(mark.place))
             .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
                 tx.popup_menu(PopupMenu::new().item(PopupItem::new("remove", "Remove bookmark")), press, move |s: &mut App, picked, _| {
                     if picked.is_some() {
@@ -911,10 +997,16 @@ fn appearance(r: &Reader, p: &Palette) -> El {
     let steps = [Step::Less, Step::Normal, Step::More];
     let step_at = |step: Step| steps.iter().position(|s| *s == step).unwrap_or(1);
     let layouts = [Layout::Pages, Layout::Scroll, Layout::AutoScroll];
-    let switch = row().key("justify").role("switch").label("Justify and hyphenate").checked(look.justify).focusable(true).w(34.0).h(20.0).padding(2.0).radius(10.0)
-        .fill(if look.justify { p.ink } else { p.leader })
-        .child(el().size(16.0, 16.0).radius(8.0).fill(p.wall).ml(if look.justify { 14.0 } else { 0.0 }))
-        .on_press(|s: &mut App| restyle(s, |r| r.look.justify = !r.look.justify));
+    let switch = |key: &'static str, name: &'static str, on: bool| {
+        row().key(key).role("switch").label(name).checked(on).focusable(true).w(34.0).h(20.0).padding(2.0).radius(10.0)
+            .fill(if on { p.ink } else { p.leader })
+            .child(el().size(16.0, 16.0).radius(8.0).fill(p.wall).ml(if on { 14.0 } else { 0.0 }))
+    };
+    let bible = row().pt(12.0).justify_between().center_y().border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
+        .child(col().gap(2.0)
+            .child(text("Bible").font(face(13.0, 400.0, 16.0)).color(p.ink))
+            .child(text("Open a verse you select beside the book").font(face(12.0, 400.0, 16.0)).color(p.label)))
+        .child(switch("bible", "Bible", r.bible.on).on_press(bible::view::switch));
     let setting = |name: &str, control: El| row().h(32.0).justify_between().center_y().child(text(name).font(face(13.0, 400.0, 16.0)).color(p.ink)).child(control);
     let settings = col().gap(8.0)
         .child(setting("Line spacing", choices("spacing", ["Tight", "Normal", "Loose"], step_at(look.spacing), p, move |r, i| r.look.spacing = steps[i])))
@@ -923,8 +1015,9 @@ fn appearance(r: &Reader, p: &Palette) -> El {
             r.look.layout = layouts[i];
             r.auto = layouts[i] == Layout::AutoScroll;
         })))
-        .child(setting("Justify and hyphenate", switch));
-    let panel = col().key("appearance").pin(None, Some(60.0), Some(12.0), None).w(356.0).padding(20.0).gap(20.0).radius(10.0).fill(p.panel)
+        .child(setting("Justify and hyphenate", switch("justify", "Justify and hyphenate", look.justify).on_press(|s: &mut App| restyle(s, |r| r.look.justify = !r.look.justify))))
+        .child(bible);
+    let panel = col().key("appearance").pin(None, Some(60.0), Some(12.0), None).w(356.0).padding(20.0).gap(20.0).radius(RADIUS_SHEET).continuous_corners().fill(p.panel)
         .child(swatches).child(faces).child(size).child(settings)
         .on_escape(|s: &mut App, _| {
             if let Some(r) = &mut s.reader {
@@ -938,6 +1031,11 @@ fn appearance(r: &Reader, p: &Palette) -> El {
                 None => tx.live_only(),
             }
         });
+    float_panel(panel, p)
+}
+
+/// The edge, the shadow and the arrival of a panel that floats over the page.
+pub(crate) fn float_panel(panel: El, p: &Palette) -> El {
     let panel = if p.dark { panel.box_shadow(theme::panel_ring()) } else { theme::floating().into_iter().fold(panel.box_shadow(theme::ring(1.0, rune::oklcha(0.0, 0.0, 0.0, 0.07))), El::box_shadow) };
     panel.transition(rune::Transition::scale(0.97).combined(rune::Transition::opacity()))
         .transition_motion(rune::Curve::tween(0.15, rune::Easing::EASE_OUT), rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
