@@ -73,10 +73,10 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// "12 March": the day a highlight was made.
 pub fn day(seconds: i64) -> String {
+    use crate::hash::FastMap;
     use std::cell::RefCell;
-    use std::collections::HashMap;
     thread_local! {
-        static DAYS: RefCell<HashMap<i64, String>> = RefCell::new(HashMap::new());
+        static DAYS: RefCell<FastMap<i64, String>> = RefCell::new(FastMap::default());
     }
     DAYS.with_borrow_mut(|cache| {
         if let Some(s) = cache.get(&seconds) {

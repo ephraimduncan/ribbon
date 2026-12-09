@@ -1,6 +1,7 @@
 //! A lenient reader for the markup inside ebooks: XHTML chapters, old Mobipocket HTML, OPF and
 //! NCX files, and FictionBook XML. Books in the wild are often malformed, so nothing here fails.
 
+use crate::hash::FastMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -21,57 +22,234 @@ pub struct Tag<'a> {
 
 impl<'a> Tag<'a> {
     pub fn attr_raw(&self, name: &str) -> Option<&'a str> {
-        let mut rest = self.attrs;
-        if rest.is_empty() {
+        if self.attrs.is_empty() {
             return None;
         }
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
-            if rest.is_empty() {
-                return None;
+        let mut found = None;
+        for_each_attr(self.attrs, |k, v| {
+            if k.eq_ignore_ascii_case(name) {
+                found = Some(v);
+                return false;
             }
-            let bytes = rest.as_bytes();
-            let mut end = 0;
-            while end < bytes.len() && bytes[end] != b'=' && !bytes[end].is_ascii_whitespace() {
-                end += 1;
-            }
-            let (key, after) = rest.split_at(end);
-            let after = after.trim_start();
-            let Some(after) = after.strip_prefix('=') else {
-                rest = after;
-                continue;
-            };
-            let after = after.trim_start();
-            let (value, tail) = match after.as_bytes().first().copied() {
-                Some(q @ (b'"' | b'\'')) => {
-                    let body = &after[1..];
-                    let close = body.as_bytes().iter().position(|&b| b == q).unwrap_or(body.len());
-                    (&body[..close], body.get(close + 1..).unwrap_or(""))
-                }
-                _ => {
-                    let close = after.as_bytes().iter().position(|b| b.is_ascii_whitespace()).unwrap_or(after.len());
-                    after.split_at(close)
-                }
-            };
-            if key.eq_ignore_ascii_case(name) {
-                return Some(value);
-            }
-            rest = tail;
-        }
+            true
+        });
+        found
     }
 
     pub fn attr_cow(&self, name: &str) -> Option<Cow<'a, str>> {
-        let value = self.attr_raw(name)?;
-        if value.as_bytes().contains(&b'&') {
-            Some(html_escape::decode_html_entities(value))
-        } else {
-            Some(Cow::Borrowed(value))
-        }
+        decode_attr(self.attr_raw(name)?)
     }
 
     pub fn attr(&self, name: &str) -> Option<String> {
         self.attr_cow(name).map(Cow::into_owned)
     }
+}
+
+#[inline]
+fn decode_attr(value: &str) -> Option<Cow<'_, str>> {
+    if find_byte(value.as_bytes(), b'&').is_some() {
+        Some(html_escape::decode_html_entities(value))
+    } else {
+        Some(Cow::Borrowed(value))
+    }
+}
+
+/// Visits every `(key, raw_value)` attribute pair in `attrs` in one pass, stopping if `visit` returns false.
+#[inline]
+fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> bool) {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_start = i;
+        while i < len && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key = &attrs[key_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            if !visit(key, "") {
+                return;
+            }
+            break;
+        }
+        let val = match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                let val_start = i;
+                let close = find_byte(&bytes[i..], q).map_or(len, |rel| i + rel);
+                i = (close + 1).min(len);
+                &attrs[val_start..close]
+            }
+            _ => {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                &attrs[val_start..i]
+            }
+        };
+        if !visit(key, val) {
+            return;
+        }
+    }
+}
+
+/// All attributes `Builder::tag` inspects, extracted in a single pass over `tag.attrs`.
+#[derive(Default)]
+struct TagAttrs<'a> {
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+    class: Option<&'a str>,
+    style: Option<&'a str>,
+    align: Option<&'a str>,
+    href: Option<&'a str>,
+    l_href: Option<&'a str>,
+    xlink_href: Option<&'a str>,
+    filepos: Option<&'a str>,
+    src: Option<&'a str>,
+    recindex: Option<&'a str>,
+    alt: Option<&'a str>,
+    width: Option<&'a str>,
+    size: Option<&'a str>,
+}
+
+impl<'a> TagAttrs<'a> {
+    fn parse(attrs: &'a str) -> TagAttrs<'a> {
+        let mut out = TagAttrs::default();
+        if attrs.is_empty() {
+            return out;
+        }
+        for_each_attr(attrs, |k, v| {
+            // Fast length dispatch avoids redundant case-insensitive comparisons.
+            match k.len() {
+                2 if k.eq_ignore_ascii_case("id") => {
+                    if out.id.is_none() {
+                        out.id = Some(v);
+                    }
+                }
+                3 => {
+                    if k.eq_ignore_ascii_case("src") && out.src.is_none() {
+                        out.src = Some(v);
+                    } else if k.eq_ignore_ascii_case("alt") && out.alt.is_none() {
+                        out.alt = Some(v);
+                    }
+                }
+                4 => {
+                    if k.eq_ignore_ascii_case("href") && out.href.is_none() {
+                        out.href = Some(v);
+                    } else if k.eq_ignore_ascii_case("name") && out.name.is_none() {
+                        out.name = Some(v);
+                    } else if k.eq_ignore_ascii_case("size") && out.size.is_none() {
+                        out.size = Some(v);
+                    }
+                }
+                5 => {
+                    if k.eq_ignore_ascii_case("class") && out.class.is_none() {
+                        out.class = Some(v);
+                    } else if k.eq_ignore_ascii_case("style") && out.style.is_none() {
+                        out.style = Some(v);
+                    } else if k.eq_ignore_ascii_case("align") && out.align.is_none() {
+                        out.align = Some(v);
+                    } else if k.eq_ignore_ascii_case("width") && out.width.is_none() {
+                        out.width = Some(v);
+                    }
+                }
+                6 if k.eq_ignore_ascii_case("l:href") && out.l_href.is_none() => out.l_href = Some(v),
+                7 if k.eq_ignore_ascii_case("filepos") && out.filepos.is_none() => out.filepos = Some(v),
+                8 if k.eq_ignore_ascii_case("recindex") && out.recindex.is_none() => out.recindex = Some(v),
+                10 if k.eq_ignore_ascii_case("xlink:href") && out.xlink_href.is_none() => out.xlink_href = Some(v),
+                _ => {}
+            }
+            true
+        });
+        out
+    }
+}
+
+/// Fast 8-byte SWAR scan for a single byte `needle` inside `haystack`.
+#[inline]
+pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let len = haystack.len();
+    let mut i = 0usize;
+    if len >= 8 {
+        let mask = LO * (needle as u64);
+        while i + 8 <= len {
+            let word = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            let x = word ^ mask;
+            let hit = x.wrapping_sub(LO) & !x & HI;
+            if hit != 0 {
+                #[cfg(target_endian = "little")]
+                let off = (hit.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                let off = (hit.leading_zeros() >> 3) as usize;
+                return Some(i + off);
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fast 8-byte SWAR scan for `lo` or `hi` (used for ASCII case-insensitive first-byte matching).
+#[inline]
+pub(crate) fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    if a == b {
+        return find_byte(haystack, a);
+    }
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let len = haystack.len();
+    let mut i = 0usize;
+    if len >= 8 {
+        let ma = LO * (a as u64);
+        let mb = LO * (b as u64);
+        while i + 8 <= len {
+            let word = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            let xa = word ^ ma;
+            let xb = word ^ mb;
+            let hit = (xa.wrapping_sub(LO) & !xa & HI) | (xb.wrapping_sub(LO) & !xb & HI);
+            if hit != 0 {
+                #[cfg(target_endian = "little")]
+                let off = (hit.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                let off = (hit.leading_zeros() >> 3) as usize;
+                return Some(i + off);
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        let byte = haystack[i];
+        if byte == a || byte == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 pub struct Tokens<'a> {
@@ -84,17 +262,68 @@ pub fn tokens(src: &str) -> Tokens<'_> {
 }
 
 /// Finds `needle` (already lowercase ASCII) inside `haystack` without allocating.
+/// Uses an 8-byte two-character SWAR filter (first + last byte simultaneously) for `nlen >= 2`.
+#[inline]
 pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    let nlen = needle.len();
+    if nlen == 0 || haystack.len() < nlen {
         return None;
     }
     let first_lo = needle[0];
     let first_hi = first_lo.to_ascii_uppercase();
-    let last = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= last {
-        let b = haystack[i];
-        if (b == first_lo || b == first_hi) && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+    if nlen == 1 {
+        return find_byte2(haystack, first_lo, first_hi);
+    }
+    let last_idx = nlen - 1;
+    let last_lo = needle[last_idx];
+    let last_hi = last_lo.to_ascii_uppercase();
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+
+    if limit >= 7 {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const CASE: u64 = 0x2020_2020_2020_2020;
+        let first_alpha = first_lo != first_hi;
+        let last_alpha = last_lo != last_hi;
+        let m_first = LO * (first_lo as u64);
+        let m_last = LO * (last_lo as u64);
+        let swar_end = limit - 7;
+        while i <= swar_end {
+            let w0 = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            let w1 = u64::from_ne_bytes(haystack[i + last_idx..i + last_idx + 8].try_into().unwrap());
+            let x0 = if first_alpha { (w0 | CASE) ^ m_first } else { w0 ^ m_first };
+            let x1 = if last_alpha { (w1 | CASE) ^ m_last } else { w1 ^ m_last };
+            let mut hit = (x0.wrapping_sub(LO) & !x0 & HI) & (x1.wrapping_sub(LO) & !x1 & HI);
+            while hit != 0 {
+                #[cfg(target_endian = "little")]
+                let off = (hit.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                let off = (hit.leading_zeros() >> 3) as usize;
+                let pos = i + off;
+                if nlen == 2 || haystack[pos + 1..pos + last_idx].eq_ignore_ascii_case(&needle[1..last_idx]) {
+                    return Some(pos);
+                }
+                #[cfg(target_endian = "little")]
+                {
+                    hit &= hit - 1;
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    hit &= !(0x80u64 << (56 - off * 8));
+                }
+            }
+            i += 8;
+        }
+    }
+
+    while i <= limit {
+        let Some(rel) = find_byte2(&haystack[i..=limit], first_lo, first_hi) else {
+            return None;
+        };
+        i += rel;
+        let tail = haystack[i + last_idx];
+        if (tail == last_lo || tail == last_hi) && haystack[i..i + nlen].eq_ignore_ascii_case(needle) {
             return Some(i);
         }
         i += 1;
@@ -106,24 +335,27 @@ impl<'a> Iterator for Tokens<'a> {
     type Item = Token<'a>;
 
     fn next(&mut self) -> Option<Token<'a>> {
+        let src_bytes = self.src.as_bytes();
+        let src_len = src_bytes.len();
         loop {
-            let rest = &self.src[self.at..];
-            if rest.is_empty() {
+            if self.at >= src_len {
                 return None;
             }
+            let rest = &self.src[self.at..];
             let bytes = rest.as_bytes();
             if bytes[0] != b'<' || !starts_markup(bytes) {
                 let first = if bytes[0] < 0x80 { 1 } else { rest.chars().next().map_or(1, char::len_utf8) };
-                let end = bytes[first..].iter().position(|&b| b == b'<').map_or(rest.len(), |i| i + first);
+                let end = find_byte(&bytes[first..], b'<').map_or(rest.len(), |i| i + first);
                 self.at += end;
                 return Some(Token::Text(&rest[..end]));
             }
-            if let Some(body) = rest.strip_prefix("<![CDATA[") {
+            if bytes.len() >= 9 && bytes[1] == b'!' && bytes.starts_with(b"<![CDATA[") {
+                let body = &rest[9..];
                 let end = body.find("]]>").unwrap_or(body.len());
                 self.at += (9 + end + 3).min(rest.len());
                 return Some(Token::Text(&body[..end]));
             }
-            if rest.starts_with("<!--") {
+            if bytes.len() >= 4 && bytes[1] == b'!' && bytes[2] == b'-' && bytes[3] == b'-' {
                 self.at += rest.find("-->").map_or(rest.len(), |i| i + 3);
                 continue;
             }
@@ -156,7 +388,7 @@ impl<'a> Iterator for Tokens<'a> {
                     _ => None,
                 };
                 if let Some(needle) = close_needle {
-                    let tail = self.src.as_bytes().get(self.at..).unwrap_or(&[]);
+                    let tail = src_bytes.get(self.at..).unwrap_or(&[]);
                     let skip = find_ascii_ci(tail, needle).unwrap_or(tail.len());
                     self.at += skip;
                 }
@@ -166,26 +398,29 @@ impl<'a> Iterator for Tokens<'a> {
     }
 }
 
+#[inline]
 fn starts_markup(bytes: &[u8]) -> bool {
     matches!(bytes.get(1), Some(&b) if b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
 }
 
-/// The length of the tag at the start of `rest`, its `>` included. A `>` inside a quoted
+/// The length of the tag at the start of `bytes`, its `>` included. A `>` inside a quoted
 /// attribute does not end the tag.
+#[inline]
 pub(crate) fn tag_end(bytes: &[u8]) -> usize {
     let mut quote = 0u8;
     let mut before = b' ';
     for (i, &b) in bytes.iter().enumerate() {
         if quote == 0 {
+            if b == b'>' {
+                return i + 1;
+            }
             if (b == b'"' || b == b'\'') && before == b'=' {
                 quote = b;
-            } else if b == b'>' {
-                return i + 1;
             }
         } else if b == quote {
             quote = 0;
         }
-        if !b.is_ascii_whitespace() {
+        if b > b' ' {
             before = b;
         }
     }
@@ -292,6 +527,7 @@ enum Display {
 
 impl Style {
     /// This style with a later rule for the same element laid over it.
+    #[inline]
     fn over(self, later: Style) -> Style {
         Style {
             italic: later.italic.or(self.italic),
@@ -310,6 +546,7 @@ impl Style {
 
     /// The style of the text in an element with this style, inside text of the style `outer`.
     /// Emphasis, alignment and the first-line indent pass down. Sizes multiply and margins add up.
+    #[inline]
     fn inside(self, outer: Style) -> Style {
         let size = match (self.size, outer.size) {
             (Some(Size::Times(by)), Some(Size::Times(of))) => Some(Size::Times((by * of).clamp(0.1, 10.0))),
@@ -328,6 +565,7 @@ impl Style {
     }
 
     /// The size of the text, as a multiple of the size that a book's text has when no rule sets one.
+    #[inline]
     fn scale(&self) -> f32 {
         match self.size {
             Some(Size::Times(scale) | Size::Fixed(scale)) => scale,
@@ -336,6 +574,7 @@ impl Style {
     }
 
     /// How far the first line of a block stands in from the edge, in ems.
+    #[inline]
     fn inset(&self) -> f32 {
         self.margin.unwrap_or(0.0) + self.padding.unwrap_or(0.0) + self.indent.unwrap_or(0.0).min(0.0)
     }
@@ -345,10 +584,10 @@ impl Style {
 #[derive(Clone, Default)]
 pub struct Styles {
     rules: Vec<Rule>,
-    /// Rules that end on a bare tag (no classes on the last step), keyed by tag name.
-    by_tag: HashMap<String, Vec<usize>>,
+    /// Per-tag pre-merged bare style `(0, 1)` plus indices of descendant rules ending in that bare tag.
+    by_tag: FastMap<String, (Style, Vec<usize>)>,
     /// Rules whose last step names at least one class, keyed by its first class.
-    by_class: HashMap<String, Vec<usize>>,
+    by_class: FastMap<String, Vec<usize>>,
 }
 
 /// One selector with what it declares.
@@ -380,8 +619,16 @@ impl Step {
         Some(Step { tag, classes: parts.map(String::from).collect() })
     }
 
+    #[inline]
     fn fits(&self, tag: &str, classes: &str) -> bool {
-        (self.tag.is_empty() || self.tag == tag) && self.classes.iter().all(|class| classes.split_whitespace().any(|c| c == class))
+        if !self.tag.is_empty() && self.tag != tag {
+            return false;
+        }
+        match self.classes.as_slice() {
+            [] => true,
+            [one] => classes == one || (classes.len() > one.len() && classes.split_whitespace().any(|c| c == one)),
+            many => many.iter().all(|class| classes.split_whitespace().any(|c| c == class)),
+        }
     }
 }
 
@@ -430,12 +677,18 @@ impl Styles {
                 };
                 let Some(steps) = steps else { continue };
                 let Some(last) = steps.last() else { continue };
+                if steps.len() == 1 && last.classes.is_empty() && !last.tag.is_empty() {
+                    // Bare single-tag rule has the lowest non-zero weight `(0, 1)`; merge directly in order.
+                    let slot = self.by_tag.entry(last.tag.clone()).or_default();
+                    slot.0 = slot.0.over(style);
+                    continue;
+                }
                 let weight = (steps.iter().map(|step| step.classes.len()).sum(), steps.iter().filter(|step| !step.tag.is_empty()).count());
                 let idx = self.rules.len();
                 if let Some(class) = last.classes.first() {
                     self.by_class.entry(class.clone()).or_default().push(idx);
                 } else {
-                    self.by_tag.entry(last.tag.clone()).or_default().push(idx);
+                    self.by_tag.entry(last.tag.clone()).or_default().1.push(idx);
                 }
                 self.rules.push(Rule { steps, style, weight });
             }
@@ -444,9 +697,17 @@ impl Styles {
 
     /// What the rules say of an element inside the elements `open`. A rule that names more
     /// goes over one that names less, and a later rule over an earlier one.
+    #[inline]
     fn of(&self, tag: &str, classes: &str, open: &[Open<'_>], scratch: &mut Vec<usize>) -> Style {
-        if self.rules.is_empty() {
+        if self.by_tag.is_empty() && self.by_class.is_empty() {
             return Style::default();
+        }
+        let (base, complex) = match self.by_tag.get(tag) {
+            Some((s, list)) => (*s, list.as_slice()),
+            None => (Style::default(), &[][..]),
+        };
+        if complex.is_empty() && (classes.is_empty() || self.by_class.is_empty()) {
+            return base;
         }
         scratch.clear();
         let check = |indices: &[usize], scratch: &mut Vec<usize>| {
@@ -465,28 +726,35 @@ impl Styles {
                 }
             }
         };
-        if let Some(list) = self.by_tag.get(tag) {
-            check(list, scratch);
+        if !complex.is_empty() {
+            check(complex, scratch);
         }
         if !classes.is_empty() {
-            for class in classes.split_whitespace() {
-                if let Some(list) = self.by_class.get(class) {
+            if !classes.as_bytes().iter().any(u8::is_ascii_whitespace) {
+                if let Some(list) = self.by_class.get(classes) {
                     check(list, scratch);
+                }
+            } else {
+                for class in classes.split_whitespace() {
+                    if let Some(list) = self.by_class.get(class) {
+                        check(list, scratch);
+                    }
                 }
             }
         }
         if scratch.is_empty() {
-            return Style::default();
+            return base;
         }
         if scratch.len() == 1 {
-            return self.rules[scratch[0]].style;
+            return base.over(self.rules[scratch[0]].style);
         }
         scratch.sort_unstable_by_key(|&i| (self.rules[i].weight, i));
-        scratch.iter().fold(Style::default(), |all, &i| all.over(self.rules[i].style))
+        scratch.iter().fold(base, |all, &i| all.over(self.rules[i].style))
     }
 }
 
 /// The style sheets a document carries in its own `<style>` elements.
+#[cfg(test)]
 pub fn embedded(src: &str) -> String {
     let mut out = String::new();
     let mut rest = src;
@@ -577,13 +845,15 @@ fn length(value: &str) -> Option<f32> {
 
 /// The left side of a `margin` or a `padding` given as one to four lengths.
 fn left_side(value: &str) -> Option<f32> {
-    let sides: Vec<&str> = value.split_whitespace().collect();
-    match sides.as_slice() {
-        [all] => length(all),
-        [_, sides] | [_, sides, _] => length(sides),
-        [_, _, _, left] => length(left),
-        _ => None,
+    let mut it = value.split_whitespace();
+    let a = it.next()?;
+    let Some(b) = it.next() else { return length(a) };
+    let Some(_) = it.next() else { return length(b) };
+    let Some(d) = it.next() else { return length(b) };
+    if it.next().is_some() {
+        return None;
     }
+    length(d)
 }
 
 /// The size an HTML 3 font step stands for, 1 to 7 or relative to 3, as browsers draw them.
@@ -690,7 +960,7 @@ impl Parsed {
     pub fn settle(&mut self, usual: &Usual) {
         for (block, raw) in self.blocks.iter_mut().zip(&self.raw).filter(|(_, raw)| !raw.tagged) {
             let size = raw.size / usual.size;
-            let short = block.text.chars().count() <= 120;
+            let short = block.text.len() <= 120 || block.text.chars().count() <= 120;
             if short && size >= 1.3 {
                 block.kind = Kind::Heading(2);
             } else if short && size >= 1.1 {
@@ -718,28 +988,7 @@ pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) ->
 /// As `blocks_with`, for one document of several: `settle` the result with the `usual` style
 /// of them all.
 pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
-    let mut b = Builder {
-        styles,
-        out: Parsed::default(),
-        text: String::new(),
-        marks: Vec::new(),
-        kind: None,
-        start: 0,
-        sizes: Vec::new(),
-        in_para: false,
-        open: Vec::new(),
-        scratch: Vec::new(),
-        quote: 0,
-        skip: 0,
-        hidden: 0,
-        in_title: false,
-        grouped: false,
-        lists: Vec::new(),
-        marker: String::new(),
-        waiting: Vec::new(),
-        links: Vec::new(),
-        href: None,
-    };
+    let mut b = Builder::new(styles);
     for token in tokens(src) {
         match token {
             Token::Text(text) => b.text(text),
@@ -759,19 +1008,43 @@ pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> P
     b.out
 }
 
+/// Like `read_with`, applying any `<style>` blocks inside `src` in the same pass.
+pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
+    let mut tok = tokens(src);
+    let mut b = Builder::new(base);
+    while let Some(token) = tok.next() {
+        match token {
+            Token::Text(text) => b.text(text),
+            Token::Tag(tag) => {
+                if !tag.close && !tag.empty && tag.name == "style" {
+                    // `Tokens::next` has already moved `tok.at` past the CSS body to `</style`.
+                    let body_start = tag.at + tag_end(&src.as_bytes()[tag.at..]);
+                    let css = &src[body_start..tok.at];
+                    if !css.trim().is_empty() {
+                        b.styles.to_mut().parse_into(css);
+                    }
+                }
+                b.tag(tag.name.clone(), &tag);
+            }
+        }
+    }
+    b.flush();
+    b.out
+}
+
 pub fn blocks(src: &str) -> Parsed {
     blocks_with(src, &Styles::default(), |name| name)
 }
 
 struct Builder<'a, 's> {
-    styles: &'s Styles,
+    styles: Cow<'s, Styles>,
     out: Parsed,
     text: String,
     marks: Vec<Mark>,
     kind: Option<Kind>,
     start: usize,
-    /// The type sizes of the block's text, each with how many bytes of the text have it. A
-    /// large first letter or a small note number is not the size of the block.
+    /// Inline single-size fast path: only spills to `sizes` if a second distinct font size appears.
+    size_single: Option<(f32, usize)>,
     sizes: Vec<(f32, usize)>,
     /// Whether the block element the text is in is a paragraph or blockquote.
     in_para: bool,
@@ -796,36 +1069,70 @@ struct Builder<'a, 's> {
     href: Option<(usize, String)>,
 }
 
+#[inline]
 fn is_block(name: &str) -> bool {
     matches!(name, "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol" | "table" | "header" | "footer" | "aside" | "figure" | "figcaption" | "center" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title-info" | "epigraph")
 }
 
+#[inline]
 fn is_void(name: &str) -> bool {
     matches!(name, "br" | "hr" | "img" | "image" | "meta" | "link" | "input" | "col" | "mbp:pagebreak")
 }
 
 const SUPERSCRIPTS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
 
-impl<'a> Builder<'a, '_> {
+impl<'a, 's> Builder<'a, 's> {
+    fn new(styles: &'s Styles) -> Builder<'a, 's> {
+        Builder {
+            styles: Cow::Borrowed(styles),
+            out: Parsed::default(),
+            text: String::new(),
+            marks: Vec::new(),
+            kind: None,
+            start: 0,
+            size_single: None,
+            sizes: Vec::new(),
+            in_para: false,
+            open: Vec::with_capacity(16),
+            scratch: Vec::new(),
+            quote: 0,
+            skip: 0,
+            hidden: 0,
+            in_title: false,
+            grouped: false,
+            lists: Vec::new(),
+            marker: String::new(),
+            waiting: Vec::new(),
+            links: Vec::new(),
+            href: None,
+        }
+    }
+
+    #[inline]
     fn style(&self) -> Style {
         self.open.last().map_or(Style::default(), |el| el.computed)
     }
 
     fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>) {
         let name = name_cow.as_ref();
-        if !tag.attrs.is_empty()
-            && let Some(id) = tag.attr("id").or_else(|| if name == "a" { tag.attr("name") } else { None })
-        {
-            self.waiting.push(id);
-        }
         if tag.close {
             return self.close(name);
+        }
+        let attrs = TagAttrs::parse(tag.attrs);
+        if let Some(raw_id) = attrs.id.or_else(|| if name == "a" { attrs.name } else { None }) {
+            self.waiting.push(decode_attr(raw_id).unwrap().into_owned());
         }
         match name {
             "head" | "svg" | "math" | "guide" if !tag.empty => self.flush(),
             "a" => {
                 self.close_link();
-                let href = tag.attr("href").or_else(|| tag.attr("l:href")).or_else(|| tag.attr("xlink:href")).or_else(|| Some(format!("filepos:{}", tag.attr_cow("filepos")?.trim())));
+                let href = attrs
+                    .href
+                    .or(attrs.l_href)
+                    .or(attrs.xlink_href)
+                    .and_then(decode_attr)
+                    .map(Cow::into_owned)
+                    .or_else(|| attrs.filepos.and_then(decode_attr).map(|fp| format!("filepos:{}", fp.trim())));
                 self.href = href.map(|href| (self.text.len(), href));
             }
             "br" => self.push_raw('\n'),
@@ -837,12 +1144,20 @@ impl<'a> Builder<'a, '_> {
                 self.start = tag.at;
             }
             "img" | "image" if self.hidden == 0 => {
-                let src = tag.attr("src").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("l:href")).or_else(|| tag.attr("href")).or_else(|| Some(format!("recindex:{}", tag.attr_cow("recindex")?.trim())));
+                let src = attrs
+                    .src
+                    .or(attrs.xlink_href)
+                    .or(attrs.l_href)
+                    .or(attrs.href)
+                    .and_then(decode_attr)
+                    .map(Cow::into_owned)
+                    .or_else(|| attrs.recindex.and_then(decode_attr).map(|rc| format!("recindex:{}", rc.trim())));
                 if let Some(src) = src {
                     self.flush();
-                    let classes = tag.attr_cow("class").unwrap_or(Cow::Borrowed(""));
-                    let wide = self.styles.of(name, &classes, &self.open, &mut self.scratch).wide == Some(true) || tag.attr_raw("width") == Some("100%");
-                    self.place(tag.at, Block { kind: Kind::Image, text: tag.attr("alt").unwrap_or_default(), align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
+                    let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
+                    let wide = self.styles.of(name, &classes, &self.open, &mut self.scratch).wide == Some(true) || attrs.width == Some("100%");
+                    let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
+                    self.place(tag.at, Block { kind: Kind::Image, text: alt, align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                     self.start = tag.at;
                 }
             }
@@ -881,11 +1196,11 @@ impl<'a> Builder<'a, '_> {
                 "small" => Style { size: Some(Size::Times(0.83)), ..Style::default() },
                 "center" => Style { align: Some(Align::Center), ..Style::default() },
                 // Old Mobipocket files size their headings with `<font size="5">`.
-                "font" => Style { size: tag.attr_cow("size").and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
-                _ => Style { align: tag.attr_raw("align").filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
+                "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
+                _ => Style { align: attrs.align.filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
             };
-            let classes = tag.attr_cow("class").unwrap_or(Cow::Borrowed(""));
-            let inline = tag.attr_cow("style").map_or_else(Style::default, |s| declared(&s));
+            let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
+            let inline = attrs.style.and_then(decode_attr).map_or_else(Style::default, |s| declared(&s));
             let style = own.over(self.styles.of(name, &classes, &self.open, &mut self.scratch)).over(inline);
             match style.display {
                 Some(Display::None) => self.hidden += 1,
@@ -904,9 +1219,14 @@ impl<'a> Builder<'a, '_> {
             }
             let outer = self.style();
             let computed = style.inside(outer);
-            self.close_mark();
+            let mark_changed = (outer.italic == Some(true), outer.bold == Some(true)) != (computed.italic == Some(true), computed.bold == Some(true));
+            if mark_changed {
+                self.close_mark();
+            }
             self.open.push(Open { name: name_cow, classes, display: style.display, computed });
-            self.open_mark();
+            if mark_changed {
+                self.open_mark();
+            }
         }
     }
 
@@ -928,8 +1248,10 @@ impl<'a> Builder<'a, '_> {
 
     /// Unwinds the open element stack to `at`, keeping every depth counter in step with it.
     fn pop_open(&mut self, at: usize) {
-        self.close_mark();
+        let old = self.style();
         let mut breaks = 0usize;
+        let mut check_title = false;
+        let mut check_grouped = false;
         for closed in &self.open[at..] {
             match closed.display {
                 Some(Display::None) => self.hidden = self.hidden.saturating_sub(1),
@@ -940,18 +1262,32 @@ impl<'a> Builder<'a, '_> {
                 "head" | "svg" | "math" | "guide" => self.skip = self.skip.saturating_sub(1),
                 "blockquote" => self.quote = self.quote.saturating_sub(1),
                 "ul" | "ol" => drop(self.lists.pop()),
+                "title" => check_title = true,
+                "hgroup" => check_grouped = true,
                 _ => {}
             }
         }
         self.open.truncate(at);
-        self.in_title = self.open.iter().any(|o| o.name == "title");
-        self.grouped = self.open.iter().any(|o| o.name == "hgroup");
+        if check_title {
+            self.in_title = self.open.iter().any(|o| o.name == "title");
+        }
+        if check_grouped {
+            self.grouped = self.open.iter().any(|o| o.name == "hgroup");
+        }
+        let next = self.style();
+        let mark_changed = (old.italic == Some(true), old.bold == Some(true)) != (next.italic == Some(true), next.bold == Some(true));
+        if mark_changed {
+            self.close_mark();
+        }
         for _ in 0..breaks {
             self.push_raw('\n');
         }
-        self.open_mark();
+        if mark_changed {
+            self.open_mark();
+        }
     }
 
+    #[inline]
     fn open_mark(&mut self) {
         let style = self.style();
         let (italic, bold) = (style.italic == Some(true), style.bold == Some(true));
@@ -961,6 +1297,7 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
+    #[inline]
     fn close_mark(&mut self) {
         let at = self.text.len();
         if let Some(mark) = self.marks.last_mut().filter(|m| m.range.end == m.range.start) {
@@ -972,9 +1309,26 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
+    #[inline]
+    fn record_size(&mut self, scale: f32, weight: usize) {
+        if self.sizes.is_empty() {
+            match self.size_single {
+                None => self.size_single = Some((scale, weight)),
+                Some((s, w)) if s.to_bits() == scale.to_bits() => self.size_single = Some((s, w + weight)),
+                Some(prev) => {
+                    self.sizes.push(prev);
+                    self.sizes.push((scale, weight));
+                    self.size_single = None;
+                }
+            }
+        } else {
+            self.sizes.push((scale, weight));
+        }
+    }
+
     fn text(&mut self, raw: &str) {
         if self.in_title {
-            let decoded = if raw.as_bytes().contains(&b'&') { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
+            let decoded = if find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
             let title = decoded.trim();
             if !title.is_empty() {
                 self.out.title = Some(title.to_string());
@@ -985,37 +1339,210 @@ impl<'a> Builder<'a, '_> {
             return;
         }
         let style = self.style();
-        let trimmed_len = raw.trim().len();
-        if trimmed_len > 0 {
-            self.sizes.push((style.scale(), trimmed_len));
-        }
         let (upper, raised) = (style.upper == Some(true), style.raised == Some(true));
-        let decoded = if raw.as_bytes().contains(&b'&') { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
+        let decoded = if find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
         let s = decoded.as_ref();
-        // Fast ASCII path when there are no soft hyphens, superscripts, uppercase transform, or list markers pending.
-        if s.is_ascii() && !upper && !raised && self.marker.is_empty() {
-            for &b in s.as_bytes() {
-                let c = b as char;
-                if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
-                    self.mend(c);
+
+        // Fast bulk-copy path for both ASCII and UTF-8 prose (smart quotes, em-dashes, accents).
+        if !upper && !raised {
+            let bytes = s.as_bytes();
+            let len = bytes.len();
+            let mut i = 0usize;
+            let before_len = self.text.len();
+            // Handle boundary with text emitted by the previous token (e.g. `<i>Hello.</i>World`, `“Hi”<i>Bob</i>`).
+            if let Some(&last) = self.text.as_bytes().last()
+                && (matches!(last, b'.' | b'!' | b'?' | b'"' | b'\'' | b')' | b'A'..=b'Z') || last >= 0x80)
+            {
+                let mut steps = 0usize;
+                while i < len && steps < 3 {
+                    let b = bytes[i];
+                    if b <= b' ' && b.is_ascii_whitespace() {
+                        if !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
+                            if self.text.as_bytes().last().is_some_and(|&l| l.is_ascii_uppercase() || l >= 0x80) {
+                                self.mend(' ');
+                            }
+                            self.text.push(' ');
+                        }
+                        i += 1;
+                        while i < len && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    let c = s[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    if c == '\u{ad}' {
+                        continue;
+                    }
+                    if self.text.as_bytes().last().is_some_and(|&l| l.is_ascii_uppercase() || l >= 0x80) {
+                        self.mend(c);
+                    }
+                    if c.is_whitespace() {
+                        if !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
+                            self.text.push(' ');
+                        }
+                        break;
+                    }
+                    self.text.push(c);
+                    steps += 1;
                 }
-                if b.is_ascii_whitespace() {
+            }
+            let mut had_non_ws = self.text.len() > before_len && !self.text[before_len..].bytes().all(|b| b == b' ');
+            while i < len {
+                let b = bytes[i];
+                if b <= b' ' && b.is_ascii_whitespace() {
                     if !self.text.is_empty() && !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
+                        if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
+                            self.mend(' ');
+                        }
                         self.text.push(' ');
+                    }
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
                     }
                     continue;
                 }
-                self.text.push(c);
+                if b >= 0x80 {
+                    let c = s[i..].chars().next().unwrap();
+                    let clen = c.len_utf8();
+                    if c == '\u{ad}' {
+                        i += clen;
+                        continue;
+                    }
+                    if c.is_whitespace() {
+                        if !self.text.is_empty() && !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
+                            if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
+                                self.mend(c);
+                            }
+                            self.text.push(' ');
+                        }
+                        i += clen;
+                        continue;
+                    }
+                }
+                had_non_ws = true;
+                if self.text.is_empty() {
+                    self.text.reserve(len - i);
+                    if !self.marker.is_empty() {
+                        let marker = std::mem::take(&mut self.marker);
+                        self.text.push_str(&marker);
+                        self.shift(0, marker.len());
+                    }
+                }
+                // Scan a whole paragraph-sized run of normal text including single spaces `' '`
+                // and common smart punctuation, stopping only at irregular whitespace, soft
+                // hyphens, or potential `mend` boundaries (`”` + alnum, `[.!?]` + Upper/quote).
+                let run_start = i;
+                while i < len {
+                    let cur = bytes[i];
+                    if cur < 0x80 {
+                        if cur <= b' ' {
+                            if cur == b' ' {
+                                if i + 1 < len {
+                                    let next = bytes[i + 1];
+                                    if next > b' ' && next < 0x80 {
+                                        i += 1;
+                                        continue;
+                                    }
+                                    if next == 0xE2 && i + 3 < len && bytes[i + 2] == 0x80 && matches!(bytes[i + 3], 0x93 | 0x94 | 0x98 | 0x99 | 0x9C | 0x9D | 0xA6) {
+                                        i += 1;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            if cur.is_ascii_whitespace() {
+                                break;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if matches!(cur, b'.' | b'!' | b'?') && i + 1 < len {
+                            let next = bytes[i + 1];
+                            if next.is_ascii_uppercase() || matches!(next, b'"' | b'\'' | b')') || (next == 0xE2 && i + 3 < len && bytes[i + 2] == 0x80 && bytes[i + 3] == 0x99) {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if cur == 0xE2 && i + 2 < len {
+                        let b1 = bytes[i + 1];
+                        let b2 = bytes[i + 2];
+                        if b1 == 0x80 && matches!(b2, 0x93 | 0x94 | 0x98 | 0x99 | 0x9C | 0xA6) {
+                            i += 3;
+                            continue;
+                        }
+                        if b1 == 0x81 && b2 == 0xA0 {
+                            i += 3;
+                            continue;
+                        }
+                        if b1 == 0x80 && b2 == 0x9D {
+                            i += 3;
+                            if i < len && bytes[i] != b' ' && !bytes[i].is_ascii_whitespace() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    let c = s[i..].chars().next().unwrap();
+                    if c == '\u{ad}' || c.is_whitespace() {
+                        break;
+                    }
+                    i += c.len_utf8();
+                }
+                if i > run_start {
+                    self.text.push_str(&s[run_start..i]);
+                }
+                if i < len && !bytes[i].is_ascii_whitespace() {
+                    let prev_byte = self.text.as_bytes().last().copied().unwrap_or(0);
+                    let mut look = i;
+                    if matches!(prev_byte, b'.' | b'!' | b'?') {
+                        if matches!(bytes[look], b'"' | b'\'' | b')') {
+                            self.text.push(bytes[look] as char);
+                            look += 1;
+                        } else if bytes[look] == 0xE2 && look + 2 < len && bytes[look + 1] == 0x80 && bytes[look + 2] == 0x99 {
+                            self.text.push_str(&s[look..look + 3]);
+                            look += 3;
+                        }
+                        if look < len {
+                            let c = s[look..].chars().next().unwrap();
+                            if c.is_uppercase() {
+                                self.text.push(c);
+                                look += c.len_utf8();
+                                if look < len {
+                                    let after = s[look..].chars().next().unwrap();
+                                    if after != '\u{ad}' {
+                                        self.mend(after);
+                                    }
+                                }
+                            }
+                        }
+                        i = look;
+                    } else if prev_byte == 0x9D && self.text.ends_with('”') {
+                        let next_c = s[i..].chars().next().unwrap();
+                        if next_c != '\u{ad}' {
+                            self.mend(next_c);
+                        }
+                    }
+                }
+            }
+            if had_non_ws {
+                self.record_size(style.scale(), (self.text.len() - before_len).max(1));
             }
             return;
         }
-        // Ribbon hyphenates for itself, so the book's own soft hyphens go.
+        let trimmed_len = raw.trim().len();
+        if trimmed_len > 0 {
+            self.record_size(style.scale(), trimmed_len);
+        }
+        // Fallback path for uppercase transform or superscript digits.
         for c in s.chars().filter(|c| *c != '\u{ad}') {
             if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
                 self.mend(c);
             }
-            // A no-break space is a space here: files pad sentences with them, and the reader
-            // chooses its own line ends.
             if c.is_whitespace() {
                 if !self.text.is_empty() && !self.text.ends_with([' ', '\n']) {
                     self.text.push(' ');
@@ -1115,6 +1642,7 @@ impl<'a> Builder<'a, '_> {
         self.text.truncate(end);
         if self.text.is_empty() {
             self.kind = None;
+            self.size_single = None;
             self.sizes.clear();
             self.marks.clear();
             self.links.clear();
@@ -1128,14 +1656,22 @@ impl<'a> Builder<'a, '_> {
     fn emit(&mut self) {
         let text = std::mem::take(&mut self.text);
         let end = text.len();
-        let marks: Vec<Mark> = std::mem::take(&mut self.marks)
-            .into_iter()
-            .map(|m| Mark { range: m.range.start..m.range.end.min(end), ..m })
-            .filter(|m| m.range.start < m.range.end)
-            .collect();
+        let marks: Vec<Mark> = if self.marks.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.marks)
+                .into_iter()
+                .map(|m| Mark { range: m.range.start..m.range.end.min(end), ..m })
+                .filter(|m| m.range.start < m.range.end)
+                .collect()
+        };
         let style = self.style();
         let bold_line = marks.len() == 1 && marks[0].bold && !marks[0].italic && marks[0].range == (0..end) && text.split_whitespace().count() <= 12 && !text.ends_with('.') && style.align != Some(Align::End);
-        let raw = Raw { size: middle(std::mem::take(&mut self.sizes)).unwrap_or(1.0), inset: style.inset(), indented: style.indent.is_some_and(|indent| indent > 0.2), bold_line, tagged: self.kind.is_some() };
+        let block_size = match self.size_single.take() {
+            Some((s, w)) if w > 0 => s,
+            _ => middle(std::mem::take(&mut self.sizes)).unwrap_or(1.0),
+        };
+        let raw = Raw { size: block_size, inset: style.inset(), indented: style.indent.is_some_and(|indent| indent > 0.2), bold_line, tagged: self.kind.is_some() };
         let kind = self.kind.take().unwrap_or(if self.quote > 0 { Kind::Quote } else { Kind::Para });
         let links = std::mem::take(&mut self.links);
         let paragraph = self.in_para;

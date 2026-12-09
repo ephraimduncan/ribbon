@@ -6,9 +6,9 @@ pub mod html;
 pub mod mobi;
 
 pub use html::{Block, Kind, Mark};
+use crate::hash::FastMap;
 use base64::Engine;
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -76,7 +76,7 @@ enum ImageSource {
     None,
     Epub { path: PathBuf, archive: Option<zip::ZipArchive<std::fs::File>> },
     Mobi { path: PathBuf, file: Option<std::fs::File>, first_image: usize, starts: Vec<u64>, len: u64 },
-    Fb2 { path: PathBuf, file: Option<std::fs::File>, offsets: HashMap<String, (u64, usize)> },
+    Fb2 { path: PathBuf, file: Option<std::fs::File>, offsets: FastMap<String, (u64, usize)> },
 }
 
 impl ImageStore {
@@ -88,7 +88,7 @@ impl ImageStore {
         Arc::new(ImageStore { inner: Mutex::new(ImageSource::Mobi { path: PathBuf::new(), file: None, first_image, starts, len }) })
     }
 
-    pub(crate) fn fb2(offsets: HashMap<String, (u64, usize)>) -> Arc<ImageStore> {
+    pub(crate) fn fb2(offsets: FastMap<String, (u64, usize)>) -> Arc<ImageStore> {
         Arc::new(ImageStore { inner: Mutex::new(ImageSource::Fb2 { path: PathBuf::new(), file: None, offsets }) })
     }
 
@@ -151,6 +151,168 @@ impl ImageStore {
             ImageSource::None => image(fallback_file, name),
         }
     }
+
+    /// Reads only the picture's header bytes to find `(width, height)`, avoiding full decompression
+    /// and allocation for large images during pagination.
+    pub fn read_dimensions(&self, fallback_file: &Path, name: &str) -> Option<(f32, f32)> {
+        let mut guard = self.inner.lock().ok()?;
+        match &mut *guard {
+            ImageSource::Epub { path, archive } => {
+                if archive.is_none() {
+                    let target = if path.as_os_str().is_empty() { fallback_file } else { path.as_path() };
+                    *archive = zip::ZipArchive::new(std::fs::File::open(target).ok()?).ok();
+                }
+                let zip = archive.as_mut()?;
+                let mut entry = zip.by_name(name).ok()?;
+                let hint = entry.size().min(epub::MAX_PREALLOC as u64) as usize;
+                dimensions_from_reader(&mut entry, hint)
+            }
+            ImageSource::Mobi { path, file, first_image, starts, len } => {
+                let number: usize = name.strip_prefix("recindex:")?.parse().ok()?;
+                let record = first_image.checked_add(number.checked_sub(1)?)?;
+                let start = *starts.get(record)?;
+                let end = starts.get(record + 1).copied().unwrap_or(*len);
+                if end < start {
+                    return None;
+                }
+                if file.is_none() {
+                    let target = if path.as_os_str().is_empty() { fallback_file } else { path.as_path() };
+                    *file = std::fs::File::open(target).ok();
+                }
+                let f = file.as_mut()?;
+                f.seek(SeekFrom::Start(start)).ok()?;
+                let mut limited = f.take(end - start);
+                dimensions_from_reader(&mut limited, (end - start) as usize)
+            }
+            ImageSource::Fb2 { path, file, offsets } => {
+                let &(start, size) = offsets.get(name.strip_prefix('#')?)?;
+                if file.is_none() {
+                    let target = if path.as_os_str().is_empty() { fallback_file } else { path.as_path() };
+                    *file = std::fs::File::open(target).ok();
+                }
+                let f = file.as_mut()?;
+                for cap in [5600usize, 88 * 1024, size] {
+                    let take = cap.min(size);
+                    f.seek(SeekFrom::Start(start)).ok()?;
+                    let mut raw = vec![0u8; take];
+                    f.read_exact(&mut raw).ok()?;
+                    raw.retain(|b| !b.is_ascii_whitespace());
+                    let dec_len = if take < size { raw.len() & !3 } else { raw.len() };
+                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&raw[..dec_len])
+                        && let Some(dims) = dimensions_from_bytes(&decoded)
+                    {
+                        return Some(dims);
+                    }
+                    if take >= size {
+                        break;
+                    }
+                }
+                None
+            }
+            ImageSource::None => dimensions_from_bytes(&image(fallback_file, name)?),
+        }
+    }
+}
+
+/// Fast header-only dimension parser for PNG, GIF, and JPEG without decoder table setup.
+fn fast_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u32;
+        let h = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                return None;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                return None;
+            }
+            if matches!(marker, 0x01 | 0xD0..=0xD8) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                return None;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 {
+                return None;
+            }
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                if i + 7 > bytes.len() {
+                    return None;
+                }
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+fn dimensions_from_bytes(bytes: &[u8]) -> Option<(f32, f32)> {
+    if let Some((w, h)) = fast_image_dimensions(bytes) {
+        return Some((w as f32, h as f32));
+    }
+    let (w, h) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    (w > 0 && h > 0).then_some((w as f32, h as f32))
+}
+
+fn dimensions_from_reader<R: Read>(reader: &mut R, hint: usize) -> Option<(f32, f32)> {
+    const FIRST: usize = 1024;
+    const SECOND: usize = 16 * 1024;
+    let mut head = [0u8; FIRST];
+    let mut n = 0;
+    while n < FIRST {
+        let got = reader.read(&mut head[n..]).ok()?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+    }
+    if let Some(dims) = dimensions_from_bytes(&head[..n]) {
+        return Some(dims);
+    }
+    if n < FIRST {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(hint.clamp(SECOND, epub::MAX_PREALLOC));
+    buf.extend_from_slice(&head);
+    buf.resize(SECOND, 0);
+    let mut total = FIRST;
+    while total < SECOND {
+        let got = reader.read(&mut buf[total..]).ok()?;
+        if got == 0 {
+            break;
+        }
+        total += got;
+    }
+    buf.truncate(total);
+    if let Some(dims) = dimensions_from_bytes(&buf) {
+        return Some(dims);
+    }
+    if total < SECOND {
+        return None;
+    }
+    reader.read_to_end(&mut buf).ok()?;
+    dimensions_from_bytes(&buf)
 }
 
 pub fn format_of(path: &Path) -> Option<&'static str> {
@@ -224,6 +386,76 @@ impl Book {
     }
 
     pub fn words(&self) -> usize {
-        self.chapters.iter().flat_map(|c| &c.blocks).map(|b| b.text.split_whitespace().count()).sum()
+        self.chapters.iter().flat_map(|c| &c.blocks).map(|b| count_words(&b.text)).sum()
+    }
+}
+
+/// Counts whitespace-separated words like `str::split_whitespace().count()`, scanning ASCII bytes directly.
+#[inline]
+pub fn count_words(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut words = 0;
+    let mut in_word = false;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            let ws = b == b' ' || (b >= 0x09 && b <= 0x0D);
+            if ws {
+                in_word = false;
+            } else if !in_word {
+                words += 1;
+                in_word = true;
+            }
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                words += 1;
+                in_word = true;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, RgbaImage};
+
+    #[test]
+    fn word_counter_matches_split_whitespace_on_ascii_and_unicode() {
+        let samples = [
+            "",
+            "   \t\n\r\x0B  ",
+            "Call me Ishmael.",
+            "“Well,” said\u{00A0}Queequeg—quietly.\tThree\x0Bwords\u{3000}here",
+            "日本語 テスト café naïve",
+        ];
+        for sample in samples {
+            assert_eq!(count_words(sample), sample.split_whitespace().count(), "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn header_dimension_reader_handles_png_gif_jpeg_and_webp() {
+        let img = RgbaImage::from_pixel(37, 53, image::Rgba([120, 80, 40, 255]));
+        for fmt in [ImageFormat::Png, ImageFormat::Gif, ImageFormat::Jpeg, ImageFormat::WebP] {
+            let mut buf = Vec::new();
+            let dyn_img = image::DynamicImage::ImageRgba8(img.clone());
+            if fmt == ImageFormat::Jpeg {
+                dyn_img.to_rgb8().write_to(&mut Cursor::new(&mut buf), fmt).unwrap();
+            } else {
+                dyn_img.write_to(&mut Cursor::new(&mut buf), fmt).unwrap();
+            }
+            let mut cursor = Cursor::new(buf.as_slice());
+            assert_eq!(dimensions_from_reader(&mut cursor, buf.len()), Some((37.0, 53.0)), "{fmt:?}");
+        }
+        assert_eq!(dimensions_from_bytes(b"not an image"), None);
     }
 }

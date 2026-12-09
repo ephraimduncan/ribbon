@@ -117,6 +117,7 @@ impl Breaker<'_> {
             }
             let hard = stop < bytes.len() && bytes[stop] == b'\n';
             let mut word = at..stop;
+            let mut cached_whole: Option<f32> = None;
             loop {
                 let limit = self.width - if lines.is_empty() { self.indent } else { 0.0 };
                 let gap = if end > start {
@@ -128,21 +129,30 @@ impl Breaker<'_> {
                 } else {
                     0.0
                 };
-                let whole = self.span_from(text, word.clone(), faces, single_face, &mut face_cursor);
+                let whole = match cached_whole.take() {
+                    Some(w) => w,
+                    None => self.span_from(text, word.clone(), faces, single_face, &mut face_cursor),
+                };
                 if used + gap + whole <= limit {
-                    used += gap + whole;
-                    end = word.end;
-                    break;
-                }
-                cuts_into(&text[word.clone()], self.hyphenate, &mut raw_cuts, &mut cuts_buf);
-                if end == start && cuts_buf.is_empty() {
                     used += gap + whole;
                     end = word.end;
                     break;
                 }
                 let room = limit - used - gap;
                 let hw = *hyphen_width.get_or_insert_with(|| (self.measure)("-", Face::Regular));
-                let split = self.pick_split(text, &word, faces, single_face, face_cursor, &cuts_buf, room, hw);
+                let word_str = &text[word.clone()];
+                let can_split = end == start || room > hw || has_break_dash(word_str);
+                let split = if can_split {
+                    cuts_into(word_str, self.hyphenate, &mut raw_cuts, &mut cuts_buf);
+                    if end == start && cuts_buf.is_empty() {
+                        used += gap + whole;
+                        end = word.end;
+                        break;
+                    }
+                    self.pick_split(text, &word, faces, single_face, face_cursor, &cuts_buf, room, hw)
+                } else {
+                    None
+                };
                 match split {
                     Some((cut, hyphen)) => {
                         lines.push(Line { range: start..cut, hyphen });
@@ -156,6 +166,15 @@ impl Breaker<'_> {
                     }
                     None => {
                         lines.push(Line { range: start..end, hyphen: false });
+                        start = word.start;
+                        if whole <= self.width {
+                            used = whole;
+                            end = word.end;
+                            break;
+                        }
+                        (used, end) = (0.0, start);
+                        cached_whole = Some(whole);
+                        continue;
                     }
                 }
                 start = word.start;
@@ -216,8 +235,29 @@ impl Breaker<'_> {
     }
 }
 
+#[inline]
+pub(super) fn has_break_dash(word: &str) -> bool {
+    let b = word.as_bytes();
+    if b.len() < 3 {
+        return false;
+    }
+    let mid = &b[1..b.len() - 1];
+    if mid.contains(&b'-') {
+        return true;
+    }
+    // Check UTF-8 3-byte dashes: U+2010 (E2 80 90), U+2013 (E2 80 93), U+2014 (E2 80 94).
+    let mut i = 1;
+    while i + 3 < b.len() {
+        if b[i] == 0xE2 && b[i + 1] == 0x80 && matches!(b[i + 2], 0x90 | 0x93 | 0x94) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Where a word may break: after a hyphen or dash it already has, and at its syllables.
-fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usize>), raw: &mut Vec<usize>, out: &mut Vec<(usize, bool)>) {
+pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usize>), raw: &mut Vec<usize>, out: &mut Vec<(usize, bool)>) {
     out.clear();
     let mut run = 0;
     let mut letters = |from: usize, to: usize, out: &mut Vec<(usize, bool)>| {

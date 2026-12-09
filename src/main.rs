@@ -5,6 +5,7 @@ mod book;
 #[cfg(debug_assertions)]
 mod demo;
 mod fetch;
+mod hash;
 mod keys;
 mod library;
 mod reader;

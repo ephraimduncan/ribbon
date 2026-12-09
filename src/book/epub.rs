@@ -2,6 +2,8 @@
 
 use super::html::{self, Token};
 use super::{Book, Chapter, Meta, TocEntry};
+use crate::hash::FastMap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
@@ -21,33 +23,42 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
     // Where each spine file landed: its chapter and the ids inside it.
-    let mut placed: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
+    let mut placed: FastMap<String, (usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
     let base_styles = html::Styles::parse(&css);
-    let sources: Vec<(&String, String)> = package.spine.iter().filter_map(|path| Some((path, text(&mut zip, path)?))).collect();
-    let parse_one = |source: &str| -> html::Parsed {
-        // A document may carry rules of its own beside the book's style sheets.
-        let own = html::embedded(source);
-        if own.is_empty() {
-            html::read_with(source, &base_styles, |name| name)
-        } else {
-            let mut merged = base_styles.clone();
-            merged.parse_into(&own);
-            html::read_with(source, &merged, |name| name)
-        }
-    };
-    let parsed_list: Vec<html::Parsed> = if sources.len() >= 4 {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(sources.len()).min(8);
-        let chunk = sources.len().div_ceil(threads);
+    let read: Vec<(&String, html::Parsed)> = if package.spine.len() >= 4 {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(package.spine.len()).min(8);
+        let chunk = package.spine.len().div_ceil(threads);
         std::thread::scope(|scope| {
-            let handles: Vec<_> = sources.chunks(chunk).map(|part| scope.spawn(|| part.iter().map(|(_, src)| parse_one(src)).collect::<Vec<_>>())).collect();
+            let handles: Vec<_> = package
+                .spine
+                .chunks(chunk)
+                .map(|part| {
+                    let mut local_zip = zip.clone();
+                    let styles = &base_styles;
+                    scope.spawn(move || {
+                        part.iter()
+                            .filter_map(|path| {
+                                let src = text(&mut local_zip, path)?;
+                                Some((path, html::read_with_embedded(&src, styles)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         })
     } else {
-        sources.iter().map(|(_, src)| parse_one(src)).collect()
+        package
+            .spine
+            .iter()
+            .filter_map(|path| {
+                let src = text(&mut zip, path)?;
+                Some((path, html::read_with_embedded(&src, &base_styles)))
+            })
+            .collect()
     };
-    let read: Vec<(&String, html::Parsed)> = sources.iter().map(|(p, _)| *p).zip(parsed_list).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
     for (path, mut parsed) in read {
@@ -109,13 +120,13 @@ impl Package {
     fn parse(opf: &str, opf_path: &str) -> Package {
         let mut p = Package::default();
         // id -> (path, media type, properties)
-        let mut manifest: HashMap<String, (String, String, String)> = HashMap::new();
+        let mut manifest: FastMap<String, (String, String, String)> = FastMap::default();
         let mut spine_ids = Vec::new();
         let mut ncx_id = None;
         let mut cover_id = None;
         let mut field: Option<(String, Option<String>)> = None;
         let mut creators: Vec<(String, String, String)> = Vec::new();
-        let mut roles: HashMap<String, String> = HashMap::new();
+        let mut roles: FastMap<String, String> = FastMap::default();
         for token in html::tokens(opf) {
             match token {
                 Token::Tag(tag) if tag.close => field = None,
@@ -206,7 +217,15 @@ impl Package {
         let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
         let by_name = || pictures().filter(|(id, item)| named(id) || named(&item.0)).min_by_key(|(_, item)| (item.0.len(), &item.0));
         p.styles = manifest.values().filter(|item| item.1 == "text/css" || item.0.ends_with(".css")).map(|item| item.0.clone()).collect();
-        p.fonts = manifest.values().map(|item| &item.0).filter(|path| path.to_lowercase().ends_with(".ttf") || path.to_lowercase().ends_with(".otf")).cloned().collect();
+        p.fonts = manifest
+            .values()
+            .map(|item| &item.0)
+            .filter(|path| {
+                let b = path.as_bytes();
+                b.len() >= 4 && (b[b.len() - 4..].eq_ignore_ascii_case(b".ttf") || b[b.len() - 4..].eq_ignore_ascii_case(b".otf"))
+            })
+            .cloned()
+            .collect();
         p.cover = by_property.or(by_meta).or_else(by_name).map(|(_, item)| item.0.clone());
         p
     }
@@ -261,22 +280,35 @@ fn join(from: &str, href: &str) -> String {
         return fragment.map_or_else(|| from.to_string(), |f| format!("{from}#{f}"));
     }
     let href = percent_decode(href);
-    let mut parts: Vec<&str> = from.split('/').collect();
-    parts.pop();
-    for part in href.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
+    let path = if !href.contains('/') && href != "." && href != ".." {
+        match from.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{href}"),
+            None => href.into_owned(),
         }
+    } else {
+        let mut parts: Vec<&str> = from.split('/').collect();
+        parts.pop();
+        for part in href.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part),
+            }
+        }
+        parts.join("/")
+    };
+    match fragment {
+        None => path,
+        Some(f) => format!("{path}#{f}"),
     }
-    let path = parts.join("/");
-    fragment.map_or(path.clone(), |f| format!("{path}#{f}"))
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(s);
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -285,7 +317,7 @@ fn percent_decode(s: &str) -> String {
         out.push(hex.unwrap_or(bytes[i]));
         i += if hex.is_some() { 3 } else { 1 };
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 pub(crate) const MAX_PREALLOC: usize = 16 * 1024 * 1024;
@@ -308,8 +340,16 @@ fn bytes_of(zip: &mut Zip, path: &str) -> Option<Vec<u8>> {
 
 fn text(zip: &mut Zip, path: &str) -> Option<String> {
     let bytes = bytes_of(zip, path)?;
-    let (decoded, _, _) = encoding_rs::UTF_8.decode(&bytes);
-    Some(decoded.into_owned())
+    if !bytes.starts_with(b"\xEF\xBB\xBF") {
+        match String::from_utf8(bytes) {
+            Ok(s) => return Some(s),
+            Err(err) => {
+                let raw = err.into_bytes();
+                return Some(encoding_rs::UTF_8.decode(&raw).0.into_owned());
+            }
+        }
+    }
+    Some(encoding_rs::UTF_8.decode(&bytes).0.into_owned())
 }
 
 #[cfg(test)]

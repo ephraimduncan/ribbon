@@ -1,8 +1,9 @@
 //! `library.db`: everything Ribbon knows about the books that the files themselves do not hold.
 
 use crate::book::Meta;
+use crate::hash::FastMap;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub type BookId = i64;
@@ -24,7 +25,7 @@ impl Status {
 }
 
 /// A point in a book that stays put when the font or the window changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Place {
     pub chapter: usize,
     pub block: usize,
@@ -249,14 +250,15 @@ impl Db {
 
     /// Runs `f` inside one transaction so a batch of writes commits once.
     pub fn transaction<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("SAVEPOINT batch")?;
+        self.conn.prepare_cached("SAVEPOINT batch")?.execute([])?;
         match f(self) {
             Ok(out) => {
-                self.conn.execute_batch("RELEASE SAVEPOINT batch")?;
+                self.conn.prepare_cached("RELEASE SAVEPOINT batch")?.execute([])?;
                 Ok(out)
             }
             Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK TO SAVEPOINT batch; RELEASE SAVEPOINT batch");
+                let _ = self.conn.prepare_cached("ROLLBACK TO SAVEPOINT batch").and_then(|mut s| s.execute([]));
+                let _ = self.conn.prepare_cached("RELEASE SAVEPOINT batch").and_then(|mut s| s.execute([]));
                 Err(e)
             }
         }
@@ -270,7 +272,7 @@ impl Db {
             .collect::<Result<Vec<_>>>()?;
         let mut tags = self.conn.prepare_cached("SELECT book, tag FROM tags ORDER BY rowid")?;
         let mut cells = self.conn.prepare_cached("SELECT book, col, value FROM cells")?;
-        let mut by_id: HashMap<BookId, usize> = HashMap::with_capacity(books.len());
+        let mut by_id: FastMap<BookId, usize> = FastMap::with_capacity_and_hasher(books.len(), Default::default());
         for (i, b) in books.iter().enumerate() {
             by_id.insert(b.id, i);
         }
@@ -287,6 +289,18 @@ impl Db {
             }
         }
         Ok(books)
+    }
+
+    pub fn book_paths(&self) -> Result<Vec<(BookId, String)>> {
+        self.conn.prepare_cached("SELECT id, path FROM books ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    pub fn books_without_cover(&self) -> Result<Vec<(BookId, String)>> {
+        self.conn.prepare_cached("SELECT id, path FROM books WHERE cover IS NULL ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    pub fn books_without_words(&self) -> Result<Vec<(BookId, String)>> {
+        self.conn.prepare_cached("SELECT id, path FROM books WHERE words = 0 ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
     pub fn add_book(&self, path: &str, format: &str, meta: &Meta, (size, words): (u64, usize), cover: Option<&[u8]>, now: i64) -> Result<BookId> {

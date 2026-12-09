@@ -95,7 +95,7 @@ impl Job {
         Job { book, search: Search::Searching, pick: 0, take: [true; 7], take_cover: true, covers: Vec::new() }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub fn found(&mut self, matches: Vec<Match>) {
         let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
         self.found_decoded(matches, covers);

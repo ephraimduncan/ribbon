@@ -5,8 +5,9 @@ pub mod db;
 pub mod search;
 
 use crate::book::{self, Meta};
+use crate::hash::{FastMap, FastSet};
 use db::{BookId, BookRow, Db};
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -100,16 +101,32 @@ impl Library {
     /// Makes the database agree with the folder after changes made outside the app: a file
     /// moved between shelves keeps its row, and a book file dropped in is taken in where it lies.
     pub fn sync(&self, now: i64) -> Result<(), String> {
-        let books = self.db.books().map_err(|e| e.to_string())?;
-        let on_disk: HashSet<String> = self.files().iter().map(|f| self.relative(f)).collect();
-        let known: HashSet<&str> = books.iter().map(|b| b.path.as_str()).collect();
+        let books = self.db.book_paths().map_err(|e| e.to_string())?;
+        let disk_files = self.files();
+        let mut on_disk: FastSet<String> = FastSet::with_capacity_and_hasher(disk_files.len(), Default::default());
+        for f in &disk_files {
+            on_disk.insert(self.relative(f));
+        }
+        let mut known: FastSet<&str> = FastSet::with_capacity_and_hasher(books.len(), Default::default());
+        for (_, path) in &books {
+            known.insert(path.as_str());
+        }
         let mut strays: Vec<&String> = on_disk.iter().filter(|p| !known.contains(p.as_str())).collect();
         strays.sort();
+        let mut by_name: FastMap<&str, VecDeque<usize>> = FastMap::with_capacity_and_hasher(strays.len(), Default::default());
+        for (idx, p) in strays.iter().enumerate() {
+            let name = p.rsplit('/').next().unwrap_or(p.as_str());
+            by_name.entry(name).or_default().push_back(idx);
+        }
+        let mut matched = vec![false; strays.len()];
         let mut moves = Vec::new();
-        for book in books.iter().filter(|b| !on_disk.contains(&b.path)) {
-            let name = book.path.rsplit('/').next().unwrap_or(&book.path);
-            if let Some(at) = strays.iter().position(|p| p.rsplit('/').next() == Some(name)) {
-                moves.push((book.id, strays.remove(at)));
+        for (id, path) in books.iter().filter(|(_, p)| !on_disk.contains(p)) {
+            let name = path.rsplit('/').next().unwrap_or(path.as_str());
+            if let Some(queue) = by_name.get_mut(name)
+                && let Some(idx) = queue.pop_front()
+            {
+                matched[idx] = true;
+                moves.push((*id, strays[idx]));
             }
         }
         if !moves.is_empty() {
@@ -124,7 +141,11 @@ impl Library {
         }
         let to_add: Vec<(PathBuf, &'static str)> = strays
             .into_iter()
-            .filter_map(|path| {
+            .zip(matched)
+            .filter_map(|(path, used)| {
+                if used {
+                    return None;
+                }
                 let file = path.split('/').fold(self.root.clone(), |p, part| p.join(part));
                 let format = book::format_of(&file)?;
                 Some((file, format))
@@ -141,18 +162,28 @@ impl Library {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        let books = if !moves.is_empty() || !to_add.is_empty() { self.db.books().map_err(|e| e.to_string())? } else { books };
-        self.find_covers(&books)?;
-        self.count_words(&books)
+        self.find_covers(&on_disk)?;
+        self.count_words(&on_disk)
+    }
+
+    fn path_from_rel(&self, rel: &str) -> PathBuf {
+        rel.split('/').fold(self.root.clone(), |path, part| path.join(part))
     }
 
     /// Counts the words of the books that came in before Ribbon kept the count. A book
     /// whose file does not open keeps 0, and the count is not tried again.
-    fn count_words(&self, books: &[BookRow]) -> Result<(), String> {
+    fn count_words(&self, on_disk: &FastSet<String>) -> Result<(), String> {
         if self.db.setting("words-counted").is_some() {
             return Ok(());
         }
-        let missing: Vec<(BookId, PathBuf)> = books.iter().filter(|b| b.words == 0).map(|b| (b.id, self.path_of(b))).collect();
+        let missing: Vec<(BookId, PathBuf)> = self
+            .db
+            .books_without_words()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|(_, path)| on_disk.contains(path))
+            .map(|(id, path)| (id, self.path_from_rel(&path)))
+            .collect();
         let counts: Vec<(BookId, usize)> = par_map(&missing, |(id, path)| book::open(path).ok().map(|p| (*id, p.words())));
         self.db
             .transaction(|db| {
@@ -166,11 +197,18 @@ impl Library {
 
     /// Looks again in the files of the books that have no cover, once for each revision of the
     /// rules that find one.
-    fn find_covers(&self, books: &[BookRow]) -> Result<(), String> {
+    fn find_covers(&self, on_disk: &FastSet<String>) -> Result<(), String> {
         if self.db.setting("cover-rules").as_deref() == Some(COVER_RULES) {
             return Ok(());
         }
-        let missing: Vec<(BookId, PathBuf)> = books.iter().filter(|b| !b.has_cover).map(|b| (b.id, self.path_of(b))).collect();
+        let missing: Vec<(BookId, PathBuf)> = self
+            .db
+            .books_without_cover()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|(_, path)| on_disk.contains(path))
+            .map(|(id, path)| (id, self.path_from_rel(&path)))
+            .collect();
         let found: Vec<(BookId, Vec<u8>)> = par_map(&missing, |(id, path)| {
             let cover = book::open(path).ok().and_then(|parsed| thumbnail(parsed.cover.as_deref()?))?;
             Some((*id, cover))
@@ -262,8 +300,24 @@ const COVER_HEIGHT: u32 = 720;
 
 /// A cover small enough to keep in the database, as JPEG.
 pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Keep already-compact JPEGs within cover bounds without lossy decode + re-encode.
+    if bytes.len() <= 256 * 1024
+        && let Ok(reader) = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format()
+        && reader.format() == Some(image::ImageFormat::Jpeg)
+        && let Ok((w, h)) = reader.into_dimensions()
+        && w > 0
+        && h > 0
+        && h <= COVER_HEIGHT
+        && w <= COVER_HEIGHT * 2
+    {
+        return Some(bytes.to_vec());
+    }
     let image = image::load_from_memory(bytes).ok()?;
-    let small = if image.height() > COVER_HEIGHT { image.resize(COVER_HEIGHT * 2, COVER_HEIGHT, image::imageops::FilterType::CatmullRom) } else { image };
+    let small = if image.height() > COVER_HEIGHT {
+        image.resize(COVER_HEIGHT * 2, COVER_HEIGHT, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
     let mut out = io::Cursor::new(Vec::new());
     small.to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
     Some(out.into_inner())
@@ -359,5 +413,23 @@ mod tests {
         let moved = lib2.db.books().unwrap().into_iter().find(|b| b.id == id2).unwrap();
         assert_eq!(moved.path, "Shelf/book.fb2");
         assert!(moved.words > 0);
+    }
+
+    #[test]
+    fn thumbnail_keeps_compact_jpegs_and_shrinks_oversized_covers() {
+        let mut small_jpg = Vec::new();
+        image::RgbImage::from_pixel(200, 300, image::Rgb([10, 20, 30]))
+            .write_to(&mut io::Cursor::new(&mut small_jpg), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(thumbnail(&small_jpg).as_deref(), Some(small_jpg.as_slice()));
+
+        let mut tall_png = Vec::new();
+        image::RgbImage::from_pixel(400, 1000, image::Rgb([40, 50, 60]))
+            .write_to(&mut io::Cursor::new(&mut tall_png), image::ImageFormat::Png)
+            .unwrap();
+        let shrunk = thumbnail(&tall_png).unwrap();
+        let (w, h) = image::ImageReader::new(io::Cursor::new(&shrunk)).with_guessed_format().unwrap().into_dimensions().unwrap();
+        assert!(h <= COVER_HEIGHT && w > 0);
+        assert_eq!(thumbnail(b"not an image"), None);
     }
 }

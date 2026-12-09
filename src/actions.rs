@@ -2,7 +2,8 @@
 
 use crate::book::{self, Meta};
 use crate::fetch::Fetch;
-use crate::library::db::{BookId, BookRow, Place, Status};
+use crate::hash::FastMap;
+use crate::library::db::{BookId, BookRow, Highlight, Place, Status};
 use crate::reader::Reader;
 use crate::state::{App, EditForm, Naming, Nav, Screen, Sheet};
 use crate::views;
@@ -281,12 +282,13 @@ pub fn fetch(s: &mut App, ids: Vec<BookId>) {
 
 /// Writes every highlight and note to a Markdown file, book by book.
 pub fn export_highlights(s: &mut App, tx: &mut Tx) {
+    let mut by_book: FastMap<BookId, Vec<&Highlight>> = FastMap::default();
+    for h in &s.data.highlights {
+        by_book.entry(h.book).or_default().push(h);
+    }
     let mut out = String::from("# Highlights\n");
     for book in &s.data.books {
-        let mine: Vec<_> = s.data.highlights.iter().filter(|h| h.book == book.id).collect();
-        if mine.is_empty() {
-            continue;
-        }
+        let Some(mine) = by_book.get(&book.id) else { continue };
         out.push_str(&format!("\n## {}\n\n{}\n", book.title, book.author));
         for h in mine {
             out.push_str(&format!("\n> {}\n", h.text.replace('\n', "\n> ")));

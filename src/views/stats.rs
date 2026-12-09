@@ -3,6 +3,7 @@
 
 use super::cover;
 use crate::actions;
+use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Read, day_of};
 use crate::state::{App, Sheet};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
@@ -10,7 +11,7 @@ use crate::ui;
 use rune::memo::memo;
 use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// What some days of reading add up to.
 #[derive(Default)]
@@ -39,13 +40,13 @@ impl Tally {
 /// The words a minute that tell how long a book takes: the reader's own in that book once
 /// ten minutes of it are counted, else the reader's own in the whole library, else 250.
 pub struct Pace {
-    books: HashMap<BookId, i64>,
+    books: FastMap<BookId, i64>,
     library: i64,
 }
 
 impl Default for Pace {
     fn default() -> Pace {
-        Pace { books: HashMap::new(), library: 250 }
+        Pace { books: FastMap::default(), library: 250 }
     }
 }
 
@@ -53,7 +54,7 @@ impl Pace {
     pub fn of(reading: &[Read]) -> Pace {
         let mut total_seconds = 0i64;
         let mut total_words = 0i64;
-        let mut by_book: HashMap<BookId, (i64, i64)> = HashMap::new();
+        let mut by_book: FastMap<BookId, (i64, i64)> = FastMap::default();
         for read in reading {
             total_seconds += read.seconds;
             total_words += read.words;
@@ -233,20 +234,19 @@ pub fn page(s: &App, p: &Palette) -> El {
                 if i == 0 {
                     return Cow::Borrowed("stats-head");
                 }
-                let st = s.stats_view(day_of(s.time()));
+                let st = s.stats_view(today);
                 let id = st.books.get(i - 1).and_then(|b| s.data.books.get(b.book_idx)).map_or(i as i64, |b| b.id);
                 Cow::Owned(format!("stats-{id}"))
             },
-            |s: &App, i| stats_row(s, i),
+            move |s: &App, i| stats_row(s, i, today),
         );
     super::library::main("stats", 28.0)
         .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 600.0, 20.0)).color(p.ink)))
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()))
 }
 
-fn stats_row(s: &App, i: usize) -> El {
+fn stats_row(s: &App, i: usize, today: i32) -> El {
     let p = Palette::day();
-    let today = day_of(s.time());
     let st = s.stats_view(today);
     if i == 0 {
         let figures = memo("stats-figures", st.rev, || {

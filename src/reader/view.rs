@@ -4,6 +4,7 @@ use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
 use crate::book::html::Align as Side;
+use crate::hash::FastHasher;
 use crate::library::Library;
 use crate::library::db::{Highlight, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
@@ -13,6 +14,7 @@ use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
 use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextCase, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 pub fn block_key(prefix: &str, chapter: usize, block: usize) -> String {
@@ -429,7 +431,10 @@ fn note_field(draft: &NoteDraft) -> El {
 
 /// A block of the book as an element: a chapter's title, a heading, a gap or a paragraph.
 fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key: String) -> El {
-    let ty = r.flow.borrow().ty;
+    let (ty, flow_rev) = {
+        let f = r.flow.borrow();
+        (f.ty, f.rev)
+    };
     let width = ty.column;
     match &laid.shape {
         Shape::Gap => el().w(width).h(laid.height),
@@ -447,77 +452,93 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
         Shape::Opening { label, title } => {
-            let mut head = col().key(key).w(width).h(laid.height);
-            if !label.is_empty() {
-                head = head.child(running_head(label, p).h(LABEL_LINE).mb(LABEL_GAP));
-            }
-            head.child(text(title).font(ty.title()).color(p.ink).w_full().wrap())
+            memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p), || {
+                let mut head = col().key(key.clone()).w(width).h(laid.height);
+                if !label.is_empty() {
+                    head = head.child(running_head(label, p).h(LABEL_LINE).mb(LABEL_GAP));
+                }
+                head.child(text(title).font(ty.title()).color(p.ink).w_full().wrap())
+            })
         }
         Shape::Heading | Shape::Text { .. } => {
-            let heading = laid.shape == Shape::Heading;
-            let quote = laid.shape == Shape::Text { quote: true };
-            let spans = laid.spans.iter().map(|(range, face)| {
-                let span = Span::new(range.start, range.end);
-                match face {
-                    Face::Italic => span.italic(),
-                    Face::Bold => span.bold(),
-                    Face::BoldItalic => span.bold().italic(),
-                    Face::Caps => span.size(ty.caps()),
-                    Face::Regular => span,
-                }
-            });
-            let rules = laid.links.iter().filter(|_| !heading).map(|(range, _)| Span::new(range.start, range.end).underline(p.leader));
-            // The part of each highlight that is in this block, as a range of the text on screen.
-            let source = &r.book.chapters[chapter].blocks[index].text;
             let chapter_marks = r.chapter_highlights(chapter);
-            let marked: Vec<(std::ops::Range<usize>, &Highlight)> = if chapter_marks.is_empty() {
-                Vec::new()
-            } else {
-                chapter_marks.iter().filter(|h| h.start.block <= index && index <= h.end.block).filter_map(|h| {
-                    let from = if h.start.block == index { h.start.offset } else { 0 };
-                    let to = if h.end.block == index { h.end.offset } else { source.len() };
-                    let range = laid.display_at(from)..laid.display_at(to);
-                    (range.start < range.end).then_some((range, h))
-                }).collect()
-            };
-            let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
-            let underlines = with(Stroke::Underline).map(|(range, h)| Span::new(range.start, range.end).underline(theme::tint(h.tint).1));
-            let inset = if quote { ty.indent() } else { 0.0 };
-            let mut words = rich(laid.display.clone(), spans.chain(rules).chain(underlines).collect()).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
-                .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
-            words = match laid.align {
-                Side::Center => words.align(Align::Center),
-                Side::End => words.align(Align::End),
-                Side::Start if ty.justify && !heading => words.justify(),
-                Side::Start => words,
-            };
-            // A link is underlined where it rests, except in a heading, which links back to the contents.
-            for (range, target) in &laid.links {
-                words = words.link(Link::new(range.clone(), target.clone()).hover(LinkPaint::new().underline(p.ink)));
+            let marks_end = if chapter_marks.is_empty() { 0 } else { chapter_marks.partition_point(|h| h.start.block <= index) };
+            let mut hasher = FastHasher::default();
+            let mut mark_count = 0usize;
+            for h in &chapter_marks[..marks_end] {
+                if index <= h.end.block {
+                    (h.id, h.start, h.end, h.tint as u8, h.stroke as u8).hash(&mut hasher);
+                    mark_count += 1;
+                }
             }
-            // A press on a highlight opens its menu. A link inside a highlight keeps its own press.
-            for (range, mark) in marked.iter().filter(|(range, _)| !laid.links.iter().any(|(link, _)| link.start < range.end && range.start < link.end)) {
-                words = words.link(Link::new(range.clone(), format!("mark:{}", mark.id)));
-            }
-            if !laid.links.is_empty() || !marked.is_empty() {
-                words = words.on_link(follow);
-            }
-            if laid.indent > 0.0 {
-                words = words.text_indent(laid.indent);
-            }
-            for hyphen in &laid.hyphens {
-                words = words.uncopied(hyphen.clone());
-            }
-            // The ink over a band is the day's, so that the words stay dark on a dark page.
-            let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink));
-            let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
-            if heading {
-                el().key(key).w(width).pt(ty.line).child(words.key("words"))
-            } else if quote {
-                el().key(key).w(width).px(inset).child(words.key("words"))
-            } else {
-                words.key(key)
-            }
+            let marks_sig = if mark_count == 0 { 0 } else { hasher.finish() };
+            memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p, marks_sig, mark_count), || {
+                let heading = laid.shape == Shape::Heading;
+                let quote = laid.shape == Shape::Text { quote: true };
+                let src_block = &r.book.chapters[chapter].blocks[index];
+                let composed = laid.composed(src_block);
+                let spans = composed.spans.iter().map(|(range, face)| {
+                    let span = Span::new(range.start, range.end);
+                    match face {
+                        Face::Italic => span.italic(),
+                        Face::Bold => span.bold(),
+                        Face::BoldItalic => span.bold().italic(),
+                        Face::Caps => span.size(ty.caps()),
+                        Face::Regular => span,
+                    }
+                });
+                let rules = composed.links.iter().filter(|_| !heading).map(|(range, _)| Span::new(range.start, range.end).underline(p.leader));
+                // The part of each highlight that is in this block, as a range of the text on screen.
+                let source = &src_block.text;
+                let marked: Vec<(std::ops::Range<usize>, &Highlight)> = if mark_count == 0 {
+                    Vec::new()
+                } else {
+                    chapter_marks[..marks_end].iter().filter(|h| index <= h.end.block).filter_map(|h| {
+                        let from = if h.start.block == index { h.start.offset } else { 0 };
+                        let to = if h.end.block == index { h.end.offset } else { source.len() };
+                        let range = composed.display_at(from)..composed.display_at(to);
+                        (range.start < range.end).then_some((range, h))
+                    }).collect()
+                };
+                let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
+                let underlines = with(Stroke::Underline).map(|(range, h)| Span::new(range.start, range.end).underline(theme::tint(h.tint).1));
+                let inset = if quote { ty.indent() } else { 0.0 };
+                let mut words = rich(composed.display.clone(), spans.chain(rules).chain(underlines).collect()).font(if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() }).color(p.ink)
+                    .w(width - 2.0 * inset).wrap_greedy().selectable(true).selection_color(p.selection());
+                words = match laid.align {
+                    Side::Center => words.align(Align::Center),
+                    Side::End => words.align(Align::End),
+                    Side::Start if ty.justify && !heading => words.justify(),
+                    Side::Start => words,
+                };
+                // A link is underlined where it rests, except in a heading, which links back to the contents.
+                for (range, target) in &composed.links {
+                    words = words.link(Link::new(range.clone(), target.clone()).hover(LinkPaint::new().underline(p.ink)));
+                }
+                // A press on a highlight opens its menu. A link inside a highlight keeps its own press.
+                for (range, mark) in marked.iter().filter(|(range, _)| !composed.links.iter().any(|(link, _)| link.start < range.end && range.start < link.end)) {
+                    words = words.link(Link::new(range.clone(), format!("mark:{}", mark.id)));
+                }
+                if !composed.links.is_empty() || !marked.is_empty() {
+                    words = words.on_link(follow);
+                }
+                if laid.indent > 0.0 {
+                    words = words.text_indent(laid.indent);
+                }
+                for hyphen in &composed.hyphens {
+                    words = words.uncopied(hyphen.clone());
+                }
+                // The ink over a band is the day's, so that the words stay dark on a dark page.
+                let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink));
+                let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
+                if heading {
+                    el().key(key.clone()).w(width).pt(ty.line).child(words.key("words"))
+                } else if quote {
+                    el().key(key.clone()).w(width).px(inset).child(words.key("words"))
+                } else {
+                    words.key(key.clone())
+                }
+            })
         }
     }
 }
@@ -559,7 +580,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
         .on_visible_rows(|s: &mut App, visible| {
             let now = s.time();
             let (Some(lib), Some(r)) = (&s.lib, &mut s.reader) else { return false };
-            let before = (r.place.chapter, r.standing());
+            let before = r.standing_key();
             let ended = visible.end >= r.rows();
             if ended != r.ended {
                 r.ended = ended;
@@ -574,7 +595,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
                 // Each move through the scroll counts as reading. The place is kept when the book closes.
                 r.log(lib, r.through(), now);
             }
-            before != (r.place.chapter, r.standing())
+            before != r.standing_key()
         });
     let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).child(rows).scroll(ScrollSpec::default())
         .on_scroll_offset(move |at: ScrollPos| offset.set(at.offset[1]))
@@ -617,7 +638,9 @@ fn scroll_row(s: &App, i: usize) -> El {
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
-        for mark in r.chapter_highlights(chapter).iter().filter(|h| !h.note.is_empty() && h.start.block == index) {
+        let marks = r.chapter_highlights(chapter);
+        let at = marks.partition_point(|h| h.start.block < index);
+        for mark in marks[at..].iter().take_while(|h| h.start.block == index).filter(|h| !h.note.is_empty()) {
             let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, laid.line_top(mark.start.offset, line) + 5.0).w(192.0).pl(12.0).gap(6.0)
                 .border_sides([0.0, 0.0, 0.0, 3.0], theme::tint(mark.tint).1)
                 .child(text(&mark.note).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
