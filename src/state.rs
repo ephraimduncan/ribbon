@@ -1,8 +1,9 @@
 //! What the app knows while it runs, and the actions that change it.
 
-use crate::book;
+use crate::book::{self, html::find_byte};
 use crate::fetch::Fetch;
 use crate::find::Find;
+use crate::hash::{FastMap, FastSet};
 use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
@@ -10,7 +11,7 @@ use crate::library::search::{Context, Query, contains_ci};
 use crate::reader::Reader;
 use rune::{Pixels, TextEdit, Waker};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,15 +123,15 @@ pub struct Data {
 /// Precomputed sidebar counts and lookup tables, rebuilt only when `data` changes.
 #[derive(Default)]
 pub struct Index {
-    pub book_pos: HashMap<BookId, usize>,
+    pub book_pos: FastMap<BookId, usize>,
     pub columns: Vec<(i64, String)>,
     pub total_size: u64,
     pub reading: usize,
     pub want: usize,
     pub finished: usize,
-    pub by_shelf: HashMap<String, usize>,
+    pub by_shelf: FastMap<String, usize>,
     pub series: Vec<(String, usize)>,
-    pub by_search: HashMap<i64, usize>,
+    pub by_search: FastMap<i64, usize>,
     pub total_read_seconds: i64,
     pub pace: crate::views::Pace,
 }
@@ -138,19 +139,26 @@ pub struct Index {
 /// Decoded covers kept in memory, capped so large libraries stay light on RAM.
 #[derive(Default)]
 struct CoverCache {
-    map: HashMap<BookId, Pixels>,
+    map: FastMap<BookId, Pixels>,
     order: VecDeque<BookId>,
     worker: Option<Sender<(BookId, Pixels)>>,
 }
 
 impl CoverCache {
     fn insert(&mut self, id: BookId, pixels: Pixels) {
-        self.map.insert(id, pixels);
+        if self.map.insert(id, pixels).is_some() {
+            self.order.retain(|&k| k != id);
+        }
         self.order.push_back(id);
         while self.map.len() > COVERS_KEPT {
             let Some(old) = self.order.pop_front() else { break };
             self.map.remove(&old);
         }
+    }
+
+    fn remove(&mut self, id: BookId) {
+        self.map.remove(&id);
+        self.order.retain(|&k| k != id);
     }
 }
 
@@ -164,6 +172,8 @@ struct ShownCache {
     query: String,
     sort: Option<Sort>,
     indices: Rc<Vec<usize>>,
+    /// Position in `indices` and index in `data.books` of the "Continue reading" hero book.
+    hero: Option<(usize, usize)>,
     rev: u64,
 }
 
@@ -356,11 +366,15 @@ impl App {
                     self.notice = Some(e);
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
-                if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse().ok()) {
-                    self.zoom = zoom;
+                if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
+                    self.zoom = zoom.clamp(0.8, 1.3);
                 }
                 self.folded = lib.db.setting("folded").unwrap_or_default().split('|').filter(|title| !title.is_empty()).map(String::from).collect();
                 self.lib = Some(lib);
+                self.ask_backup = None;
+                self.keeping = Arc::new(AtomicBool::new(false));
+                self.backup = Arc::new(Mutex::new(Backup::Off));
+                self.backup_seen = Backup::Off;
                 self.covers.borrow_mut().worker = None;
                 self.covers.borrow_mut().map.clear();
                 self.covers.borrow_mut().order.clear();
@@ -435,11 +449,11 @@ impl App {
                     (false, false) => false,
                     (false, true) => match asked.recv_timeout(LOOK) {
                         Ok(()) => true,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            std::thread::sleep(LOOK);
-                            false
+                            keeping.store(false, Ordering::Relaxed);
+                            return;
                         }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
                     },
                 };
                 waits = true;
@@ -533,13 +547,13 @@ impl App {
     }
 
     fn rebuild_index(&mut self) {
-        let mut book_pos = HashMap::with_capacity(self.data.books.len());
+        let mut book_pos = FastMap::with_capacity_and_hasher(self.data.books.len(), Default::default());
         let mut total_size = 0u64;
         let mut reading = 0usize;
         let mut want = 0usize;
         let mut finished = 0usize;
-        let mut by_shelf: HashMap<String, usize> = HashMap::new();
-        let mut by_series: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_shelf: FastMap<String, usize> = FastMap::default();
+        let mut by_series: FastMap<&str, usize> = FastMap::default();
         for (i, b) in self.data.books.iter().enumerate() {
             book_pos.insert(b.id, i);
             total_size += b.size;
@@ -556,16 +570,14 @@ impl App {
                 by_shelf.insert(shelf.to_string(), 1);
             }
             if !b.series.is_empty() {
-                if let Some(c) = by_series.get_mut(&b.series) {
-                    *c += 1;
-                } else {
-                    by_series.insert(b.series.clone(), 1);
-                }
+                *by_series.entry(b.series.as_str()).or_insert(0) += 1;
             }
         }
+        let mut series: Vec<(String, usize)> = by_series.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
+        series.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let columns: Vec<(i64, String)> = self.data.columns.iter().map(|c| (c.id, c.name.to_lowercase().replace(' ', "-"))).collect();
         let cx = Context { columns: &columns, now: self.time() };
-        let mut by_search = HashMap::with_capacity(self.data.searches.len());
+        let mut by_search = FastMap::with_capacity_and_hasher(self.data.searches.len(), Default::default());
         for saved in &self.data.searches {
             let q = Query::parse(&saved.query);
             let count = self.data.books.iter().filter(|b| q.matches(b, &cx)).count();
@@ -581,7 +593,7 @@ impl App {
             want,
             finished,
             by_shelf,
-            series: by_series.into_iter().collect(),
+            series,
             by_search,
             total_read_seconds,
             pace,
@@ -590,7 +602,7 @@ impl App {
 
     /// Drops a book's decoded cover from memory (after removal or metadata update).
     pub fn drop_cover(&self, id: BookId) {
-        self.covers.borrow_mut().map.remove(&id);
+        self.covers.borrow_mut().remove(id);
     }
 
     /// A book's cover pixels, decoded lazily on demand (on background workers in a window,
@@ -654,6 +666,12 @@ impl App {
     /// Cached sorted indices of the books on screen, plus a version number that bumps whenever
     /// the list changes.
     pub fn shown_indices(&self) -> (Rc<Vec<usize>>, u64) {
+        let (indices, rev, _) = self.shown_with_hero();
+        (indices, rev)
+    }
+
+    /// Cached sorted indices, version number, and "Continue reading" hero `(pos_in_shown, book_idx)`.
+    pub fn shown_with_hero(&self) -> (Rc<Vec<usize>>, u64, Option<(usize, usize)>) {
         let sort = self.sort();
         {
             let cache = self.shown_cache.borrow();
@@ -663,7 +681,7 @@ impl App {
                 && cache.query == self.search.text
                 && cache.sort == Some(sort)
             {
-                return (cache.indices.clone(), cache.rev);
+                return (cache.indices.clone(), cache.rev, cache.hero);
             }
         }
         let cx = Context { columns: &self.index.columns, now: self.time() };
@@ -697,6 +715,14 @@ impl App {
             let order = compare(&books[ai], &books[bi], sort.by);
             if sort.down { order.reverse() } else { order }
         });
+        let hero = if self.search.text.trim().is_empty() && matches!(self.nav, Nav::All | Nav::Reading) {
+            indices.iter().copied().enumerate().find(|&(_, i)| {
+                let b = &books[i];
+                b.status == Status::Reading && b.opened > 0
+            })
+        } else {
+            None
+        };
         let mut cache = self.shown_cache.borrow_mut();
         cache.data_rev = self.data_rev;
         cache.nav = Some(self.nav.clone());
@@ -705,8 +731,9 @@ impl App {
         cache.query.push_str(&self.search.text);
         cache.sort = Some(sort);
         cache.indices = Rc::new(indices);
+        cache.hero = hero;
         cache.rev += 1;
-        (cache.indices.clone(), cache.rev)
+        (cache.indices.clone(), cache.rev, cache.hero)
     }
 
     /// Filtered and grouped highlights for the Highlights screen, cached until the search or library changes.
@@ -726,7 +753,7 @@ impl App {
         let ascii = needle.is_ascii();
         let mut total_highlights = 0usize;
         let mut total_notes = 0usize;
-        let mut by_book: HashMap<BookId, (i64, Vec<usize>)> = HashMap::new();
+        let mut by_book: FastMap<BookId, (i64, Vec<usize>)> = FastMap::default();
         for (i, h) in self.data.highlights.iter().enumerate() {
             if !needle.is_empty() && !contains_ci(&h.text, &needle, ascii) && !contains_ci(&h.note, &needle, ascii) {
                 continue;
@@ -747,7 +774,7 @@ impl App {
                 ranked.push((newest, book_idx, list));
             }
         }
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let groups: Rc<Vec<(usize, Vec<usize>)>> = Rc::new(ranked.into_iter().map(|(_, book_idx, list)| (book_idx, list)).collect());
         let mut cache = self.highlights_cache.borrow_mut();
         cache.data_rev = self.data_rev;
@@ -781,47 +808,100 @@ impl App {
         }
         let mut total_seconds = 0i64;
         let mut total_words = 0i64;
-        let mut all_days = BTreeSet::new();
         let mut today_seconds = 0i64;
         let mut week_seconds = 0i64;
         let mut days_30 = [0i64; 30];
-        let mut per_book: HashMap<BookId, (i64, i64, BTreeSet<i32>)> = HashMap::new();
-        for read in &self.data.reading {
-            total_seconds += read.seconds;
-            total_words += read.words;
-            all_days.insert(read.day);
-            let ago = today - read.day;
-            if ago < 1 {
-                today_seconds += read.seconds;
-            }
-            if ago < 7 {
-                week_seconds += read.seconds;
-            }
-            if let Ok(ago) = usize::try_from(ago)
-                && let Some(slot) = 29usize.checked_sub(ago).and_then(|i| days_30.get_mut(i))
-            {
-                *slot += read.seconds;
-            }
-            let entry = per_book.entry(read.book).or_insert_with(|| (0, 0, BTreeSet::new()));
-            entry.0 += read.seconds;
-            entry.1 += read.words;
-            entry.2.insert(read.day);
-        }
-        let last = if all_days.contains(&today) { today } else { today - 1 };
-        let streak = (0..).take_while(|back| all_days.contains(&(last - back))).count();
-        let mut books: Vec<BookStat> = per_book
-            .into_iter()
-            .filter_map(|(id, (seconds, words, days))| {
-                if seconds <= 0 {
-                    return None;
+        let is_ordered = self.data.reading.windows(2).all(|w| w[0].day <= w[1].day);
+        let (total_days, streak, mut books) = if is_ordered {
+            let mut all_days: Vec<i32> = Vec::new();
+            // (seconds, words, distinct_days, last_day)
+            let mut per_book: FastMap<BookId, (i64, i64, usize, i32)> = FastMap::default();
+            for read in &self.data.reading {
+                total_seconds += read.seconds;
+                total_words += read.words;
+                if read.seconds > 0 && all_days.last() != Some(&read.day) {
+                    all_days.push(read.day);
                 }
-                let &book_idx = self.index.book_pos.get(&id)?;
-                Some(BookStat { book_idx, seconds, words, days: days.len(), last_day: days.last().copied() })
-            })
-            .collect();
-        books.sort_by(|a, b| b.seconds.cmp(&a.seconds).then(a.book_idx.cmp(&b.book_idx)));
+                if let Some(ago) = today.checked_sub(read.day) {
+                    if ago == 0 {
+                        today_seconds += read.seconds;
+                    }
+                    if (0..7).contains(&ago) {
+                        week_seconds += read.seconds;
+                    }
+                    if let Ok(ago) = usize::try_from(ago)
+                        && let Some(slot) = 29usize.checked_sub(ago).and_then(|i| days_30.get_mut(i))
+                    {
+                        *slot += read.seconds;
+                    }
+                }
+                let entry = per_book.entry(read.book).or_insert((0, 0, 0, i32::MIN));
+                entry.0 += read.seconds;
+                entry.1 += read.words;
+                if read.seconds > 0 && (entry.2 == 0 || read.day != entry.3) {
+                    entry.2 += 1;
+                    entry.3 = read.day;
+                }
+            }
+            let streak = streak_sorted(&all_days, today);
+            let books: Vec<BookStat> = per_book
+                .into_iter()
+                .filter_map(|(id, (seconds, words, days, last_day))| {
+                    if seconds <= 0 {
+                        return None;
+                    }
+                    let &book_idx = self.index.book_pos.get(&id)?;
+                    Some(BookStat { book_idx, seconds, words, days, last_day: (days > 0).then_some(last_day) })
+                })
+                .collect();
+            (all_days.len(), streak, books)
+        } else {
+            let mut all_days: Vec<i32> = Vec::new();
+            let mut per_book: FastMap<BookId, (i64, i64, FastSet<i32>)> = FastMap::default();
+            for read in &self.data.reading {
+                total_seconds += read.seconds;
+                total_words += read.words;
+                if read.seconds > 0 {
+                    all_days.push(read.day);
+                }
+                if let Some(ago) = today.checked_sub(read.day) {
+                    if ago == 0 {
+                        today_seconds += read.seconds;
+                    }
+                    if (0..7).contains(&ago) {
+                        week_seconds += read.seconds;
+                    }
+                    if let Ok(ago) = usize::try_from(ago)
+                        && let Some(slot) = 29usize.checked_sub(ago).and_then(|i| days_30.get_mut(i))
+                    {
+                        *slot += read.seconds;
+                    }
+                }
+                let entry = per_book.entry(read.book).or_insert_with(|| (0, 0, FastSet::default()));
+                entry.0 += read.seconds;
+                entry.1 += read.words;
+                if read.seconds > 0 {
+                    entry.2.insert(read.day);
+                }
+            }
+            all_days.sort_unstable();
+            all_days.dedup();
+            let streak = streak_sorted(&all_days, today);
+            let books: Vec<BookStat> = per_book
+                .into_iter()
+                .filter_map(|(id, (seconds, words, days))| {
+                    if seconds <= 0 {
+                        return None;
+                    }
+                    let &book_idx = self.index.book_pos.get(&id)?;
+                    let last_day = days.iter().copied().max();
+                    Some(BookStat { book_idx, seconds, words, days: days.len(), last_day })
+                })
+                .collect();
+            (all_days.len(), streak, books)
+        };
+        books.sort_unstable_by(|a, b| b.seconds.cmp(&a.seconds).then(a.book_idx.cmp(&b.book_idx)));
         let books = Rc::new(books);
-        let total_days = all_days.len();
         let finished = self.index.finished;
         let mut cache = self.stats_cache.borrow_mut();
         cache.data_rev = self.data_rev;
@@ -1001,18 +1081,49 @@ fn spawn_cover_workers(db_path: PathBuf) -> Sender<(BookId, Pixels)> {
     tx
 }
 
-fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        let (ab, bb) = (a.as_bytes(), b.as_bytes());
-        for (&x, &y) in ab.iter().zip(bb.iter()) {
-            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        return ab.len().cmp(&bb.len());
+fn streak_sorted(days: &[i32], today: i32) -> usize {
+    let start = match days.binary_search(&today) {
+        Ok(i) => i,
+        Err(_) => match today.checked_sub(1).and_then(|y| days.binary_search(&y).ok()) {
+            Some(i) => i,
+            None => return 0,
+        },
+    };
+    let mut streak = 1usize;
+    let mut i = start;
+    while i > 0 && days[i].checked_sub(1) == Some(days[i - 1]) {
+        streak += 1;
+        i -= 1;
     }
-    a.to_lowercase().cmp(&b.to_lowercase())
+    streak
+}
+
+/// Zero-allocation case-insensitive comparison across ASCII and Unicode strings.
+pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab == bb {
+        return std::cmp::Ordering::Equal;
+    }
+    let n = ab.len().min(bb.len());
+    let mut i = 0;
+    while i < n {
+        let (x, y) = (ab[i], bb[i]);
+        if x >= 0x80 || y >= 0x80 {
+            let (ta, tb) = (&a[i..], &b[i..]);
+            if (find_byte(ta.as_bytes(), 0xCE).is_some() && ta.contains('Σ'))
+                || (find_byte(tb.as_bytes(), 0xCE).is_some() && tb.contains('Σ'))
+            {
+                return ta.to_lowercase().cmp(&tb.to_lowercase());
+            }
+            return ta.chars().flat_map(char::to_lowercase).cmp(tb.chars().flat_map(char::to_lowercase));
+        }
+        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        i += 1;
+    }
+    ab.len().cmp(&bb.len())
 }
 
 fn cmp_tags(a: &[String], b: &[String]) -> std::cmp::Ordering {
@@ -1046,4 +1157,19 @@ pub fn decode(bytes: &[u8]) -> Option<Pixels> {
     let pixels = Pixels::new();
     pixels.set(image.width(), image.height(), image.into_raw());
     Some(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_insensitive_sort_order_matches_to_lowercase() {
+        let samples = ["", "alpha", "Alpha", "ALPHA", "Author 1 Brontë", "Author 1 BRONTË", "Author 2 Brontë", "Book — Vol ’1", "Book — Vol ’2", "ΟΔΥΣΣΕΥΣ", "οδυσσευς", "über", "Über"];
+        for a in samples {
+            for b in samples {
+                assert_eq!(cmp_ignore_case(a, b), a.to_lowercase().cmp(&b.to_lowercase()), "{a:?} vs {b:?}");
+            }
+        }
+    }
 }

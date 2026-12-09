@@ -2,6 +2,8 @@
 
 use super::html::{self, Token};
 use super::{Block, Book, Chapter, Kind, Meta, TocEntry};
+use crate::hash::FastMap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
@@ -21,39 +23,51 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
     // Where each spine file landed: its chapter, its first block there and the ids inside it.
-    let mut placed: HashMap<String, (usize, usize, HashMap<String, usize>)> = HashMap::new();
+    let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
     let base_styles = html::Styles::parse(&css);
-    let sources: Vec<(&String, String)> = package.spine.iter().filter_map(|path| Some((path, text(&mut zip, path)?))).collect();
-    let parse_one = |source: &str| -> html::Parsed {
-        // A document may carry rules of its own beside the book's style sheets.
-        let own = html::embedded(source);
-        if own.is_empty() {
-            html::read_with(source, &base_styles, |name| name)
-        } else {
-            let mut merged = base_styles.clone();
-            merged.parse_into(&own);
-            html::read_with(source, &merged, |name| name)
-        }
-    };
-    let parsed_list: Vec<html::Parsed> = if sources.len() >= 4 {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(sources.len()).min(8);
-        let chunk = sources.len().div_ceil(threads);
+    let read: Vec<(&String, html::Parsed)> = if package.spine.len() >= 4 {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(package.spine.len()).min(8);
+        let chunk = package.spine.len().div_ceil(threads);
         std::thread::scope(|scope| {
-            let handles: Vec<_> = sources.chunks(chunk).map(|part| scope.spawn(|| part.iter().map(|(_, src)| parse_one(src)).collect::<Vec<_>>())).collect();
+            let handles: Vec<_> = package
+                .spine
+                .chunks(chunk)
+                .map(|part| {
+                    let mut local_zip = zip.clone();
+                    let styles = &base_styles;
+                    scope.spawn(move || {
+                        part.iter()
+                            .filter_map(|path| {
+                                let src = text(&mut local_zip, path)?;
+                                Some((path, html::read_with_embedded(&src, styles)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         })
     } else {
-        sources.iter().map(|(_, src)| parse_one(src)).collect()
+        package
+            .spine
+            .iter()
+            .filter_map(|path| {
+                let src = text(&mut zip, path)?;
+                Some((path, html::read_with_embedded(&src, &base_styles)))
+            })
+            .collect()
     };
-    let read: Vec<(&String, html::Parsed)> = sources.iter().map(|(p, _)| *p).zip(parsed_list).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
     // The last chapter is a file with one note, or some of them.
     let mut notes = false;
     for (path, mut parsed) in read {
         parsed.settle(&usual);
+        if parsed.blocks.is_empty() {
+            continue;
+        }
         // Some books keep each note in a file of its own. The notes that follow each other
         // are one chapter, so that they read as a list.
         let note = is_note(&parsed.blocks);
@@ -63,9 +77,6 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         };
         parsed.anchors.values_mut().for_each(|block| *block += first);
         placed.insert(path.clone(), (chapter, first, parsed.anchors));
-        if parsed.blocks.is_empty() {
-            continue;
-        }
         notes = note;
         files.push((path, chapter, first..first + parsed.blocks.len()));
         if first == 0 {
@@ -133,13 +144,13 @@ impl Package {
     fn parse(opf: &str, opf_path: &str) -> Package {
         let mut p = Package::default();
         // id -> (path, media type, properties)
-        let mut manifest: HashMap<String, (String, String, String)> = HashMap::new();
+        let mut manifest: FastMap<String, (String, String, String)> = FastMap::default();
         let mut spine_ids = Vec::new();
         let mut ncx_id = None;
         let mut cover_id = None;
         let mut field: Option<(String, Option<String>)> = None;
         let mut creators: Vec<(String, String, String)> = Vec::new();
-        let mut roles: HashMap<String, String> = HashMap::new();
+        let mut roles: FastMap<String, String> = FastMap::default();
         for token in html::tokens(opf) {
             match token {
                 Token::Tag(tag) if tag.close => field = None,
@@ -159,7 +170,7 @@ impl Package {
                         match tag.attr("name").as_deref() {
                             Some("cover") => cover_id = Some(content),
                             Some("calibre:series") => p.meta.series = content,
-                            Some("calibre:series_index") => p.meta.series_index = content.parse().unwrap_or(0.0),
+                            Some("calibre:series_index") => p.meta.series_index = content.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
                             _ => {}
                         }
                         if let Some(property) = tag.attr("property") {
@@ -197,17 +208,21 @@ impl Package {
                         "dc:language" => p.meta.language = value,
                         "dc:subject" => p.meta.tags.push(value),
                         "role" => {
-                            roles.insert(refines.clone().unwrap_or_default(), value);
+                            if let Some(target) = refines.as_deref().filter(|r| !r.is_empty()) {
+                                roles.insert(target.to_string(), value);
+                            }
                         }
                         "belongs-to-collection" => p.meta.series = value,
-                        "group-position" => p.meta.series_index = value.parse().unwrap_or(0.0),
+                        "group-position" => p.meta.series_index = value.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
                         _ => {}
                     }
                 }
             }
         }
         for (id, role, _) in &mut creators {
-            if let Some(refined) = roles.get(id.as_str()) {
+            if !id.is_empty()
+                && let Some(refined) = roles.get(id.as_str())
+            {
                 *role = refined.clone();
             }
         }
@@ -226,7 +241,15 @@ impl Package {
         let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
         let by_name = || pictures().filter(|(id, item)| named(id) || named(&item.0)).min_by_key(|(_, item)| (item.0.len(), &item.0));
         p.styles = manifest.values().filter(|item| item.1 == "text/css" || item.0.ends_with(".css")).map(|item| item.0.clone()).collect();
-        p.fonts = manifest.values().map(|item| &item.0).filter(|path| path.to_lowercase().ends_with(".ttf") || path.to_lowercase().ends_with(".otf")).cloned().collect();
+        p.fonts = manifest
+            .values()
+            .map(|item| &item.0)
+            .filter(|path| {
+                let b = path.as_bytes();
+                b.len() >= 4 && (b[b.len() - 4..].eq_ignore_ascii_case(b".ttf") || b[b.len() - 4..].eq_ignore_ascii_case(b".otf"))
+            })
+            .cloned()
+            .collect();
         p.cover = by_property.or(by_meta).or_else(by_name).map(|(_, item)| item.0.clone());
         p
     }
@@ -278,23 +301,39 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
 /// `href` as a path from the zip's root, given the file that links to it.
 fn join(from: &str, href: &str) -> String {
     let (href, fragment) = href.split_once('#').map_or((href, None), |(h, f)| (h, Some(f)));
-    let href = percent_decode(href);
-    let mut parts: Vec<&str> = from.split('/').collect();
-    parts.pop();
-    for part in href.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
+    if href.is_empty() {
+        return fragment.map_or_else(|| from.to_string(), |f| format!("{from}#{f}"));
     }
-    let path = parts.join("/");
-    fragment.map_or(path.clone(), |f| format!("{path}#{f}"))
+    let href = percent_decode(href);
+    let path = if !href.contains('/') && href != "." && href != ".." {
+        match from.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{href}"),
+            None => href.into_owned(),
+        }
+    } else {
+        let mut parts: Vec<&str> = from.split('/').collect();
+        parts.pop();
+        for part in href.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part),
+            }
+        }
+        parts.join("/")
+    };
+    match fragment {
+        None => path,
+        Some(f) => format!("{path}#{f}"),
+    }
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(s);
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -303,29 +342,39 @@ fn percent_decode(s: &str) -> String {
         out.push(hex.unwrap_or(bytes[i]));
         i += if hex.is_some() { 3 } else { 1 };
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
+
+pub(crate) const MAX_PREALLOC: usize = 16 * 1024 * 1024;
 
 /// A picture by its path inside the EPUB at `file`.
 pub fn image(file: &std::path::Path, path: &str) -> Option<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(file).ok()?).ok()?;
     let mut entry = zip.by_name(path).ok()?;
-    let mut out = Vec::with_capacity(entry.size() as usize);
+    let mut out = Vec::with_capacity(entry.size().min(MAX_PREALLOC as u64) as usize);
     entry.read_to_end(&mut out).ok()?;
     Some(out)
 }
 
 fn bytes_of(zip: &mut Zip, path: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(path).ok()?;
-    let mut out = Vec::with_capacity(file.size() as usize);
+    let mut out = Vec::with_capacity(file.size().min(MAX_PREALLOC as u64) as usize);
     file.read_to_end(&mut out).ok()?;
     Some(out)
 }
 
 fn text(zip: &mut Zip, path: &str) -> Option<String> {
     let bytes = bytes_of(zip, path)?;
-    let (decoded, _, _) = encoding_rs::UTF_8.decode(&bytes);
-    Some(decoded.into_owned())
+    if !bytes.starts_with(b"\xEF\xBB\xBF") {
+        match String::from_utf8(bytes) {
+            Ok(s) => return Some(s),
+            Err(err) => {
+                let raw = err.into_bytes();
+                return Some(encoding_rs::UTF_8.decode(&raw).0.into_owned());
+            }
+        }
+    }
+    Some(encoding_rs::UTF_8.decode(&bytes).0.into_owned())
 }
 
 #[cfg(test)]
@@ -419,6 +468,29 @@ mod tests {
         assert_eq!(book.toc.len(), 2);
         assert_eq!(book.toc[1], TocEntry { title: "Second".into(), chapter: 0, block: 1, depth: 1 });
         assert_eq!(book.cover.as_deref(), Some(b"jpeg bytes".as_slice()));
+    }
+
+    #[test]
+    fn resolves_same_file_fragments_and_ignores_empty_spine_or_unrefined_roles() {
+        let opf = r#"<package><metadata>
+            <dc:title>T</dc:title><dc:creator>Herman Melville</dc:creator><meta property="role">ill</meta>
+            <meta name="calibre:series_index" content="NaN"/>
+            </metadata><manifest>
+            <item id="e" href="empty.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+            </manifest><spine><itemref idref="e"/><itemref idref="c1"/></spine></package>"#;
+        let ch1 = r##"<html><body><p><a href="#fn1">Note</a> <a href="../empty.xhtml">Empty</a></p><p id="fn1">Body</p></body></html>"##;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/empty.xhtml", "<html><body></body></html>"),
+            ("OEBPS/text/ch1.xhtml", ch1),
+        ]))
+        .unwrap();
+        assert_eq!(book.meta.author, "Herman Melville");
+        assert_eq!(book.meta.series_index, 0.0);
+        assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
+        assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
     }
 
     #[test]

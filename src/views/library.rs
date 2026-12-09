@@ -218,21 +218,8 @@ fn cover_cols(width: f32) -> usize {
     ((width + 32.0) / (156.0 + 32.0)).floor().max(1.0) as usize
 }
 
-/// Position in `shown` and index in `s.data.books` of the "Continue reading" hero book, if any.
-fn covers_hero(s: &App, shown: &[usize]) -> Option<(usize, usize)> {
-    let searching = !s.search.text.trim().is_empty();
-    if searching || !matches!(s.nav, Nav::All | Nav::Reading) {
-        return None;
-    }
-    shown.iter().copied().enumerate().find(|&(_, i)| {
-        let b = &s.data.books[i];
-        b.status == Status::Reading && b.opened > 0
-    })
-}
-
 fn covers(s: &App, p: &Palette) -> El {
-    let (shown, shown_rev) = s.shown_indices();
-    let hero = covers_hero(s, &shown);
+    let (shown, shown_rev, hero) = s.shown_with_hero();
     let rest_count = shown.len() - usize::from(hero.is_some());
     let cols = cover_cols(s.covers_width.get());
     let grid_rows = rest_count.div_ceil(cols);
@@ -251,8 +238,7 @@ fn covers(s: &App, p: &Palette) -> El {
             total_rows,
             318.0,
             move |s: &App, i| {
-                let (shown, _) = s.shown_indices();
-                let hero = covers_hero(s, &shown);
+                let (shown, _, hero) = s.shown_with_hero();
                 let header = if hero.is_some() { 2 } else { 1 };
                 if hero.is_some() && i == 0 {
                     return Cow::Borrowed("hero");
@@ -295,8 +281,7 @@ fn covers(s: &App, p: &Palette) -> El {
 
 fn cover_virtual_row(s: &App, i: usize) -> El {
     let p = Palette::day();
-    let (shown, _) = s.shown_indices();
-    let hero = covers_hero(s, &shown);
+    let (shown, _, hero) = s.shown_with_hero();
     let header = if hero.is_some() { 2 } else { 1 };
     if let Some((_, hero_idx)) = hero
         && i == 0

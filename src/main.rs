@@ -7,6 +7,7 @@ mod book;
 mod demo;
 mod fetch;
 mod find;
+mod hash;
 mod keys;
 mod library;
 mod reader;

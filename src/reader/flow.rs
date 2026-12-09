@@ -2,14 +2,16 @@
 //! tall everything is. Pages are windows onto this column, so every height is a whole number
 //! of lines and a page never cuts through one.
 
-use super::lines::{Breaker, Face, Line, faces};
+use super::lines::{Breaker, Face, cuts_into, faces, has_break_dash};
+#[cfg(test)]
+use super::lines::Line;
 use crate::book::html::Align;
 use crate::book::{Block, Book, Chapter, Kind, Mark, label_of, numbers_a_part};
+use crate::hash::{FastMap, FastSet};
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use rune::text::{Run, TextSystem};
 use rune::{Family, TextStyle};
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -99,9 +101,38 @@ pub enum Shape {
     Picture { name: String, width: f32, height: f32 },
 }
 
+/// Compact line span: start offset, end offset, and whether it ends with an added hyphen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineSpan {
+    start: u32,
+    end_and_hyphen: u32,
+}
+
+impl LineSpan {
+    #[inline]
+    fn new(start: usize, end: usize, hyphen: bool) -> LineSpan {
+        LineSpan { start: start as u32, end_and_hyphen: (end as u32 & 0x7FFF_FFFF) | if hyphen { 0x8000_0000 } else { 0 } }
+    }
+
+    #[inline]
+    fn start(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline]
+    fn end(self) -> usize {
+        (self.end_and_hyphen & 0x7FFF_FFFF) as usize
+    }
+
+    #[inline]
+    fn hyphen(self) -> bool {
+        self.end_and_hyphen & 0x8000_0000 != 0
+    }
+}
+
+/// The rendered form of a text block, built on demand when a block enters view or is selected.
 #[derive(Clone, Debug)]
-pub struct Laid {
-    pub shape: Shape,
+pub struct Composed {
     /// The block's text as Rune draws it: it can only wrap where the lines end.
     pub display: String,
     /// Ranges of `display` that are not in the regular face.
@@ -110,8 +141,32 @@ pub struct Laid {
     pub hyphens: Vec<Range<usize>>,
     /// Pairs of matching offsets in the book's text and in `display`, in order.
     anchors: Vec<(usize, usize)>,
-    /// Where each line starts in the book's text.
-    pub lines: Vec<usize>,
+    /// Ranges of `display` that are links, each with where it leads: `to:3:17` for chapter 3,
+    /// block 17, or `web:` and an address.
+    pub links: Vec<(Range<usize>, String)>,
+}
+
+impl Composed {
+    pub fn display_at(&self, source: usize) -> usize {
+        let at = self.anchors.partition_point(|a| a.0 <= source).saturating_sub(1);
+        let (from, to) = self.anchors.get(at).copied().unwrap_or_default();
+        let limit = self.anchors.get(at + 1).map_or(self.display.len(), |next| next.1);
+        (to + source.saturating_sub(from)).min(limit)
+    }
+
+    pub fn source_at(&self, display: usize) -> usize {
+        let at = self.anchors.partition_point(|a| a.1 <= display).saturating_sub(1);
+        let (from, to) = self.anchors.get(at).copied().unwrap_or_default();
+        let limit = self.anchors.get(at + 1).map_or(usize::MAX, |next| next.0);
+        (from + display.saturating_sub(to)).min(limit)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Laid {
+    pub shape: Shape,
+    lines: Vec<LineSpan>,
+    caps: u32,
     /// How far the first line stands in from the others. It stands out to the left of them
     /// where this is less than 0.
     pub indent: f32,
@@ -129,39 +184,88 @@ pub struct Laid {
     pub align: Align,
     /// Set in the caption's smaller type.
     pub small: bool,
-    /// Ranges of `display` that are links, each with where it leads: `to:3:17` for chapter 3,
-    /// block 17, or `web:` and an address.
-    pub links: Vec<(Range<usize>, String)>,
+    composed: OnceCell<Composed>,
 }
 
 impl Laid {
     /// A block with no text of its own.
     fn bare(shape: Shape, height: f32) -> Laid {
-        Laid { shape, display: String::new(), spans: Vec::new(), hyphens: Vec::new(), anchors: vec![(0, 0)], lines: vec![0], indent: 0.0, marker: String::new(), marker_link: None, hang: 0.0, height, air: 0.0, align: Align::Start, small: false, links: Vec::new() }
+        Laid {
+            shape,
+            lines: vec![LineSpan::new(0, 0, false)],
+            caps: 0,
+            indent: 0.0,
+            marker: String::new(),
+            marker_link: None,
+            hang: 0.0,
+            height,
+            air: 0.0,
+            align: Align::Start,
+            small: false,
+            composed: OnceCell::new(),
+        }
     }
 
-    pub fn display_at(&self, source: usize) -> usize {
-        let at = self.anchors.partition_point(|a| a.0 <= source).saturating_sub(1);
-        let (from, to) = self.anchors.get(at).copied().unwrap_or_default();
-        let limit = self.anchors.get(at + 1).map_or(self.display.len(), |next| next.1);
-        (to + source.saturating_sub(from)).min(limit)
+    #[cfg(test)]
+    #[inline]
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
     }
 
-    pub fn source_at(&self, display: usize) -> usize {
-        let at = self.anchors.partition_point(|a| a.1 <= display).saturating_sub(1);
-        let (from, to) = self.anchors.get(at).copied().unwrap_or_default();
-        let limit = self.anchors.get(at + 1).map_or(usize::MAX, |next| next.0);
-        (from + display.saturating_sub(to)).min(limit)
+    #[inline]
+    pub fn last_line_start(&self) -> usize {
+        self.lines.last().map_or(0, |l| l.start())
     }
 
     pub fn line_of(&self, source: usize) -> usize {
-        self.lines.partition_point(|start| *start <= source).saturating_sub(1)
+        self.lines.partition_point(|l| l.start() <= source).saturating_sub(1)
     }
 
     /// How far below the block's top the line holding `source` starts.
     pub fn line_top(&self, source: usize, line: f32) -> f32 {
         let lead = if self.shape == Shape::Heading { line } else { 0.0 };
         lead + self.line_of(source) as f32 * if self.small { (line * 0.8).round() } else { line }
+    }
+
+    /// The block's composed display text, spans, hyphens and links, built once on demand.
+    pub fn composed(&self, block: &Block) -> &Composed {
+        self.composed.get_or_init(|| {
+            let heading = self.shape == Shape::Heading;
+            let caps = self.caps as usize;
+            let mut out = compose_spans(&block.text, &self.lines, caps);
+            if heading {
+                if block.marks.iter().any(|mark| mark.italic) {
+                    let italics: Vec<Mark> = block.marks.iter().filter(|mark| mark.italic).map(|mark| Mark { bold: false, ..mark.clone() }).collect();
+                    let block_faces = faces(&block.text, &italics, 0);
+                    out.spans = block_faces
+                        .iter()
+                        .filter(|(_, face)| *face != Face::Regular)
+                        .map(|(range, face)| (out.display_at(range.start)..out.display_at(range.end), *face))
+                        .filter(|(range, _)| !range.is_empty())
+                        .collect();
+                }
+            } else if !block.marks.is_empty() || caps > 0 {
+                let block_faces = faces(&block.text, &block.marks, caps);
+                out.spans = block_faces
+                    .iter()
+                    .filter(|(_, face)| *face != Face::Regular)
+                    .map(|(range, face)| (out.display_at(range.start)..out.display_at(range.end), *face))
+                    .filter(|(range, _)| !range.is_empty())
+                    .collect();
+            }
+            if !block.links.is_empty() {
+                out.links = block
+                    .links
+                    .iter()
+                    .filter_map(|link| {
+                        let target = link_target(link)?;
+                        let range = out.display_at(link.range.start)..out.display_at(link.range.end);
+                        (!range.is_empty()).then_some((range, target))
+                    })
+                    .collect();
+            }
+            out
+        })
     }
 }
 
@@ -174,13 +278,19 @@ pub struct Column {
 
 impl Column {
     pub fn pages(&self, page: f32) -> usize {
+        if page <= 0.0 || !page.is_finite() {
+            return 1;
+        }
         ((self.height / page).ceil() as usize).max(1)
     }
 
     /// The page that shows a point in the chapter.
     pub fn page_of(&self, block: usize, offset: usize, line: f32, page: f32) -> usize {
+        if page <= 0.0 || !page.is_finite() {
+            return 0;
+        }
         let Some(laid) = self.blocks.get(block) else { return 0 };
-        ((self.tops[block] + laid.line_top(offset, line) + 0.5) / page) as usize
+        ((self.tops[block] + laid.line_top(offset, line) + 0.5) / page).max(0.0) as usize
     }
 
     /// The block and offset at the top of a page.
@@ -188,8 +298,12 @@ impl Column {
         let block = self.tops.partition_point(|top| *top <= y + 0.5).saturating_sub(1);
         let Some(laid) = self.blocks.get(block) else { return (0, 0) };
         let lead = if laid.shape == Shape::Heading { line } else { 0.0 };
-        let row = ((y - self.tops[block] - lead + 0.5) / line).max(0.0) as usize;
-        (block, laid.lines.get(row.min(laid.lines.len().saturating_sub(1))).copied().unwrap_or(0))
+        let step = if laid.small { (line * 0.8).round() } else { line };
+        let row = if step > 0.0 { ((y - self.tops[block] - lead - 0.5) / step).ceil().max(0.0) as usize } else { 0 };
+        if !laid.lines.is_empty() && row >= laid.lines.len() && block + 1 < self.blocks.len() {
+            return (block + 1, 0);
+        }
+        (block, laid.lines.get(row.min(laid.lines.len().saturating_sub(1))).map_or(0, |l| l.start()))
     }
 }
 
@@ -203,89 +317,172 @@ struct FaceKey {
 }
 
 impl FaceKey {
+    #[inline]
     fn of(style: TextStyle, family: &'static str, epoch: u64) -> FaceKey {
         FaceKey { epoch, family, size: style.size.to_bits(), weight: style.weight.to_bits(), italic: style.italic }
     }
+
+    #[inline]
+    fn style(self, line_height: f32) -> TextStyle {
+        let base = TextStyle { line_height, ..TextStyle::new(f32::from_bits(self.size), f32::from_bits(self.weight)) }.family(Family::Named(self.family));
+        if self.italic { base.italic() } else { base }
+    }
 }
 
-const ASCII_LO: u8 = 33;
-const ASCII_HI: u8 = 126;
-const ASCII_N: usize = (ASCII_HI - ASCII_LO + 1) as usize; // 94
+/// Slot layout inside the 128x128 direct advance matrix:
+/// - `0`: start-of-word sentinel (`adv[0][c] = chars[c]`)
+/// - `1..=7`: smart punctuation (`‘`, `’`, `“`, `”`, `–`, `—`, `…`)
+/// - `33..=126`: printable ASCII indexed directly by byte value
+const EXTRA_CHARS: [char; 7] = ['‘', '’', '“', '”', '–', '—', '…'];
+const NO_PREV: usize = 0;
+/// ASCII separator present in every Latin typeface that does not kern with letters or punctuation.
+const SEP: char = '^';
+
+#[inline]
+fn slot_char(slot: u8) -> char {
+    if slot >= 33 { slot as char } else { EXTRA_CHARS[(slot - 1) as usize] }
+}
+
+/// True when `f` followed by `b` can form a multi-glyph ligature (`fi`, `fl`, `ff`, `ft`, etc.).
+/// Those cells stay `NaN` in `adv[b'f']` so the fast loop falls through automatically.
+#[inline]
+fn is_f_lig_pair(prev: u8, cur: u8) -> bool {
+    prev == b'f' && matches!(cur, b'f' | b'i' | b'l' | b't' | b'b' | b'h' | b'j' | b'k')
+}
+
+/// Decodes one matrix slot from UTF-8 `bytes` at `*i`, advancing `*i`.
+/// Returns `Some(Ok(slot))` for a matrix glyph, `Some(Err(()))` for U+2060 word joiner,
+/// or `None` for any character outside the 101-glyph matrix.
+#[inline]
+fn decode_slot(bytes: &[u8], i: &mut usize) -> Option<Result<u8, ()>> {
+    let b = bytes[*i];
+    if (33..=126).contains(&b) {
+        *i += 1;
+        return Some(Ok(b));
+    }
+    if b == 0xE2 && *i + 2 < bytes.len() {
+        let b1 = bytes[*i + 1];
+        let b2 = bytes[*i + 2];
+        if b1 == 0x80 {
+            let slot = match b2 {
+                0x98 => 1, // ‘
+                0x99 => 2, // ’
+                0x9C => 3, // “
+                0x9D => 4, // ”
+                0x93 => 5, // –
+                0x94 => 6, // —
+                0xA6 => 7, // …
+                _ => return None,
+            };
+            *i += 3;
+            return Some(Ok(slot));
+        }
+        if b1 == 0x81 && b2 == 0xA0 {
+            *i += 3;
+            return Some(Err(()));
+        }
+    }
+    None
+}
 
 /// Cached shaping metrics for one font face and size.
 ///
-/// Pure-ASCII words without `'f'` (which triggers serif ligatures like `fi`, `fl`, `ffi`)
-/// are measured by summing single-character advances and pairwise kerning adjustments — matching
-/// Parley without per-word shaping. Words with `'f'` or non-ASCII text are batch-shaped once per
-/// chapter and cached in `words`.
+/// `adv[prev][cur]` stores `chars[cur] + kern(prev, cur)` directly (with `adv[0][cur] = chars[cur]`).
+/// Uncached pairs and `f`-ligature pairs hold `f32::NAN`, so IEEE-754 NaN propagation lets the word
+/// loop sum advances with a single branchless load per byte and check `is_nan()` once per word.
 struct FontMetrics {
     style: TextStyle,
     space: f32,
     hyphen: f32,
-    chars: [f32; ASCII_N],
-    kerns: Box<[f32; ASCII_N * ASCII_N]>,
-    words: HashMap<String, f32>,
+    min_hyphen_room: f32,
+    adv: Box<[[f32; 128]; 128]>,
+    warm_pairs: usize,
+    words: FastMap<Box<str>, f32>,
 }
 
 impl FontMetrics {
     fn new(ts: &mut TextSystem, style: TextStyle) -> FontMetrics {
-        // Measure all 94 printable ASCII glyphs, plus "n n" and "nn" (for space width) in one run.
-        let mut singles = String::with_capacity(ASCII_N * 2 + 12);
-        for b in ASCII_LO..=ASCII_HI {
-            singles.push(b as char);
-            singles.push(' ');
+        let mut slots = [0u8; 101];
+        for i in 0..7 {
+            slots[i] = (i + 1) as u8;
+        }
+        for b in 33u8..=126 {
+            slots[7 + (b - 33) as usize] = b;
+        }
+
+        let mut singles = String::with_capacity(101 * 4 + 32);
+        let mut spots = [(0u8, 0usize, 0usize); 101];
+        singles.push(SEP);
+        for (idx, &slot) in slots.iter().enumerate() {
+            let start = singles.len();
+            singles.push(slot_char(slot));
+            let end = singles.len();
+            singles.push(SEP);
+            spots[idx] = (slot, start, end);
         }
         let nn_space_start = singles.len();
-        singles.push_str("n n ");
+        singles.push_str("n n");
+        let nn_space_end = singles.len();
+        singles.push(SEP);
         let nn_start = singles.len();
-        singles.push_str("nn ");
-        let rl = ts.run_layout(&Run::new(singles), style, 1.0);
-        let mut chars = [0.0f32; ASCII_N];
-        for i in 0..ASCII_N {
-            let p = i * 2;
-            chars[i] = rl.x(p + 1).unwrap_or(0.0) - rl.x(p).unwrap_or(0.0);
-        }
-        let w_n_n = rl.x(nn_space_start + 3).unwrap_or(0.0) - rl.x(nn_space_start).unwrap_or(0.0);
-        let w_nn = rl.x(nn_start + 2).unwrap_or(0.0) - rl.x(nn_start).unwrap_or(0.0);
-        let space = (w_n_n - w_nn).max(0.0);
-        let hyphen = chars[(b'-' - ASCII_LO) as usize];
-        FontMetrics { style, space, hyphen, chars, kerns: vec![f32::NAN; ASCII_N * ASCII_N].into_boxed_slice().try_into().unwrap(), words: HashMap::new() }
-    }
+        singles.push_str("nn");
+        let nn_end = singles.len();
+        singles.push(SEP);
 
-    #[inline]
-    fn is_plain_ascii(piece: &str) -> bool {
-        !piece.is_empty() && piece.as_bytes().iter().all(|&b| (ASCII_LO..=ASCII_HI).contains(&b) && b != b'f')
+        let rl = ts.run_layout(&Run::new(singles), style, 1.0);
+        let mut adv: Box<[[f32; 128]; 128]> = vec![[f32::NAN; 128]; 128].into_boxed_slice().try_into().unwrap();
+        for &(slot, start, end) in &spots {
+            adv[NO_PREV][slot as usize] = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
+        }
+        let w_n_n = rl.x(nn_space_end).unwrap_or(0.0) - rl.x(nn_space_start).unwrap_or(0.0);
+        let w_nn = rl.x(nn_end).unwrap_or(0.0) - rl.x(nn_start).unwrap_or(0.0);
+        let space = (w_n_n - w_nn).max(0.0);
+        let hyphen = adv[NO_PREV][b'-' as usize];
+        // English hyphenation never leaves fewer than 2 letters before a hyphen.
+        let min_alpha = (b'a'..=b'z').map(|b| adv[NO_PREV][b as usize]).fold(f32::INFINITY, f32::min);
+        let min_hyphen_room = if min_alpha.is_finite() { hyphen + min_alpha * 1.5 } else { hyphen };
+        FontMetrics { style, space, hyphen, min_hyphen_room, adv, warm_pairs: 0, words: FastMap::default() }
     }
 
     fn prewarm_pairs(&mut self, ts: &mut TextSystem, pairs: &[(u8, u8)]) {
         if pairs.is_empty() {
             return;
         }
-        let mut joined = String::with_capacity(pairs.len() * 3);
-        let mut spots = Vec::with_capacity(pairs.len());
+        let mut unique: Vec<(u8, u8)> = Vec::with_capacity(pairs.len().min(512));
         for &(a, b) in pairs {
-            let ai = (a - ASCII_LO) as usize;
-            let bi = (b - ASCII_LO) as usize;
-            let idx = ai * ASCII_N + bi;
-            if !self.kerns[idx].is_nan() {
+            if is_f_lig_pair(a, b) || !self.adv[a as usize][b as usize].is_nan() {
                 continue;
             }
-            // Mark as queued so duplicates in `pairs` are skipped.
-            self.kerns[idx] = 0.0;
-            let start = joined.len();
-            joined.push(a as char);
-            joined.push(b as char);
-            let end = joined.len();
-            joined.push(' ');
-            spots.push((idx, ai, bi, start, end));
+            self.adv[a as usize][b as usize] = 0.0;
+            unique.push((a, b));
         }
-        if spots.is_empty() {
+        if unique.is_empty() {
             return;
         }
-        let rl = ts.run_layout(&Run::new(joined), self.style, 1.0);
-        for (idx, ai, bi, start, end) in spots {
-            let w2 = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
-            self.kerns[idx] = w2 - (self.chars[ai] + self.chars[bi]);
+        self.warm_pairs += unique.len();
+        // Shape in chunks so coordinates stay modest and f32 precision holds.
+        let mut joined = String::with_capacity(320 * 6);
+        let mut spots: Vec<(u8, u8, usize, usize)> = Vec::with_capacity(320);
+        for chunk in unique.chunks(320) {
+            joined.clear();
+            spots.clear();
+            joined.push(SEP);
+            for &(a, b) in chunk {
+                let start = joined.len();
+                joined.push(slot_char(a));
+                joined.push(slot_char(b));
+                let end = joined.len();
+                joined.push(SEP);
+                spots.push((a, b, start, end));
+            }
+            let rl = ts.run_layout(&Run::new(joined.clone()), self.style, 1.0);
+            for &(a, b, start, end) in &spots {
+                let w2 = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
+                let ca = self.adv[NO_PREV][a as usize];
+                let cb = self.adv[NO_PREV][b as usize];
+                let k = w2 - (ca + cb);
+                self.adv[a as usize][b as usize] = cb + if k.abs() < 0.025 { 0.0 } else { k };
+            }
         }
     }
 
@@ -293,32 +490,85 @@ impl FontMetrics {
         if words.is_empty() {
             return;
         }
-        let mut joined = String::with_capacity(words.len() * 10);
-        let mut spots: Vec<(&str, usize, usize)> = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut todo: Vec<&str> = Vec::new();
+        let mut seen: FastSet<&str> = FastSet::default();
         for &w in words {
             if w.is_empty() || self.words.contains_key(w) || !seen.insert(w) {
                 continue;
             }
             if is_ltr_simple(w) {
+                todo.push(w);
+            } else {
+                let width = ts.measure(w, self.style, 1.0).0;
+                self.words.insert(w.into(), width);
+            }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        let mut joined = String::with_capacity(128 * 14);
+        let mut spots: Vec<(&str, usize, usize)> = Vec::with_capacity(128);
+        for chunk in todo.chunks(128) {
+            joined.clear();
+            spots.clear();
+            joined.push(SEP);
+            for &w in chunk {
                 let start = joined.len();
                 joined.push_str(w);
                 let end = joined.len();
-                joined.push(' ');
+                joined.push(SEP);
                 spots.push((w, start, end));
-            } else {
-                let width = ts.measure(w, self.style, 1.0).0;
-                self.words.insert(w.to_string(), width);
+            }
+            let rl = ts.run_layout(&Run::new(joined.clone()), self.style, 1.0);
+            for &(w, start, end) in &spots {
+                let width = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
+                self.words.insert(w.into(), width);
             }
         }
-        if spots.is_empty() {
-            return;
+    }
+
+    #[inline]
+    fn step(&mut self, ts: &mut TextSystem, prev: u8, cur: u8) -> f32 {
+        let a = self.adv[prev as usize][cur as usize];
+        if !a.is_nan() {
+            return a;
         }
-        let rl = ts.run_layout(&Run::new(joined), self.style, 1.0);
-        for (w, start, end) in spots {
-            let width = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
-            self.words.insert(w.to_string(), width);
+        let mut s = String::with_capacity(10);
+        s.push(SEP);
+        let start = s.len();
+        s.push(slot_char(prev));
+        s.push(slot_char(cur));
+        let end = s.len();
+        s.push(SEP);
+        let rl = ts.run_layout(&Run::new(s), self.style, 1.0);
+        let ca = self.adv[NO_PREV][prev as usize];
+        let cb = self.adv[NO_PREV][cur as usize];
+        let w2 = rl.x(end).zip(rl.x(start)).map_or(ca + cb, |(e, s)| e - s);
+        let k = w2 - (ca + cb);
+        let val = cb + if k.abs() < 0.025 { 0.0 } else { k };
+        self.adv[prev as usize][cur as usize] = val;
+        self.warm_pairs += 1;
+        val
+    }
+
+    /// Fast table measurement when every character is in the 101-glyph matrix and no `f`-ligature
+    /// occurs. Populates any missing pair lazily.
+    #[inline]
+    fn measure_table(&mut self, ts: &mut TextSystem, piece: &str) -> Option<f32> {
+        let bytes = piece.as_bytes();
+        let mut i = 0;
+        let mut sum = 0.0f32;
+        let mut prev = NO_PREV as u8;
+        while i < bytes.len() {
+            if let Ok(cur) = decode_slot(bytes, &mut i)? {
+                if is_f_lig_pair(prev, cur) {
+                    return None;
+                }
+                sum += self.step(ts, prev, cur);
+                prev = cur;
+            }
         }
+        Some(sum)
     }
 
     fn measure(&mut self, ts: &mut TextSystem, piece: &str) -> f32 {
@@ -331,42 +581,25 @@ impl FontMetrics {
         if piece.is_empty() {
             return 0.0;
         }
-        if Self::is_plain_ascii(piece) {
-            let bytes = piece.as_bytes();
-            let first = (bytes[0] - ASCII_LO) as usize;
-            let mut sum = self.chars[first];
-            let mut prev = first;
-            for &b in &bytes[1..] {
-                let cur = (b - ASCII_LO) as usize;
-                sum += self.chars[cur];
-                let idx = prev * ASCII_N + cur;
-                let mut k = self.kerns[idx];
-                if k.is_nan() {
-                    let pair = [prev as u8 + ASCII_LO, b, b' '];
-                    let s = std::str::from_utf8(&pair).unwrap_or("");
-                    let rl = ts.run_layout(&Run::new(s.to_string()), self.style, 1.0);
-                    let w2 = rl.x(2).unwrap_or(self.chars[prev] + self.chars[cur]);
-                    k = w2 - (self.chars[prev] + self.chars[cur]);
-                    self.kerns[idx] = k;
-                }
-                sum += k;
-                prev = cur;
-            }
-            return sum;
+        if let Some(width) = self.measure_table(ts, piece) {
+            return width;
         }
         if let Some(&width) = self.words.get(piece) {
             return width;
         }
         let width = if is_ltr_simple(piece) {
-            let mut buf = String::with_capacity(piece.len() + 1);
+            let mut buf = String::with_capacity(piece.len() + 4);
+            buf.push(SEP);
+            let start = buf.len();
             buf.push_str(piece);
-            buf.push(' ');
+            let end = buf.len();
+            buf.push(SEP);
             let rl = ts.run_layout(&Run::new(buf), self.style, 1.0);
-            rl.x(piece.len()).unwrap_or_else(|| ts.measure(piece, self.style, 1.0).0)
+            rl.x(end).zip(rl.x(start)).map_or_else(|| ts.measure(piece, self.style, 1.0).0, |(e, s)| e - s)
         } else {
             ts.measure(piece, self.style, 1.0).0
         };
-        self.words.insert(piece.to_string(), width);
+        self.words.insert(piece.into(), width);
         width
     }
 }
@@ -379,19 +612,53 @@ fn is_ltr_simple(s: &str) -> bool {
     }
     !s.chars().any(|c| {
         let u = c as u32;
-        (0x0590..=0x08FF).contains(&u) || (0x200E..=0x206F).contains(&u) || (0xFB1D..=0xFEFF).contains(&u)
+        (0x0590..=0x08FF).contains(&u) || (0x200E..=0x206F).contains(&u) && u != 0x2060 || (0xFB1D..=0xFEFF).contains(&u)
     })
+}
+
+/// Compact inline storage for hyphenation break offsets of one word.
+enum SmallBreaks {
+    Inline { len: u8, cuts: [u8; 7] },
+    Heap(Box<[usize]>),
+}
+
+impl SmallBreaks {
+    fn from_vec(v: Vec<usize>) -> SmallBreaks {
+        if v.len() <= 7 && v.iter().all(|&x| x <= u8::MAX as usize) {
+            let mut cuts = [0u8; 7];
+            for (slot, &val) in cuts.iter_mut().zip(&v) {
+                *slot = val as u8;
+            }
+            SmallBreaks::Inline { len: v.len() as u8, cuts }
+        } else {
+            SmallBreaks::Heap(v.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn push_into(&self, out: &mut Vec<usize>) {
+        match self {
+            SmallBreaks::Inline { len, cuts } => {
+                for &c in &cuts[..*len as usize] {
+                    out.push(c as usize);
+                }
+            }
+            SmallBreaks::Heap(slice) => out.extend_from_slice(slice),
+        }
+    }
 }
 
 struct SharedCache {
     ts: TextSystem,
-    fonts: HashMap<FaceKey, FontMetrics>,
-    hyphens: HashMap<String, Vec<usize>>,
+    fonts: FastMap<FaceKey, FontMetrics>,
+    hyphens: FastMap<Box<str>, SmallBreaks>,
+    raw_cuts: Vec<usize>,
+    cuts_buf: Vec<(usize, bool)>,
 }
 
 impl Default for SharedCache {
     fn default() -> SharedCache {
-        SharedCache { ts: TextSystem::default(), fonts: HashMap::new(), hyphens: HashMap::new() }
+        SharedCache { ts: TextSystem::default(), fonts: FastMap::default(), hyphens: FastMap::default(), raw_cuts: Vec::new(), cuts_buf: Vec::new() }
     }
 }
 
@@ -399,12 +666,79 @@ thread_local! {
     static CACHE: RefCell<SharedCache> = RefCell::new(SharedCache::default());
 }
 
+/// One measured word inside a single-face paragraph, reusable across column-width and justify changes.
+#[derive(Clone, Copy)]
+struct WordRun {
+    start: u32,
+    /// Low 30 bits: byte end; bit 30: followed by `\n`; bit 31: has internal break dash.
+    end_flags: u32,
+    width: f32,
+}
+
+impl WordRun {
+    const HARD_BIT: u32 = 1 << 30;
+    const DASH_BIT: u32 = 1 << 31;
+    const END_MASK: u32 = (1 << 30) - 1;
+
+    #[inline]
+    fn new(start: usize, end: usize, hard: bool, has_dash: bool, width: f32) -> WordRun {
+        let mut ef = (end as u32) & Self::END_MASK;
+        if hard {
+            ef |= Self::HARD_BIT;
+        }
+        if has_dash {
+            ef |= Self::DASH_BIT;
+        }
+        WordRun { start: start as u32, end_flags: ef, width }
+    }
+
+    #[inline]
+    fn start(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline]
+    fn end(self) -> usize {
+        (self.end_flags & Self::END_MASK) as usize
+    }
+
+    #[inline]
+    fn hard(self) -> bool {
+        self.end_flags & Self::HARD_BIT != 0
+    }
+
+    #[inline]
+    fn has_dash(self) -> bool {
+        self.end_flags & Self::DASH_BIT != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MeasuredBlock {
+    Other,
+    Opening { one_line_width: f32, one_line_height: f32 },
+    Single { start: u32, end: u32, key: FaceKey },
+    /// Multi-face paragraph: word widths cached, `space_w` is regular space width when uniform.
+    Multi { start: u32, end: u32, key: FaceKey },
+}
+
+/// Cached per-word widths for one chapter at a fixed `(family, size, font_epoch)`,
+/// so window resizes, margin changes, and justify toggles re-break lines without re-measuring text.
+struct MeasuredChapter {
+    words: Vec<WordRun>,
+    blocks: Vec<MeasuredBlock>,
+}
+
 pub struct Flow {
     pub ty: Type,
+    pub rev: u64,
     hyphenate: bool,
+    english: bool,
     /// The book indents its paragraphs; one that does not gets a line of space after each.
     indented: bool,
     columns: Vec<Option<Rc<Column>>>,
+    measured: Vec<Option<MeasuredChapter>>,
+    measured_epoch: u64,
     next_pending: usize,
     /// Total text bytes of each chapter, for O(1) page-count estimates before layout.
     chapter_bytes: Vec<usize>,
@@ -418,20 +752,487 @@ fn dictionary() -> Option<&'static Standard> {
     DICTIONARY.get_or_init(|| Standard::from_embedded(Language::EnglishUS).ok()).as_ref()
 }
 
+#[inline]
+fn hyphenate_cached(hyphens: &mut FastMap<Box<str>, SmallBreaks>, word: &str, out: &mut Vec<usize>) {
+    if let Some(cached) = hyphens.get(word) {
+        cached.push_into(out);
+        return;
+    }
+    let breaks = dictionary().map(|d| d.hyphenate(word).breaks).unwrap_or_default();
+    out.extend_from_slice(&breaks);
+    hyphens.insert(word.into(), SmallBreaks::from_vec(breaks));
+}
+
+/// Breaks a single-face paragraph directly from its cached per-word widths.
+#[allow(clippy::too_many_arguments)]
+fn break_from_words(
+    text: &str,
+    words: &[WordRun],
+    width: f32,
+    indent: f32,
+    skip: usize,
+    do_hyphenate: bool,
+    metrics: &mut FontMetrics,
+    ts: &mut TextSystem,
+    hyphens: &mut FastMap<Box<str>, SmallBreaks>,
+    raw_cuts: &mut Vec<usize>,
+    cuts_buf: &mut Vec<(usize, bool)>,
+) -> Vec<LineSpan> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let skip = skip.min(len);
+    let mut lines = Vec::with_capacity((len / 64).max(1));
+    let space_w = metrics.space;
+    let hyphen_w = metrics.hyphen;
+    let min_hyphen_room = metrics.min_hyphen_room;
+    let mut start = skip;
+    let mut used = 0.0f32;
+    let mut end = skip;
+
+    for &w in words {
+        let mut word_start = w.start();
+        let stop = w.end();
+        let mut word_width = w.width;
+        let mut word_dash = w.has_dash();
+        let limit = width - if lines.is_empty() { indent } else { 0.0 };
+        let gap = if end > start {
+            if word_start == end + 1 && bytes[end] == b' ' {
+                space_w
+            } else {
+                metrics.measure(ts, &text[end..word_start])
+            }
+        } else {
+            0.0
+        };
+        if used + gap + word_width <= limit {
+            used += gap + word_width;
+            end = stop;
+        } else {
+            loop {
+                let limit = width - if lines.is_empty() { indent } else { 0.0 };
+                let gap = if end > start {
+                    if word_start == end + 1 && bytes[end] == b' ' {
+                        space_w
+                    } else {
+                        metrics.measure(ts, &text[end..word_start])
+                    }
+                } else {
+                    0.0
+                };
+                if used + gap + word_width <= limit {
+                    used += gap + word_width;
+                    end = stop;
+                    break;
+                }
+                let room = limit - used - gap;
+                let can_split = end == start || (do_hyphenate && room >= min_hyphen_room) || (word_dash && room > 0.0);
+                let split = if can_split {
+                    let word_str = &text[word_start..stop];
+                    let mut split_fn = |word: &str, out: &mut Vec<usize>| {
+                        if do_hyphenate {
+                            hyphenate_cached(hyphens, word, out);
+                        }
+                    };
+                    cuts_into(word_str, &mut split_fn, raw_cuts, cuts_buf);
+                    if end == start && cuts_buf.is_empty() {
+                        used += gap + word_width;
+                        end = stop;
+                        break;
+                    }
+                    pick_split_single(word_str, word_start, cuts_buf, room, hyphen_w, metrics, ts)
+                } else {
+                    None
+                };
+                match split {
+                    Some((cut, hyphen)) => {
+                        lines.push(LineSpan::new(start, cut, hyphen));
+                        word_start = cut;
+                        start = cut;
+                        (used, end) = (0.0, start);
+                        word_width = metrics.measure(ts, &text[word_start..stop]);
+                        word_dash = has_break_dash(&text[word_start..stop]);
+                    }
+                    None if end == start => {
+                        used += gap + word_width;
+                        end = stop;
+                        break;
+                    }
+                    None => {
+                        lines.push(LineSpan::new(start, end, false));
+                        start = word_start;
+                        if word_width <= width {
+                            used = word_width;
+                            end = stop;
+                            break;
+                        }
+                        (used, end) = (0.0, start);
+                    }
+                }
+            }
+        }
+        if w.hard() {
+            lines.push(LineSpan::new(start, end, false));
+            start = (stop + 1).min(len);
+            (used, end) = (0.0, start);
+        }
+    }
+    if end > start || lines.is_empty() {
+        lines.push(LineSpan::new(start, end.max(start), false));
+    }
+    lines
+}
+
+/// Fused single-pass line breaker for a single-face paragraph.
+/// Uses the 128x128 NaN-propagating advance matrix and records per-word widths into `words_out`.
+#[allow(clippy::too_many_arguments)]
+fn break_single_face(
+    text: &str,
+    width: f32,
+    indent: f32,
+    skip: usize,
+    do_hyphenate: bool,
+    metrics: &mut FontMetrics,
+    ts: &mut TextSystem,
+    hyphens: &mut FastMap<Box<str>, SmallBreaks>,
+    raw_cuts: &mut Vec<usize>,
+    cuts_buf: &mut Vec<(usize, bool)>,
+    words_out: &mut Vec<WordRun>,
+) -> Vec<LineSpan> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let skip = skip.min(len);
+    let mut lines = Vec::with_capacity((len / 64).max(1));
+    let space_w = metrics.space;
+    let hyphen_w = metrics.hyphen;
+    let min_hyphen_room = metrics.min_hyphen_room;
+    let mut start = skip;
+    let mut used = 0.0f32;
+    let mut end = skip;
+    let mut at = skip;
+
+    while at < len {
+        let mut p = at;
+        let mut whole = 0.0f32;
+        let mut prev = NO_PREV;
+        let mut maybe_dash = false;
+        {
+            let adv: &[[f32; 128]; 128] = &metrics.adv;
+            while p < len {
+                let b = bytes[p];
+                if b > b' ' && b < 127 {
+                    if b == b'-' && p > at {
+                        maybe_dash = true;
+                    }
+                    whole += adv[prev][b as usize];
+                    prev = b as usize;
+                    p += 1;
+                    continue;
+                }
+                if b == b' ' || b == b'\n' {
+                    break;
+                }
+                if b == 0xE2 && p + 2 < len {
+                    let b1 = bytes[p + 1];
+                    let b2 = bytes[p + 2];
+                    if b1 == 0x80 {
+                        let slot = match b2 {
+                            0x98 => 1,
+                            0x99 => 2,
+                            0x9C => 3,
+                            0x9D => 4,
+                            0x93 => {
+                                if p > at {
+                                    maybe_dash = true;
+                                }
+                                5
+                            }
+                            0x94 => {
+                                if p > at {
+                                    maybe_dash = true;
+                                }
+                                6
+                            }
+                            0xA6 => 7,
+                            _ => {
+                                if b2 == 0x90 && p > at {
+                                    maybe_dash = true;
+                                }
+                                0
+                            }
+                        };
+                        if slot != 0 {
+                            whole += adv[prev][slot];
+                            prev = slot;
+                            p += 3;
+                            continue;
+                        }
+                    } else if b1 == 0x81 && b2 == 0xA0 {
+                        p += 3;
+                        continue;
+                    }
+                }
+                maybe_dash = true;
+                whole = f32::NAN;
+                p += 1;
+                while p < len && bytes[p] != b' ' && bytes[p] != b'\n' {
+                    p += 1;
+                }
+                break;
+            }
+        }
+        let stop = p;
+        let hard = stop < len && bytes[stop] == b'\n';
+        if whole.is_nan() {
+            whole = metrics.measure(ts, &text[at..stop]);
+        }
+        let has_dash = maybe_dash && has_break_dash(&text[at..stop]);
+        words_out.push(WordRun::new(at, stop, hard, has_dash, whole));
+
+        let mut word_start = at;
+        let mut word_width = whole;
+        let mut word_dash = has_dash;
+        loop {
+            let limit = width - if lines.is_empty() { indent } else { 0.0 };
+            let gap = if end > start {
+                if word_start == end + 1 && bytes[end] == b' ' {
+                    space_w
+                } else {
+                    metrics.measure(ts, &text[end..word_start])
+                }
+            } else {
+                0.0
+            };
+            if used + gap + word_width <= limit {
+                used += gap + word_width;
+                end = stop;
+                break;
+            }
+            let room = limit - used - gap;
+            let can_split = end == start || (do_hyphenate && room >= min_hyphen_room) || (word_dash && room > 0.0);
+            let split = if can_split {
+                let word_str = &text[word_start..stop];
+                let mut split_fn = |w: &str, out: &mut Vec<usize>| {
+                    if do_hyphenate {
+                        hyphenate_cached(hyphens, w, out);
+                    }
+                };
+                cuts_into(word_str, &mut split_fn, raw_cuts, cuts_buf);
+                if end == start && cuts_buf.is_empty() {
+                    used += gap + word_width;
+                    end = stop;
+                    break;
+                }
+                pick_split_single(word_str, word_start, cuts_buf, room, hyphen_w, metrics, ts)
+            } else {
+                None
+            };
+            match split {
+                Some((cut, hyphen)) => {
+                    lines.push(LineSpan::new(start, cut, hyphen));
+                    word_start = cut;
+                    start = cut;
+                    (used, end) = (0.0, start);
+                    word_width = metrics.measure(ts, &text[word_start..stop]);
+                    word_dash = has_break_dash(&text[word_start..stop]);
+                }
+                None if end == start => {
+                    used += gap + word_width;
+                    end = stop;
+                    break;
+                }
+                None => {
+                    lines.push(LineSpan::new(start, end, false));
+                    start = word_start;
+                    if word_width <= width {
+                        used = word_width;
+                        end = stop;
+                        break;
+                    }
+                    (used, end) = (0.0, start);
+                }
+            }
+        }
+        at = (stop + 1).min(len);
+        if hard {
+            lines.push(LineSpan::new(start, end, false));
+            start = at;
+            (used, end) = (0.0, start);
+        }
+    }
+    if end > start || lines.is_empty() {
+        lines.push(LineSpan::new(start, end.max(start), false));
+    }
+    lines
+}
+
+/// Picks the latest candidate cut in `word_str` whose prefix still fits in `room`.
+/// Walks left-to-right once on the advance matrix instead of re-measuring from byte 0 per cut.
+fn pick_split_single(
+    word_str: &str,
+    word_start: usize,
+    cuts: &[(usize, bool)],
+    room: f32,
+    hyphen_w: f32,
+    metrics: &mut FontMetrics,
+    ts: &mut TextSystem,
+) -> Option<(usize, bool)> {
+    if cuts.is_empty() {
+        return None;
+    }
+    let bytes = word_str.as_bytes();
+    let mut i = 0usize;
+    let mut sum = 0.0f32;
+    let mut prev = NO_PREV as u8;
+    let mut best: Option<(usize, bool)> = None;
+    let mut fast_ok = true;
+    for &(rel, hyphen) in cuts {
+        while i < rel {
+            let Some(decoded) = decode_slot(bytes, &mut i) else {
+                fast_ok = false;
+                break;
+            };
+            if let Ok(cur) = decoded {
+                if is_f_lig_pair(prev, cur) {
+                    fast_ok = false;
+                    break;
+                }
+                sum += metrics.step(ts, prev, cur);
+                prev = cur;
+            }
+        }
+        if !fast_ok {
+            break;
+        }
+        let extra = if hyphen { hyphen_w } else { 0.0 };
+        if sum + extra <= room {
+            best = Some((word_start + rel, hyphen));
+        } else if sum > room {
+            return best;
+        }
+    }
+    if fast_ok {
+        return best;
+    }
+    for &(rel, hyphen) in cuts.iter().rev() {
+        let extra = if hyphen { hyphen_w } else { 0.0 };
+        if metrics.measure(ts, &word_str[..rel]) + extra <= room {
+            return Some((word_start + rel, hyphen));
+        }
+    }
+    None
+}
+
 impl Flow {
+    #[cfg(test)]
     pub fn new(ty: Type, book: &Book) -> Flow {
-        let english = book.meta.language.is_empty() || book.meta.language.to_lowercase().starts_with("en");
         let chapter_bytes = book.chapters.iter().map(|c| c.blocks.iter().map(|b| b.text.len()).sum()).collect();
+        Flow::with_chapter_bytes(ty, book, chapter_bytes)
+    }
+
+    pub fn with_chapter_bytes(ty: Type, book: &Book, chapter_bytes: Vec<usize>) -> Flow {
+        let english = book.meta.language.is_empty() || book.meta.language.to_lowercase().starts_with("en");
+        let count = book.chapters.len();
         Flow {
             ty,
+            rev: 1,
             hyphenate: ty.justify && english,
+            english,
             indented: book.indented,
-            columns: vec![None; book.chapters.len()],
+            columns: vec![None; count],
+            measured: (0..count).map(|_| None).collect(),
+            measured_epoch: rune::text::font_epoch(),
             next_pending: 0,
             chapter_bytes,
             page_prefix: Vec::new(),
             cached_page_height: 0.0,
         }
+    }
+
+    /// Updates `self` for a new `Type`, reusing line breaks when only `page` or `line` changed
+    /// and reusing measured per-word widths when only `column` width or `justify` changed.
+    pub fn retype(&mut self, ty: Type, book: &Book) {
+        if self.ty == ty {
+            return;
+        }
+        let old = self.ty;
+        self.ty = ty;
+        self.rev += 1;
+        self.hyphenate = ty.justify && self.english;
+        self.page_prefix.clear();
+
+        let epoch = rune::text::font_epoch();
+        let same_font = old.family == ty.family && old.size == ty.size && self.measured_epoch == epoch;
+        if !same_font {
+            for slot in &mut self.measured {
+                *slot = None;
+            }
+            self.measured_epoch = epoch;
+        }
+
+        let same_breaks = same_font
+            && old.column == ty.column
+            && old.justify == ty.justify
+            && old.tallest == ty.tallest;
+        if same_breaks {
+            let line_changed = old.line != ty.line || (old.page > 0.0) != (ty.page > 0.0);
+            let grid = ty.line;
+            let small_line = ty.small().line;
+            let apart_space = self.space();
+            let page = ty.page;
+            for (ch, slot) in self.columns.iter_mut().enumerate() {
+                let Some(col_rc) = slot else { continue };
+                let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. }));
+                let page_mode_changed = (old.page > 0.0) != (ty.page > 0.0);
+                if line_changed && (has_opening_or_pic || (page_mode_changed && labels_next(book, ch))) {
+                    *slot = None;
+                    if ch < self.next_pending {
+                        self.next_pending = ch;
+                    }
+                    continue;
+                }
+                let mut blocks = col_rc.blocks.clone();
+                if line_changed {
+                    let chapter_blocks = book.chapters.get(ch).map(|c| c.blocks.as_slice()).unwrap_or(&[]);
+                    for (i, laid) in blocks.iter_mut().enumerate() {
+                        match laid.shape {
+                            Shape::Gap => {
+                                if laid.height > 0.0 {
+                                    laid.height = grid;
+                                }
+                                laid.air = 0.0;
+                            }
+                            Shape::Heading => {
+                                laid.height = laid.lines.len() as f32 * grid + grid;
+                                laid.air = 0.0;
+                            }
+                            Shape::Text { .. } => {
+                                if laid.small {
+                                    let inked = laid.lines.len() as f32 * small_line;
+                                    laid.height = (inked / grid).ceil() * grid + grid;
+                                    laid.air = laid.height - inked;
+                                } else {
+                                    let is_para = chapter_blocks.get(i).is_some_and(|b| b.paragraph);
+                                    let inked = laid.lines.len() as f32 * grid;
+                                    let apart = if !self.indented && is_para { apart_space } else { 0.0 };
+                                    laid.height = inked + apart;
+                                    laid.air = apart;
+                                }
+                            }
+                            Shape::Opening { .. } | Shape::Picture { .. } => {}
+                        }
+                    }
+                    apply_spacing(chapter_blocks, &mut blocks, self.indented, apart_space);
+                }
+                let (tops, height) = stack_blocks(&blocks, page);
+                *slot = Some(Rc::new(Column { blocks, tops, height }));
+            }
+            return;
+        }
+
+        for slot in &mut self.columns {
+            *slot = None;
+        }
+        self.next_pending = 0;
     }
 
     pub fn laid(&self, chapter: usize) -> Option<Rc<Column>> {
@@ -466,26 +1267,14 @@ impl Flow {
         if let Some(column) = self.laid(chapter) {
             return column;
         }
-        let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(&c.blocks, size)).unwrap_or_default();
+        let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(chapter, &c.blocks, size)).unwrap_or_default();
         // A scroll shows such a label over the title it belongs to. Pages keep the page that
         // the book gives it.
         if self.ty.page == 0.0 && labels_next(book, chapter) {
             let label = &book.chapters[chapter].blocks[0];
-            blocks[0] = self.opening(&label.text, "", label);
+            blocks[0] = CACHE.with_borrow_mut(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
         }
-        let mut tops = Vec::with_capacity(blocks.len());
-        let mut height: f32 = 0.0;
-        let page = self.ty.page;
-        for laid in &blocks {
-            // A page can cut a paragraph between two lines, but not a picture or a title.
-            let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Opening { .. });
-            let used = if page > 0.0 { height % page } else { 0.0 };
-            if whole && used > 0.5 && used + laid.height > page + 0.5 {
-                height += page - used;
-            }
-            tops.push(height);
-            height += laid.height;
-        }
+        let (tops, height) = stack_blocks(&blocks, self.ty.page);
         let column = Rc::new(Column { blocks, tops, height });
         if let Some(slot) = self.columns.get_mut(chapter) {
             *slot = Some(column.clone());
@@ -502,11 +1291,16 @@ impl Flow {
         (self.next_pending < self.columns.len()).then_some(self.next_pending)
     }
 
-    fn prewarm_blocks(&self, blocks: &[Block]) {
+    fn prewarm_blocks(&self, blocks: &[Block], cache: &mut SharedCache, epoch: u64) {
+        const WARM_THRESHOLD: usize = 550;
+        let body_key = FaceKey::of(self.ty.body(), self.ty.family, epoch);
+        if cache.fonts.get(&body_key).is_some_and(|m| m.warm_pairs >= WARM_THRESHOLD) {
+            return;
+        }
         fn collect<'a>(
             ts: &mut TextSystem,
-            fonts: &mut HashMap<FaceKey, FontMetrics>,
-            by_key: &mut HashMap<FaceKey, (Vec<(u8, u8)>, Vec<&'a str>)>,
+            fonts: &mut FastMap<FaceKey, FontMetrics>,
+            by_key: &mut FastMap<FaceKey, (Vec<(u8, u8)>, Vec<&'a str>)>,
             family: &'static str,
             epoch: u64,
             style: TextStyle,
@@ -514,57 +1308,117 @@ impl Flow {
         ) {
             let key = FaceKey::of(style, family, epoch);
             let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
-            let entry = by_key.entry(key).or_default();
-            for word in slice.split([' ', '\n']) {
-                if word.is_empty() {
-                    continue;
-                }
-                if FontMetrics::is_plain_ascii(word) {
-                    for w in word.as_bytes().windows(2) {
-                        let idx = (w[0] - ASCII_LO) as usize * ASCII_N + (w[1] - ASCII_LO) as usize;
-                        if metrics.kerns[idx].is_nan() {
-                            entry.0.push((w[0], w[1]));
-                        }
+            let adv = &metrics.adv;
+            let words = &metrics.words;
+            let bytes = slice.as_bytes();
+            let len = bytes.len();
+            let mut at = 0usize;
+            while at < len {
+                let mut p = at;
+                let mut prev = NO_PREV as u8;
+                let mut table_ok = true;
+                while p < len {
+                    let b = bytes[p];
+                    if b == b' ' || b == b'\n' {
+                        break;
                     }
-                } else if !metrics.words.contains_key(word) {
-                    entry.1.push(word);
+                    if b > b' ' && b < 127 {
+                        if prev != NO_PREV as u8 {
+                            if is_f_lig_pair(prev, b) {
+                                table_ok = false;
+                            } else if adv[prev as usize][b as usize].is_nan() {
+                                by_key.entry(key).or_default().0.push((prev, b));
+                            }
+                        }
+                        prev = b;
+                        p += 1;
+                        continue;
+                    }
+                    if let Some(decoded) = decode_slot(bytes, &mut p) {
+                        if let Ok(cur) = decoded {
+                            if prev != NO_PREV as u8 && adv[prev as usize][cur as usize].is_nan() {
+                                by_key.entry(key).or_default().0.push((prev, cur));
+                            }
+                            prev = cur;
+                        }
+                        continue;
+                    }
+                    table_ok = false;
+                    p += 1;
+                    while p < len && bytes[p] != b' ' && bytes[p] != b'\n' {
+                        p += 1;
+                    }
+                    break;
                 }
+                if !table_ok && p > at {
+                    let word = &slice[at..p];
+                    if !words.contains_key(word) {
+                        by_key.entry(key).or_default().1.push(word);
+                    }
+                }
+                at = (p + 1).min(len);
             }
         }
 
-        let epoch = rune::text::font_epoch();
+        let SharedCache { ts, fonts, .. } = cache;
         let small_ty = self.ty.small();
-        CACHE.with_borrow_mut(|cache| {
-            let SharedCache { ts, fonts, .. } = cache;
-            let mut by_key: HashMap<FaceKey, (Vec<(u8, u8)>, Vec<&str>)> = HashMap::new();
-            for (i, block) in blocks.iter().enumerate() {
-                match block.kind {
-                    Kind::Heading(_) if i > 0 => collect(ts, fonts, &mut by_key, self.ty.family, epoch, self.ty.heading(), &block.text),
-                    Kind::Para | Kind::Quote => {
-                        let ty = if block.small { small_ty } else { self.ty };
-                        if block.marks.is_empty() {
-                            collect(ts, fonts, &mut by_key, ty.family, epoch, ty.body(), &block.text);
-                        } else {
-                            for (range, face) in faces(&block.text, &block.marks, 0) {
-                                collect(ts, fonts, &mut by_key, ty.family, epoch, ty.face(face), &block.text[range]);
-                            }
+        let mut by_key: FastMap<FaceKey, (Vec<(u8, u8)>, Vec<&str>)> = FastMap::default();
+        for (i, block) in blocks.iter().enumerate() {
+            match block.kind {
+                Kind::Heading(level) if i > 0 || level == 6 => {
+                    if block.marks.iter().any(|m| m.italic) {
+                        let italics: Vec<Mark> = block.marks.iter().filter(|m| m.italic).map(|m| Mark { bold: false, ..m.clone() }).collect();
+                        for (range, face) in faces(&block.text, &italics, 0) {
+                            let style = if face == Face::Italic { self.ty.heading().italic() } else { self.ty.heading() };
+                            collect(ts, fonts, &mut by_key, self.ty.family, epoch, style, &block.text[range]);
+                        }
+                    } else {
+                        collect(ts, fonts, &mut by_key, self.ty.family, epoch, self.ty.heading(), &block.text);
+                    }
+                }
+                Kind::Para | Kind::Quote => {
+                    let ty = if block.small { small_ty } else { self.ty };
+                    if block.marks.is_empty() {
+                        collect(ts, fonts, &mut by_key, ty.family, epoch, ty.body(), &block.text);
+                    } else {
+                        for (range, face) in faces(&block.text, &block.marks, 0) {
+                            collect(ts, fonts, &mut by_key, ty.family, epoch, ty.face(face), &block.text[range]);
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            for (key, (pairs, special)) in by_key {
-                if let Some(metrics) = fonts.get_mut(&key) {
-                    metrics.prewarm_pairs(ts, &pairs);
-                    metrics.prewarm_words(ts, &special);
-                }
+        }
+        for (key, (pairs, special)) in by_key {
+            if let Some(metrics) = fonts.get_mut(&key) {
+                metrics.prewarm_pairs(ts, &pairs);
+                metrics.prewarm_words(ts, &special);
             }
-        });
+        }
     }
 
-    fn lay(&mut self, blocks: &[Block], size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> Vec<Laid> {
-        self.prewarm_blocks(blocks);
-        let hangs = self.hangs(blocks);
+    fn lay(&mut self, chapter: usize, blocks: &[Block], size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> Vec<Laid> {
+        let mut out: Vec<Laid> = Vec::with_capacity(blocks.len());
+        let epoch = rune::text::font_epoch();
+        let ty = self.ty;
+        let small_ty = ty.small();
+        let body_style = ty.body();
+        let body_key = FaceKey::of(body_style, ty.family, epoch);
+        let title_style = ty.title();
+        let indented = self.indented;
+        let hyphenate = self.hyphenate;
+        let extra = self.space();
+        if self.measured_epoch != epoch {
+            for slot in &mut self.measured {
+                *slot = None;
+            }
+            self.measured_epoch = epoch;
+        }
+        let existing_measured = self.measured.get_mut(chapter).and_then(Option::take);
+        let building = existing_measured.is_none();
+        let mut new_words: Vec<WordRun> = if building { Vec::with_capacity(blocks.len() * 16) } else { Vec::new() };
+        let mut new_blocks: Vec<MeasuredBlock> = if building { Vec::with_capacity(blocks.len()) } else { Vec::new() };
+
         // "Chapter 12" over the chapter's name, in two headings, is one opening. "Notes" over
         // "Chapter 1" is not: there the second heading starts a part of the chapter.
         let joined = match blocks {
@@ -572,121 +1426,156 @@ impl Flow {
             _ => false,
         };
         // A title page or a dedication has its text in the middle, and its headings stay there.
-        let mut text = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
-        let middle = text.peek().is_some() && text.all(|block| block.align == Align::Center);
-        let mut out: Vec<Laid> = Vec::with_capacity(blocks.len());
-        for (i, block) in blocks.iter().enumerate() {
-            // A paragraph that follows another is indented; one that opens a chapter or a scene is not.
-            let after_text = out.last().is_some_and(|l| matches!(l.shape, Shape::Text { .. }));
-            let opens = out.iter().rposition(|l| l.height > 0.0).is_some_and(|last| matches!(out[last].shape, Shape::Opening { .. }));
-            let mut laid = match block.kind {
-                Kind::Heading(_) if i == 0 && joined => self.opening(&block.text, &blocks[1].text, &blocks[1]),
-                Kind::Heading(_) if i == 1 && joined => Laid::bare(Shape::Gap, 0.0),
-                Kind::Heading(1..=5) if i == 0 => {
-                    let (label, title) = label_of(&block.text);
-                    self.opening(label, title, block)
-                }
-                Kind::Heading(_) => self.text(block, Shape::Heading, 0.0, 0, hangs[i]),
-                // A rule under a heading is a part of the heading.
-                Kind::Break if i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) => Laid::bare(Shape::Gap, 0.0),
-                Kind::Break => Laid::bare(Shape::Gap, self.ty.line),
-                Kind::Image => {
-                    let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
-                    self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?))), block.wide, caption)
-                }
-                Kind::Quote => self.text(block, Shape::Text { quote: true }, 0.0, 0, hangs[i]),
-                Kind::Para => {
-                    // An entry under a part in a list of contents stands in as the entries after it do.
-                    let entry = i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) && linked(&blocks[i - 1]) && linked(block);
-                    let indent = if self.indented && (after_text || entry) && block.align == Align::Start && !block.spaced && !block.unindented { self.ty.indent() } else { 0.0 };
-                    // A novel opens a chapter in small capitals; a book of headed points does not.
-                    let novel = self.indented && block.marks.is_empty() && block.marker == 0 && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
-                    // A line of three words is not where the text starts.
-                    let caps = Some(opening_words(&block.text)).filter(|caps| opens && novel && *caps < block.text.len()).unwrap_or(0);
-                    self.text(block, Shape::Text { quote: false }, indent, caps, hangs[i])
-                }
-            };
-            if middle && matches!(block.kind, Kind::Heading(_)) {
-                laid.align = block.align;
-            }
-            out.push(laid);
-        }
-        // Where paragraphs follow each other with no space, a quotation with its source and a
-        // list still stand apart from the text before and after them. Small text has that
-        // space already. Where paragraphs have space after them, the last item of a list has
-        // none of its own.
-        let quoted = |i: usize| blocks[i].kind == Kind::Quote || (i > 0 && blocks[i].align == Align::End && blocks[i - 1].kind == Kind::Quote);
-        let apart = |i: usize| quoted(i) || hangs[i] > 0.0;
-        for i in 0..blocks.len().saturating_sub(1) {
-            let text = |laid: &Laid| matches!(laid.shape, Shape::Text { .. });
-            let ends = if self.indented { apart(i) != apart(i + 1) } else { hangs[i] > 0.0 && hangs[i + 1] == 0.0 && !blocks[i].paragraph };
-            if ends && text(&out[i]) && text(&out[i + 1]) && !out[i].small {
-                out[i].height += self.space();
-                out[i].air += self.space();
-            }
-        }
-        // Where the book sets space over a block, the block before it ends with that space.
-        for i in 1..blocks.len() {
-            let before = matches!(out[i - 1].shape, Shape::Text { .. } | Shape::Heading);
-            let short = self.space() - out[i - 1].air;
-            if blocks[i].spaced && before && matches!(out[i].shape, Shape::Text { .. }) && short > 0.0 {
-                out[i - 1].height += short;
-                out[i - 1].air += short;
-            }
-        }
-        out
-    }
+        let mut text_blocks = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
+        let middle = text_blocks.peek().is_some() && text_blocks.all(|block| block.align == Align::Center);
 
-    /// How far each block's lines stand in from the left: a list item's as far as its marker
-    /// asks, and those of a hanging indent as far as the book says. The items of one list
-    /// stand in as far as its widest marker asks, so that their text starts at one place.
-    fn hangs(&self, blocks: &[Block]) -> Vec<f32> {
-        let item = |block: &Block| block.marker > 0 && matches!(block.kind, Kind::Para | Kind::Quote);
-        let epoch = rune::text::font_epoch();
-        let mut hangs: Vec<f32> = CACHE.with_borrow_mut(|cache| {
-            let SharedCache { ts, fonts, .. } = cache;
-            blocks.iter().map(|block| {
-                let ty = if block.small { self.ty.small() } else { self.ty };
-                if !item(block) {
-                    return (block.hang * ty.size).min(ty.column / 3.0);
-                }
-                let metrics = fonts.entry(FaceKey::of(ty.body(), ty.family, epoch)).or_insert_with(|| FontMetrics::new(ts, ty.body()));
-                metrics.measure(ts, block.text[..block.marker].trim_end()) + ty.marker_gap()
-            }).collect()
-        });
-        let mut at = 0;
-        for list in blocks.chunk_by(|a, b| item(a) == item(b)) {
-            let hangs = &mut hangs[at..at + list.len()];
-            if item(&list[0]) {
-                hangs.fill(hangs.iter().copied().fold(0.0, f32::max));
+        // Single thread-local borrow for the entire chapter.
+        CACHE.with_borrow_mut(|cache| {
+            if building {
+                self.prewarm_blocks(blocks, cache, epoch);
             }
-            at += list.len();
+            let SharedCache { ts, fonts, hyphens, raw_cuts, cuts_buf } = cache;
+            fonts.entry(body_key).or_insert_with(|| FontMetrics::new(ts, body_style));
+            let hangs = compute_hangs(blocks, ty, small_ty, epoch, ts, fonts);
+
+            for (i, block) in blocks.iter().enumerate() {
+                let after_text = out.last().is_some_and(|l| matches!(l.shape, Shape::Text { .. }));
+                let opens = out.iter().rposition(|l| l.height > 0.0).is_some_and(|last| matches!(out[last].shape, Shape::Opening { .. }));
+                let cached_block = existing_measured.as_ref().and_then(|m| m.blocks.get(i).copied());
+                let mut laid = match block.kind {
+                    Kind::Heading(_) if i == 0 && joined => {
+                        lay_opening_cached(&block.text, &blocks[1].text, &blocks[1], title_style, ty.column, ty.line, ts, cached_block, building.then_some(&mut new_blocks))
+                    }
+                    Kind::Heading(_) if i == 1 && joined => {
+                        if building {
+                            new_blocks.push(MeasuredBlock::Other);
+                        }
+                        Laid::bare(Shape::Gap, 0.0)
+                    }
+                    Kind::Heading(1..=5) if i == 0 => {
+                        let (label, title) = label_of(&block.text);
+                        lay_opening_cached(label, title, block, title_style, ty.column, ty.line, ts, cached_block, building.then_some(&mut new_blocks))
+                    }
+                    Kind::Heading(_) => {
+                        lay_text_block(
+                            block,
+                            Shape::Heading,
+                            0.0,
+                            0,
+                            hangs[i],
+                            ty,
+                            small_ty,
+                            epoch,
+                            indented,
+                            false,
+                            extra,
+                            existing_measured.as_ref(),
+                            cached_block,
+                            building,
+                            &mut new_words,
+                            &mut new_blocks,
+                            fonts,
+                            ts,
+                            hyphens,
+                            raw_cuts,
+                            cuts_buf,
+                        )
+                    }
+                    // A rule under a heading is a part of the heading.
+                    Kind::Break if i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) => {
+                        if building {
+                            new_blocks.push(MeasuredBlock::Other);
+                        }
+                        Laid::bare(Shape::Gap, 0.0)
+                    }
+                    Kind::Break => {
+                        if building {
+                            new_blocks.push(MeasuredBlock::Other);
+                        }
+                        Laid::bare(Shape::Gap, ty.line)
+                    }
+                    Kind::Image => {
+                        if building {
+                            new_blocks.push(MeasuredBlock::Other);
+                        }
+                        let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
+                        self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?))), block.wide, caption)
+                    }
+                    Kind::Quote => {
+                        lay_text_block(
+                            block,
+                            Shape::Text { quote: true },
+                            0.0,
+                            0,
+                            hangs[i],
+                            ty,
+                            small_ty,
+                            epoch,
+                            indented,
+                            hyphenate,
+                            extra,
+                            existing_measured.as_ref(),
+                            cached_block,
+                            building,
+                            &mut new_words,
+                            &mut new_blocks,
+                            fonts,
+                            ts,
+                            hyphens,
+                            raw_cuts,
+                            cuts_buf,
+                        )
+                    }
+                    Kind::Para => {
+                        // An entry under a part in a list of contents stands in as the entries after it do.
+                        let entry = i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) && linked(&blocks[i - 1]) && linked(block);
+                        let indent = if indented && (after_text || entry) && block.align == Align::Start && !block.spaced && !block.unindented { ty.indent() } else { 0.0 };
+                        // A novel opens a chapter in small capitals; a book of headed points does not.
+                        let novel = indented && block.marks.is_empty() && block.marker == 0 && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
+                        // A line of three words is not where the text starts.
+                        let caps = if opens && novel { Some(opening_words(&block.text)).filter(|c| *c < block.text.len()).unwrap_or(0) } else { 0 };
+                        lay_text_block(
+                            block,
+                            Shape::Text { quote: false },
+                            indent,
+                            caps,
+                            hangs[i],
+                            ty,
+                            small_ty,
+                            epoch,
+                            indented,
+                            hyphenate,
+                            extra,
+                            existing_measured.as_ref(),
+                            cached_block,
+                            building,
+                            &mut new_words,
+                            &mut new_blocks,
+                            fonts,
+                            ts,
+                            hyphens,
+                            raw_cuts,
+                            cuts_buf,
+                        )
+                    }
+                };
+                if middle && matches!(block.kind, Kind::Heading(_)) {
+                    laid.align = block.align;
+                }
+                out.push(laid);
+            }
+        });
+        if let Some(slot) = self.measured.get_mut(chapter) {
+            *slot = existing_measured.or_else(|| Some(MeasuredChapter { words: new_words, blocks: new_blocks }));
         }
-        hangs
+        apply_spacing(blocks, &mut out, indented, extra);
+        out
     }
 
     /// The space that sets one block apart from the next. Pages keep every block on the grid
     /// of lines. A scroll has no grid to keep, and a smaller space reads better there.
     fn space(&self) -> f32 {
         if self.ty.page > 0.0 { self.ty.line } else { (self.ty.line * 0.6).round() }
-    }
-
-    /// The head of a chapter. The title is the end of the text of `from`, and keeps the lines,
-    /// the italics and the hanging indent that the book gives it. A label with no title is as
-    /// tall as the label, so that the title in the next block stands under it.
-    fn opening(&mut self, label: &str, title: &str, from: &Block) -> Laid {
-        let (style, column) = (self.ty.title(), self.ty.column);
-        let hang = (from.hang * style.size).min(column / 3.0);
-        let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
-        let height = if title.is_empty() {
-            label_height
-        } else {
-            let title_height = CACHE.with_borrow_mut(|cache| cache.ts.layout_rich(title, &[], style, 1.0, Some(column - hang)).height());
-            ((label_height + title_height + TITLE_FOOT) / self.ty.line).ceil() * self.ty.line
-        };
-        let start = from.text.len().saturating_sub(title.len());
-        let italic = from.marks.iter().filter(|mark| mark.italic && mark.range.end > start).map(|mark| mark.range.start.max(start) - start..mark.range.end - start).collect();
-        Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
     }
 
     /// A picture with a line of air over it, and one under it unless its caption follows. A
@@ -699,93 +1588,468 @@ impl Flow {
         let spans = wide || width >= ty.column * 0.5;
         let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
         // Stretched past twice its size a picture goes soft.
-        let scale = widest.min((ty.tallest - air) / height).min(2.0);
+        let scale = widest.min((ty.tallest - air).max(1.0) / height).clamp(0.0, 2.0);
         let (width, height) = ((width * scale).round(), (height * scale).round());
         Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + air)
     }
+}
 
-    /// `hang` is how far the lines stand in from the left. A list item's marker stands in that
-    /// room, and so does the start of the first line of a hanging indent.
-    fn text(&mut self, block: &Block, shape: Shape, indent: f32, caps: usize, hang: f32) -> Laid {
-        let heading = shape == Shape::Heading;
-        let small = block.small && !heading;
-        let grid = self.ty.line;
-        let ty = if small { self.ty.small() } else { self.ty };
-        let width = ty.column - hang - if shape == (Shape::Text { quote: true }) { 2.0 * ty.indent() } else { 0.0 };
-        let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
-        let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
-        // A heading is in one weight, and keeps the italics of a title in it.
-        let italics: Vec<Mark> = block.marks.iter().filter(|mark| mark.italic && heading).map(|mark| Mark { bold: false, ..mark.clone() }).collect();
-        let faces = faces(&block.text, if heading { &italics } else { &block.marks }, caps);
-        let face = |face: Face| match (heading, face) {
+fn link_target(link: &crate::book::html::Link) -> Option<String> {
+    match link.to {
+        Some((chapter, block)) => Some(format!("to:{chapter}:{block}")),
+        None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => Some(format!("web:{}", link.href)),
+        None => None,
+    }
+}
+
+/// How far each block's lines stand in from the left: a list item's as far as its marker
+/// asks, and those of a hanging indent as far as the book says. The items of one list
+/// stand in as far as its widest marker asks, so that their text starts at one place.
+fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mut TextSystem, fonts: &mut FastMap<FaceKey, FontMetrics>) -> Vec<f32> {
+    let item = |block: &Block| block.marker > 0 && matches!(block.kind, Kind::Para | Kind::Quote);
+    let mut hangs: Vec<f32> = blocks
+        .iter()
+        .map(|block| {
+            let bty = if block.small { small_ty } else { ty };
+            if !item(block) {
+                return (block.hang * bty.size).min(bty.column / 3.0);
+            }
+            let metrics = fonts.entry(FaceKey::of(bty.body(), bty.family, epoch)).or_insert_with(|| FontMetrics::new(ts, bty.body()));
+            metrics.measure(ts, block.text[..block.marker].trim_end()) + bty.marker_gap()
+        })
+        .collect();
+    let mut at = 0;
+    for list in blocks.chunk_by(|a, b| item(a) == item(b)) {
+        let slice = &mut hangs[at..at + list.len()];
+        if item(&list[0]) {
+            slice.fill(slice.iter().copied().fold(0.0, f32::max));
+        }
+        at += list.len();
+    }
+    hangs
+}
+
+/// Adds vertical separation around quotations, lists, and blocks with explicit top spacing.
+fn apply_spacing(blocks: &[Block], out: &mut [Laid], indented: bool, space: f32) {
+    // Where paragraphs follow each other with no space, a quotation with its source and a
+    // list still stand apart from the text before and after them. Small text has that
+    // space already. Where paragraphs have space after them, the last item of a list has
+    // none of its own.
+    let quoted = |i: usize| blocks[i].kind == Kind::Quote || (i > 0 && blocks[i].align == Align::End && blocks[i - 1].kind == Kind::Quote);
+    let apart = |i: usize, laid: &[Laid]| quoted(i) || laid[i].hang > 0.0;
+    let is_text = |laid: &Laid| matches!(laid.shape, Shape::Text { .. });
+    for i in 0..blocks.len().saturating_sub(1) {
+        let ends = if indented { apart(i, out) != apart(i + 1, out) } else { out[i].hang > 0.0 && out[i + 1].hang == 0.0 && !blocks[i].paragraph };
+        if ends && is_text(&out[i]) && is_text(&out[i + 1]) && !out[i].small {
+            out[i].height += space;
+            out[i].air += space;
+        }
+    }
+    // Where the book sets space over a block, the block before it ends with that space.
+    for i in 1..blocks.len() {
+        let before = matches!(out[i - 1].shape, Shape::Text { .. } | Shape::Heading);
+        let short = space - out[i - 1].air;
+        if blocks[i].spaced && before && is_text(&out[i]) && short > 0.0 {
+            out[i - 1].height += short;
+            out[i - 1].air += short;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lay_text_block(
+    block: &Block,
+    shape: Shape,
+    indent: f32,
+    caps: usize,
+    hang: f32,
+    ty: Type,
+    small_ty: Type,
+    epoch: u64,
+    indented: bool,
+    do_hyphenate: bool,
+    extra: f32,
+    existing_measured: Option<&MeasuredChapter>,
+    cached_block: Option<MeasuredBlock>,
+    building: bool,
+    new_words: &mut Vec<WordRun>,
+    new_blocks: &mut Vec<MeasuredBlock>,
+    fonts: &mut FastMap<FaceKey, FontMetrics>,
+    ts: &mut TextSystem,
+    hyphens: &mut FastMap<Box<str>, SmallBreaks>,
+    raw_cuts: &mut Vec<usize>,
+    cuts_buf: &mut Vec<(usize, bool)>,
+) -> Laid {
+    let heading = shape == Shape::Heading;
+    let small = block.small && !heading;
+    let bty = if small { small_ty } else { ty };
+    let quote = shape == Shape::Text { quote: true };
+    let width = bty.column - hang - if quote { 2.0 * bty.indent() } else { 0.0 };
+    let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
+    let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
+    let base_style = if heading { ty.heading() } else { bty.body() };
+    let base_key = FaceKey::of(base_style, bty.family, epoch);
+    let has_marks = if heading { block.marks.iter().any(|m| m.italic) } else { !block.marks.is_empty() };
+
+    let lines = match (existing_measured, cached_block) {
+        (Some(m), Some(MeasuredBlock::Single { start, end, key })) => {
+            let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, key.style(bty.line)));
+            break_from_words(&block.text, &m.words[start as usize..end as usize], width - 1.0, indent, skip, do_hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf)
+        }
+        (Some(m), Some(MeasuredBlock::Multi { start, end, key })) => {
+            break_multi_from_words(block, heading, caps, &m.words[start as usize..end as usize], width - 1.0, indent, skip, do_hyphenate, bty, epoch, key, fonts, ts, hyphens, raw_cuts, cuts_buf)
+        }
+        _ if !has_marks && caps == 0 => {
+            let metrics = fonts.entry(base_key).or_insert_with(|| FontMetrics::new(ts, base_style));
+            let ws = new_words.len() as u32;
+            let lines = break_single_face(&block.text, width - 1.0, indent, skip, do_hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf, new_words);
+            if building {
+                new_blocks.push(MeasuredBlock::Single { start: ws, end: new_words.len() as u32, key: base_key });
+            }
+            lines
+        }
+        _ => {
+            let italics: Vec<Mark> = if heading {
+                block.marks.iter().filter(|mark| mark.italic).map(|mark| Mark { bold: false, ..mark.clone() }).collect()
+            } else {
+                Vec::new()
+            };
+            let block_faces = faces(&block.text, if heading { &italics } else { &block.marks }, caps);
+            let face_style = |face: Face| match (heading, face) {
+                (true, Face::Italic) => ty.heading().italic(),
+                (true, _) => ty.heading(),
+                (false, face) => bty.face(face),
+            };
+            if block_faces.len() == 1 && block_faces[0].1 != Face::Caps {
+                let style = face_style(block_faces[0].1);
+                let key = FaceKey::of(style, bty.family, epoch);
+                let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
+                let ws = new_words.len() as u32;
+                let lines = break_single_face(&block.text, width - 1.0, indent, skip, do_hyphenate, metrics, ts, hyphens, raw_cuts, cuts_buf, new_words);
+                if building {
+                    new_blocks.push(MeasuredBlock::Single { start: ws, end: new_words.len() as u32, key });
+                }
+                lines
+            } else {
+                let uniform_spaces = all_spaces_regular(&block.text, skip, &block_faces);
+                let ws = new_words.len() as u32;
+                if uniform_spaces && building {
+                    measure_multi_words(&block.text, skip, heading, &block_faces, bty, epoch, fonts, ts, new_words);
+                    new_blocks.push(MeasuredBlock::Multi { start: ws, end: new_words.len() as u32, key: base_key });
+                    break_multi_from_words(block, heading, caps, &new_words[ws as usize..], width - 1.0, indent, skip, do_hyphenate, bty, epoch, base_key, fonts, ts, hyphens, raw_cuts, cuts_buf)
+                } else {
+                    if building {
+                        new_blocks.push(MeasuredBlock::Other);
+                    }
+                    let mut split = |word: &str, out: &mut Vec<usize>| {
+                        if do_hyphenate {
+                            hyphenate_cached(hyphens, word, out);
+                        }
+                    };
+                    let mut measure = |piece: &str, face: Face| -> f32 {
+                        let style = face_style(face);
+                        let key = FaceKey::of(style, bty.family, epoch);
+                        let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
+                        if face == Face::Caps {
+                            let upper = piece.to_uppercase();
+                            metrics.measure(ts, &upper)
+                        } else {
+                            metrics.measure(ts, piece)
+                        }
+                    };
+                    let mut breaker = Breaker { width: width - 1.0, indent, skip, measure: &mut measure, hyphenate: &mut split };
+                    breaker.lines(&block.text, &block_faces).into_iter().map(|l| LineSpan::new(l.range.start, l.range.end, l.hyphen)).collect()
+                }
+            }
+        }
+    };
+    let apart = if !indented && block.paragraph && !heading { extra } else { 0.0 };
+    let inked = lines.len() as f32 * bty.line;
+    let height = if small { (inked / ty.line).ceil() * ty.line + ty.line } else { inked + if heading { ty.line } else { apart } };
+    let air = if heading { 0.0 } else { height - inked };
+    let marker = if skip > 0 { block.text[..skip].trim_end().to_string() } else { String::new() };
+    let marker_link = if skip > 0 && !block.links.is_empty() {
+        block.links.iter().find(|link| link.range.start < skip).and_then(link_target)
+    } else {
+        None
+    };
+    Laid {
+        shape,
+        lines,
+        caps: caps as u32,
+        indent,
+        marker,
+        marker_link,
+        hang,
+        height,
+        air,
+        align: if heading { Align::Start } else { block.align },
+        small,
+        composed: OnceCell::new(),
+    }
+}
+
+/// The head of a chapter. The title is the end of the text of `from`, and keeps the lines,
+/// the italics and the hanging indent that the book gives it. A label with no title is as
+/// tall as the label, so that the title in the next block stands under it.
+#[allow(clippy::too_many_arguments)]
+fn lay_opening_cached(
+    label: &str,
+    title: &str,
+    from: &Block,
+    style: TextStyle,
+    column: f32,
+    line: f32,
+    ts: &mut TextSystem,
+    cached: Option<MeasuredBlock>,
+    out_blocks: Option<&mut Vec<MeasuredBlock>>,
+) -> Laid {
+    let hang = (from.hang * style.size).min(column / 3.0);
+    let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
+    let height = if title.is_empty() {
+        if let Some(blocks) = out_blocks {
+            blocks.push(MeasuredBlock::Other);
+        }
+        label_height
+    } else {
+        let avail = column - hang;
+        let title_height = match cached {
+            Some(MeasuredBlock::Opening { one_line_width, one_line_height }) if one_line_width <= avail - 1.0 => one_line_height,
+            _ => {
+                let layout = ts.layout_rich(title, &[], style, 1.0, Some(avail));
+                let h = layout.height();
+                if let Some(blocks) = out_blocks {
+                    // If it fits on one line, remember its measured width so wider/same columns skip layout_rich.
+                    if !title.contains('\n') && h <= style.line_height + 0.5 {
+                        let w = ts.measure(title, style, 1.0).0;
+                        blocks.push(MeasuredBlock::Opening { one_line_width: w, one_line_height: h });
+                    } else {
+                        blocks.push(MeasuredBlock::Other);
+                    }
+                }
+                h
+            }
+        };
+        ((label_height + title_height + TITLE_FOOT) / line).ceil() * line
+    };
+    let start = from.text.len().saturating_sub(title.len());
+    let italic = from
+        .marks
+        .iter()
+        .filter(|mark| mark.italic && mark.range.end > start)
+        .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
+        .collect();
+    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
+}
+
+/// True when every ASCII space after `skip` in `text` belongs to `Face::Regular`, so `space_w` is uniform.
+fn all_spaces_regular(text: &str, skip: usize, block_faces: &[(Range<usize>, Face)]) -> bool {
+    let bytes = text.as_bytes();
+    for (range, face) in block_faces {
+        if *face != Face::Regular {
+            let start = range.start.max(skip);
+            if start < range.end && bytes[start..range.end].contains(&b' ') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_span(text: &str, range: Range<usize>, heading: bool, block_faces: &[(Range<usize>, Face)], cursor: &mut usize, ty: Type, epoch: u64, fonts: &mut FastMap<FaceKey, FontMetrics>, ts: &mut TextSystem) -> f32 {
+    while *cursor < block_faces.len() && block_faces[*cursor].0.end <= range.start {
+        *cursor += 1;
+    }
+    let mut total = 0.0f32;
+    let mut i = *cursor;
+    while i < block_faces.len() && block_faces[i].0.start < range.end {
+        let (r, face) = &block_faces[i];
+        let part = &text[r.start.max(range.start)..r.end.min(range.end)];
+        let style = match (heading, *face) {
             (true, Face::Italic) => ty.heading().italic(),
             (true, _) => ty.heading(),
-            (false, face) => ty.face(face),
+            (false, f) => ty.face(f),
         };
-        let epoch = rune::text::font_epoch();
-        let do_hyphenate = self.hyphenate && !heading;
-        let lines = CACHE.with_borrow_mut(|cache| {
-            let SharedCache { ts, fonts, hyphens } = cache;
-            let mut split = |word: &str, out: &mut Vec<usize>| {
-                if !do_hyphenate {
-                    return;
-                }
-                if let Some(cached) = hyphens.get(word) {
-                    out.extend_from_slice(cached);
-                    return;
-                }
-                let breaks = dictionary().map(|d| d.hyphenate(word).breaks).unwrap_or_default();
-                out.extend_from_slice(&breaks);
-                hyphens.insert(word.to_string(), breaks);
-            };
-            if faces.len() == 1 && faces[0].1 != Face::Caps {
-                let style = face(faces[0].1);
-                let key = FaceKey::of(style, ty.family, epoch);
-                let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
-                let mut measure = |piece: &str, _: Face| -> f32 { metrics.measure(ts, piece) };
-                let mut breaker = Breaker { width: width - 1.0, indent, skip, measure: &mut measure, hyphenate: &mut split };
-                return breaker.lines(&block.text, &faces);
-            }
-            let mut measure = |piece: &str, of: Face| -> f32 {
-                let style = face(of);
-                let key = FaceKey::of(style, ty.family, epoch);
-                let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
-                if of == Face::Caps {
-                    let upper = piece.to_uppercase();
-                    metrics.measure(ts, &upper)
-                } else {
-                    metrics.measure(ts, piece)
-                }
-            };
-            // Rune fits a line to the column a hair differently, so leave it a point to spare.
-            let mut breaker = Breaker { width: width - 1.0, indent, skip, measure: &mut measure, hyphenate: &mut split };
-            breaker.lines(&block.text, &faces)
-        });
-        let mut laid = compose(&block.text, &lines, caps);
-        laid.spans = faces.iter().filter(|(_, face)| *face != Face::Regular).map(|(range, face)| (laid.display_at(range.start)..laid.display_at(range.end), *face)).filter(|(range, _)| !range.is_empty()).collect();
-        laid.marker = block.text[..skip].trim_end().to_string();
-        laid.hang = hang;
-        let links: Vec<(Range<usize>, String)> = block.links.iter().filter_map(|link| {
-            let target = match link.to {
-                Some((chapter, block)) => format!("to:{chapter}:{block}"),
-                None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => format!("web:{}", link.href),
-                None => return None,
-            };
-            Some((link.range.clone(), target))
-        }).collect();
-        laid.marker_link = links.iter().find(|(range, _)| range.start < skip).map(|(_, target)| target.clone());
-        laid.links = links.into_iter().map(|(range, target)| (laid.display_at(range.start)..laid.display_at(range.end), target)).filter(|(range, _)| !range.is_empty()).collect();
-        laid.indent = indent;
-        laid.align = if heading { Align::Start } else { block.align };
-        laid.small = small;
-        let apart = if !self.indented && block.paragraph && !heading { self.space() } else { 0.0 };
-        // A caption's lines are tighter than the text's, so it ends on the text's grid with a line of air.
-        let inked = lines.len() as f32 * ty.line;
-        laid.height = if small { (inked / grid).ceil() * grid + grid } else { inked + if heading { ty.line } else { apart } };
-        laid.air = if heading { 0.0 } else { laid.height - inked };
-        laid.shape = shape;
-        laid
+        let key = FaceKey::of(style, ty.family, epoch);
+        let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
+        total += if *face == Face::Caps {
+            let upper = part.to_uppercase();
+            metrics.measure(ts, &upper)
+        } else {
+            metrics.measure(ts, part)
+        };
+        i += 1;
     }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_multi_words(text: &str, skip: usize, heading: bool, block_faces: &[(Range<usize>, Face)], ty: Type, epoch: u64, fonts: &mut FastMap<FaceKey, FontMetrics>, ts: &mut TextSystem, out: &mut Vec<WordRun>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut at = skip.min(len);
+    let mut cursor = 0usize;
+    while at < len {
+        let mut stop = at;
+        while stop < len && bytes[stop] != b' ' && bytes[stop] != b'\n' {
+            stop += 1;
+        }
+        let hard = stop < len && bytes[stop] == b'\n';
+        let w = measure_span(text, at..stop, heading, block_faces, &mut cursor, ty, epoch, fonts, ts);
+        let dash = has_break_dash(&text[at..stop]);
+        out.push(WordRun::new(at, stop, hard, dash, w));
+        at = (stop + 1).min(len);
+    }
+}
+
+/// Breaks a multi-face paragraph from cached word widths, touching `faces()` only on the rare
+/// overflowing word that actually needs mid-word hyphenation or dash splitting.
+#[allow(clippy::too_many_arguments)]
+fn break_multi_from_words(
+    block: &Block,
+    heading: bool,
+    caps: usize,
+    words: &[WordRun],
+    width: f32,
+    indent: f32,
+    skip: usize,
+    do_hyphenate: bool,
+    ty: Type,
+    epoch: u64,
+    body_key: FaceKey,
+    fonts: &mut FastMap<FaceKey, FontMetrics>,
+    ts: &mut TextSystem,
+    hyphens: &mut FastMap<Box<str>, SmallBreaks>,
+    raw_cuts: &mut Vec<usize>,
+    cuts_buf: &mut Vec<(usize, bool)>,
+) -> Vec<LineSpan> {
+    let text = &block.text;
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let skip = skip.min(len);
+    let mut lines = Vec::with_capacity((len / 64).max(1));
+    let (space_w, hyphen_w, min_hyphen_room) = {
+        let m = fonts.entry(body_key).or_insert_with(|| FontMetrics::new(ts, body_key.style(ty.line)));
+        (m.space, m.hyphen, m.min_hyphen_room)
+    };
+    let mut block_faces: Option<Vec<(Range<usize>, Face)>> = None;
+    let make_faces = || {
+        if heading {
+            let italics: Vec<Mark> = block.marks.iter().filter(|m| m.italic).map(|m| Mark { bold: false, ..m.clone() }).collect();
+            faces(text, &italics, 0)
+        } else {
+            faces(text, &block.marks, caps)
+        }
+    };
+    let mut start = skip;
+    let mut used = 0.0f32;
+    let mut end = skip;
+
+    for &w in words {
+        let mut word_start = w.start();
+        let stop = w.end();
+        let mut word_width = w.width;
+        let mut word_dash = w.has_dash();
+        let limit = width - if lines.is_empty() { indent } else { 0.0 };
+        let gap = if end > start { space_w } else { 0.0 };
+        if used + gap + word_width <= limit {
+            used += gap + word_width;
+            end = stop;
+        } else {
+            loop {
+                let limit = width - if lines.is_empty() { indent } else { 0.0 };
+                let gap = if end > start { space_w } else { 0.0 };
+                if used + gap + word_width <= limit {
+                    used += gap + word_width;
+                    end = stop;
+                    break;
+                }
+                let room = limit - used - gap;
+                let can_split = end == start || (do_hyphenate && room >= min_hyphen_room) || (word_dash && room > 0.0);
+                let split = if can_split {
+                    let word_str = &text[word_start..stop];
+                    let mut split_fn = |word: &str, out: &mut Vec<usize>| {
+                        if do_hyphenate {
+                            hyphenate_cached(hyphens, word, out);
+                        }
+                    };
+                    cuts_into(word_str, &mut split_fn, raw_cuts, cuts_buf);
+                    if end == start && cuts_buf.is_empty() {
+                        used += gap + word_width;
+                        end = stop;
+                        break;
+                    }
+                    let bf = block_faces.get_or_insert_with(make_faces);
+                    let mut picked = None;
+                    for &(rel, hyphen) in cuts_buf.iter().rev() {
+                        let cut = word_start + rel;
+                        let extra = if hyphen { hyphen_w } else { 0.0 };
+                        let mut c = 0usize;
+                        if measure_span(text, word_start..cut, heading, bf, &mut c, ty, epoch, fonts, ts) + extra <= room {
+                            picked = Some((cut, hyphen));
+                            break;
+                        }
+                    }
+                    picked
+                } else {
+                    None
+                };
+                match split {
+                    Some((cut, hyphen)) => {
+                        lines.push(LineSpan::new(start, cut, hyphen));
+                        word_start = cut;
+                        start = cut;
+                        (used, end) = (0.0, start);
+                        let bf = block_faces.get_or_insert_with(make_faces);
+                        let mut c = 0usize;
+                        word_width = measure_span(text, word_start..stop, heading, bf, &mut c, ty, epoch, fonts, ts);
+                        word_dash = has_break_dash(&text[word_start..stop]);
+                    }
+                    None if end == start => {
+                        used += gap + word_width;
+                        end = stop;
+                        break;
+                    }
+                    None => {
+                        lines.push(LineSpan::new(start, end, false));
+                        start = word_start;
+                        if word_width <= width {
+                            used = word_width;
+                            end = stop;
+                            break;
+                        }
+                        (used, end) = (0.0, start);
+                    }
+                }
+            }
+        }
+        if w.hard() {
+            lines.push(LineSpan::new(start, end, false));
+            start = (stop + 1).min(len);
+            (used, end) = (0.0, start);
+        }
+    }
+    if end > start || lines.is_empty() {
+        lines.push(LineSpan::new(start, end.max(start), false));
+    }
+    lines
+}
+
+fn stack_blocks(blocks: &[Laid], page: f32) -> (Vec<f32>, f32) {
+    let mut tops = Vec::with_capacity(blocks.len());
+    let mut height: f32 = 0.0;
+    for laid in blocks {
+        // A page can cut a paragraph between two lines, but not a picture or a title.
+        let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Opening { .. });
+        let used = if page > 0.0 { height % page } else { 0.0 };
+        if whole && used > 0.5 && used + laid.height > page + 0.5 {
+            height += page - used;
+        }
+        tops.push(height);
+        height += laid.height;
+    }
+    (tops, height)
 }
 
 /// The chapter is one line that numbers a part of the book, and the next chapter opens with
@@ -812,7 +2076,7 @@ fn opening_words(text: &str) -> usize {
 pub const JOINER: char = '\u{2060}';
 
 /// Writes the lines out as one string that wraps only where they end.
-fn compose(text: &str, lines: &[Line], caps: usize) -> Laid {
+fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
     let mut display = String::with_capacity(text.len() + text.len() / 5 + lines.len() * 2);
     let mut anchors = Vec::with_capacity(text.len() / 6 + 2);
     anchors.push((0, 0));
@@ -823,31 +2087,53 @@ fn compose(text: &str, lines: &[Line], caps: usize) -> Laid {
             anchors.push((source, shown));
         }
     };
-    for (i, line) in lines.iter().enumerate() {
-        note(line.range.start, display.len());
-        let slice = &text[line.range.clone()];
-        if line.range.start >= caps && slice.is_ascii() {
-            // Fast path: bulk-copy runs between spaces, hyphens, and slashes.
+    for (i, &line) in lines.iter().enumerate() {
+        let lstart = line.start();
+        let lend = line.end();
+        note(lstart, display.len());
+        let slice = &text[lstart..lend];
+        if lstart >= caps {
             let bytes = slice.as_bytes();
             let len = bytes.len();
             let mut run_start = 0usize;
-            for (at, &b) in bytes.iter().enumerate() {
-                match b {
-                    b' ' => {
+            let mut at = 0usize;
+            while at < len {
+                let b = bytes[at];
+                if b == b' ' {
+                    if at > run_start {
+                        display.push_str(&slice[run_start..at]);
+                    }
+                    display.push('\u{a0}');
+                    at += 1;
+                    note(lstart + at, display.len());
+                    run_start = at;
+                } else if (b == b'-' || b == b'/') && at > 0 && at + 1 < len {
+                    display.push_str(&slice[run_start..=at]);
+                    display.push(JOINER);
+                    at += 1;
+                    note(lstart + at, display.len());
+                    run_start = at;
+                } else if b == 0xE2 && at + 2 < len && bytes[at + 1] == 0x80 && matches!(bytes[at + 2], 0x90 | 0x93 | 0x94) {
+                    let inside = at > 0 && at + 3 < len;
+                    if inside {
+                        let dash = matches!(bytes[at + 2], 0x93 | 0x94);
                         if at > run_start {
                             display.push_str(&slice[run_start..at]);
                         }
-                        display.push('\u{a0}');
-                        note(line.range.start + at + 1, display.len());
-                        run_start = at + 1;
-                    }
-                    b'-' | b'/' if at > 0 && at + 1 < len => {
-                        display.push_str(&slice[run_start..=at]);
+                        if dash {
+                            display.push(JOINER);
+                            note(lstart + at, display.len());
+                        }
+                        display.push_str(&slice[at..at + 3]);
                         display.push(JOINER);
-                        note(line.range.start + at + 1, display.len());
-                        run_start = at + 1;
+                        at += 3;
+                        note(lstart + at, display.len());
+                        run_start = at;
+                    } else {
+                        at += 3;
                     }
-                    _ => {}
+                } else {
+                    at += 1;
                 }
             }
             if run_start < len {
@@ -855,31 +2141,39 @@ fn compose(text: &str, lines: &[Line], caps: usize) -> Laid {
             }
         } else {
             for (at, c) in slice.char_indices() {
-                let source = line.range.start + at;
+                let source = lstart + at;
+                let next_source = source + c.len_utf8();
                 let dash = matches!(c, '\u{2013}' | '\u{2014}');
-                let inside = at > 0 && source + c.len_utf8() < line.range.end;
-                // Rune may wrap before a dash and after a dash, a hyphen or a slash. Inside a line
-                // a word joiner forbids it, so the line cannot end sooner than it was laid to.
+                let inside = at > 0 && next_source < lend;
                 if dash && inside {
                     display.push(JOINER);
+                    note(source, display.len());
                 }
+                let start_shown = display.len();
                 match c {
                     ' ' => display.push('\u{a0}'),
                     c if source < caps => display.extend(c.to_uppercase()),
                     c => display.push(c),
                 }
+                if source < caps {
+                    let mut inner = display[start_shown..].char_indices();
+                    inner.next();
+                    for (rel, _) in inner {
+                        note(next_source, start_shown + rel);
+                    }
+                }
                 if (dash || matches!(c, '-' | '\u{2010}' | '/')) && inside {
                     display.push(JOINER);
                 }
-                note(source + c.len_utf8(), display.len());
+                note(next_source, display.len());
             }
         }
-        if line.hyphen {
+        if line.hyphen() {
             hyphens.push(display.len()..display.len() + 1);
             display.push('-');
         }
-        if let Some(next) = lines.get(i + 1) {
-            let between = &text[line.range.end..next.range.start];
+        if let Some(&next) = lines.get(i + 1) {
+            let between = &text[lend..next.start()];
             if between.contains('\n') {
                 display.push('\n');
             } else if !between.is_empty() {
@@ -887,7 +2181,15 @@ fn compose(text: &str, lines: &[Line], caps: usize) -> Laid {
             }
         }
     }
-    Laid { display, hyphens, anchors, lines: lines.iter().map(|l| l.range.start).collect(), ..Laid::bare(Shape::Gap, 0.0) }
+    Composed { display, spans: Vec::new(), hyphens, anchors, links: Vec::new() }
+}
+
+#[cfg(test)]
+fn compose(text: &str, lines: &[Line], caps: usize) -> (Laid, Composed) {
+    let spans: Vec<LineSpan> = lines.iter().map(|l| LineSpan::new(l.range.start, l.range.end, l.hyphen)).collect();
+    let composed = compose_spans(text, &spans, caps);
+    let laid = Laid { lines: spans, caps: caps as u32, ..Laid::bare(Shape::Gap, 0.0) };
+    (laid, composed)
 }
 
 #[cfg(test)]
@@ -898,35 +2200,61 @@ mod tests {
     fn display_offsets_map_back_to_the_book() {
         let text = "like silent sentinels all";
         let lines = [Line { range: 0..15, hyphen: true }, Line { range: 15..25, hyphen: false }];
-        let laid = compose(text, &lines, 4);
-        assert_eq!(laid.display, "LIKE\u{a0}silent\u{a0}sen-tinels\u{a0}all");
-        assert_eq!(laid.hyphens, [17..18]);
-        assert_eq!(laid.lines, [0, 15]);
-        // "silent" starts after one no-break space, which is a byte longer than a space.
-        assert_eq!(laid.display_at(5), 6);
-        assert_eq!(laid.source_at(6), 5);
-        // "tinels" follows the added hyphen.
-        assert_eq!(laid.display_at(15), 18);
-        assert_eq!(laid.source_at(18), 15);
-        assert_eq!(laid.source_at(17), 15);
-        assert_eq!(laid.display_at(text.len()), laid.display.len());
+        let (laid, comp) = compose(text, &lines, 4);
+        assert_eq!(comp.display, "LIKE\u{a0}silent\u{a0}sen-tinels\u{a0}all");
+        assert_eq!(comp.hyphens, [17..18]);
+        assert_eq!(laid.lines.iter().map(|l| l.start()).collect::<Vec<_>>(), [0, 15]);
+        assert_eq!(comp.display_at(5), 6);
+        assert_eq!(comp.source_at(6), 5);
+        assert_eq!(comp.display_at(15), 18);
+        assert_eq!(comp.source_at(18), 15);
+        assert_eq!(comp.source_at(17), 15);
+        assert_eq!(comp.display_at(text.len()), comp.display.len());
         assert_eq!((laid.line_of(14), laid.line_of(15)), (0, 1));
     }
 
     #[test]
     fn a_dash_inside_a_line_cannot_end_it() {
         let text = "the Cenomanian-Turonian types—hard";
-        let laid = compose(text, &[Line { range: 0..11, hyphen: true }, Line { range: 11..text.len(), hyphen: false }], 0);
-        assert_eq!(laid.display, "the\u{a0}Cenoman-ian-\u{2060}Turonian\u{a0}types\u{2060}—\u{2060}hard");
-        assert_eq!(laid.source_at(laid.display_at(15)), 15);
+        let (_, comp) = compose(text, &[Line { range: 0..11, hyphen: true }, Line { range: 11..text.len(), hyphen: false }], 0);
+        assert_eq!(comp.display, "the\u{a0}Cenoman-ian-\u{2060}Turonian\u{a0}types\u{2060}—\u{2060}hard");
+        assert_eq!(comp.source_at(comp.display_at(15)), 15);
         assert_eq!(&text[15..], "Turonian types—hard");
+        let dash = comp.display.find('—').unwrap();
+        assert_eq!(&text[comp.source_at(dash)..comp.source_at(dash + '—'.len_utf8())], "—");
+    }
+
+    #[test]
+    fn small_caps_always_map_back_to_utf8_boundaries() {
+        for sample in ["Straße und aﬀb ﬃ", "ſa ıb ẚc ǰd"] {
+            let (_, comp) = compose(sample, &[Line { range: 0..sample.len(), hyphen: false }], sample.len());
+            for (d, _) in comp.display.char_indices().chain(std::iter::once((comp.display.len(), '\0'))) {
+                let s = comp.source_at(d);
+                assert!(sample.is_char_boundary(s), "{sample:?}: display {d} -> non-boundary {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_page_height_does_not_overflow_page_counts() {
+        let book = Book {
+            chapters: vec![
+                crate::book::Chapter { title: "1".into(), blocks: vec![Block { text: "One".into(), ..Block::default() }] },
+                crate::book::Chapter { title: "2".into(), blocks: vec![Block { text: "Two".into(), ..Block::default() }] },
+            ],
+            ..Book::default()
+        };
+        let mut flow = Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 500.0, justify: false, page: 0.0, tallest: 20.0 }, &book);
+        flow.column(&book, 0, &mut |_| None);
+        flow.column(&book, 1, &mut |_| None);
+        assert_eq!(flow.page_counts(1, 500.0, 0.0, 18.0), (1, 2));
     }
 
     #[test]
     fn a_space_between_lines_stays_a_space() {
-        let laid = compose("one two\nthree", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }, Line { range: 8..13, hyphen: false }], 0);
-        assert_eq!(laid.display, "one two\nthree");
-        assert_eq!(laid.display_at(8), 8);
+        let (_, comp) = compose("one two\nthree", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }, Line { range: 8..13, hyphen: false }], 0);
+        assert_eq!(comp.display, "one two\nthree");
+        assert_eq!(comp.display_at(8), 8);
     }
 
     #[test]
@@ -938,22 +2266,112 @@ mod tests {
     #[test]
     fn fast_font_metrics_match_full_text_shaping() {
         rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
-        let style = TextStyle { line_height: 29.0, ..TextStyle::new(18.0, 400.0) }.family(Family::Named("Literata"));
+        rune::text::add_font(include_bytes!("../../assets/fonts/Newsreader.ttf").to_vec());
+        rune::text::add_font(include_bytes!("../../assets/fonts/Inter.ttf").to_vec());
+        let samples = [
+            "Ishmael,",
+            "AVATAR",
+            "Water",
+            "fifty",
+            "offline",
+            "café",
+            "—never",
+            "sentinels",
+            "To-day.",
+            "Chief",
+            "night.”",
+            "Webster’s",
+            "“While",
+            "Usher\u{2060}—threadbare",
+            "of",
+            "from",
+            "afterwards)",
+        ];
         let mut ts = TextSystem::default();
-        let mut metrics = FontMetrics::new(&mut ts, style);
-        let samples = ["Ishmael,", "AVATAR", "Water", "fifty", "offline", "café", "—never", "sentinels", "To-day."];
-        let pairs: Vec<(u8, u8)> = samples
-            .iter()
-            .filter(|w| FontMetrics::is_plain_ascii(w))
-            .flat_map(|w| w.as_bytes().windows(2).map(|win| (win[0], win[1])))
-            .collect();
-        let special: Vec<&str> = samples.iter().copied().filter(|w| !FontMetrics::is_plain_ascii(w)).collect();
-        metrics.prewarm_pairs(&mut ts, &pairs);
-        metrics.prewarm_words(&mut ts, &special);
-        for word in samples {
-            let fast = metrics.measure(&mut ts, word);
-            let exact = rune::text::measure(word, &[], style, None).0;
-            assert!((fast - exact).abs() < 0.1, "{word:?}: fast={fast} exact={exact}");
+        for family in ["Literata", "Newsreader", "Inter"] {
+            let style = TextStyle { line_height: 29.0, ..TextStyle::new(18.0, 400.0) }.family(Family::Named(family));
+            let mut metrics = FontMetrics::new(&mut ts, style);
+            for word in samples {
+                let fast = metrics.measure(&mut ts, word);
+                let exact = rune::text::measure(word, &[], style, None).0;
+                assert!((fast - exact).abs() < 0.1, "{family} {word:?}: fast={fast} exact={exact}");
+            }
+        }
+    }
+
+    #[test]
+    fn retype_matches_fresh_layout_across_width_height_justify_and_size() {
+        rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
+        rune::text::add_font(include_bytes!("../../assets/fonts/Literata-Italic.ttf").to_vec());
+        let book = Book {
+            chapters: vec![crate::book::Chapter {
+                title: "Loomings".into(),
+                blocks: vec![
+                    Block { kind: Kind::Heading(2), text: "Chapter 1\nLoomings".into(), ..Block::default() },
+                    Block {
+                        kind: Kind::Para,
+                        text: "Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world.".into(),
+                        marks: vec![crate::book::Mark { range: 17..31, italic: true, bold: false }],
+                        paragraph: true,
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: Kind::Heading(3),
+                        text: "A note on Moby-Dick and whales".into(),
+                        marks: vec![crate::book::Mark { range: 10..19, italic: true, bold: false }],
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: Kind::Para,
+                        text: "12. A numbered list item that is long enough to wrap onto a second line cleanly.".into(),
+                        links: vec![crate::book::html::Link { range: 0..3, href: "#n12".into(), to: Some((0, 0)) }],
+                        marker: 4,
+                        paragraph: true,
+                        ..Block::default()
+                    },
+                    Block {
+                        kind: Kind::Para,
+                        text: "Hanging paragraph after a spaced break, long enough to wrap onto more than one line.".into(),
+                        hang: 2.0,
+                        spaced: true,
+                        paragraph: true,
+                        ..Block::default()
+                    },
+                ],
+            }],
+            indented: true,
+            ..Book::default()
+        };
+        let base = Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 667.0, tallest: 667.0 };
+        let mut reused = Flow::new(base, &book);
+        let _ = reused.column(&book, 0, &mut |_| None);
+        for next in [
+            Type { column: 440.0, ..base },
+            Type { page: 725.0, column: 440.0, ..base },
+            Type { page: 0.0, column: 440.0, ..base },
+            Type { justify: false, column: 440.0, ..base },
+            Type { size: 20.0, line: 32.0, ..base },
+        ] {
+            reused.retype(next, &book);
+            let mut fresh = Flow::new(next, &book);
+            let a = reused.column(&book, 0, &mut |_| None);
+            let b = fresh.column(&book, 0, &mut |_| None);
+            assert_eq!(a.tops, b.tops);
+            assert_eq!(a.height, b.height);
+            assert_eq!(a.blocks.len(), b.blocks.len());
+            for (i, (la, lb)) in a.blocks.iter().zip(&b.blocks).enumerate() {
+                assert_eq!(la.lines, lb.lines);
+                assert_eq!(la.height, lb.height);
+                assert_eq!(la.air, lb.air);
+                assert_eq!(la.hang, lb.hang);
+                assert_eq!(la.marker, lb.marker);
+                assert_eq!(la.marker_link, lb.marker_link);
+                let ca = la.composed(&book.chapters[0].blocks[i]);
+                let cb = lb.composed(&book.chapters[0].blocks[i]);
+                assert_eq!(ca.display, cb.display);
+                assert_eq!(ca.spans, cb.spans);
+                assert_eq!(ca.links, cb.links);
+            }
         }
     }
 }

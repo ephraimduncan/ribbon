@@ -3,21 +3,24 @@
 
 use super::html::{self, Token};
 use super::{Book, Chapter, ImageStore, Meta};
+use crate::hash::FastMap;
 use base64::Engine;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 pub fn read(bytes: &[u8]) -> Result<Book, String> {
-    let source = decode(bytes);
+    let encoding = encoding_of(bytes);
+    // `<binary>` elements hold base64 images at the end of the file; never decode them into UTF-8.
+    let bin_start = if encoding.is_ascii_compatible() { html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len()) } else { bytes.len() };
+    let source = decode_with(encoding, &bytes[..bin_start]);
     if !source.contains("<FictionBook") {
         return Err("Not a FictionBook file.".into());
     }
     let (meta, cover_id) = metadata(&source);
-    let binaries = binary_offsets(bytes);
+    let binaries = binary_offsets_from(bytes, encoding, if encoding.is_ascii_compatible() { bin_start } else { 0 });
     let secs = sections(&source);
     let parse_section = |section: &&str| {
-        let prepared: Cow<'_, str> = if section.contains("<title") { Cow::Owned(retitled(section)) } else { Cow::Borrowed(*section) };
-        html::blocks_with(&prepared, &html::Styles::default(), |name| match name {
+        html::blocks_with(section, &html::Styles::default(), |name| match name {
+            "title" => "hgroup",
             "emphasis" => "i",
             "strong" => "b",
             "subtitle" => "h3",
@@ -39,7 +42,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     };
     let cover = cover_id.and_then(|id| binaries.get(&id).and_then(|&(start, len)| decode_base64(&bytes[start as usize..start as usize + len])));
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
-    let mut ids = HashMap::new();
+    let mut ids = FastMap::default();
     for parsed in parsed_sections {
         if parsed.blocks.is_empty() {
             continue;
@@ -68,17 +71,23 @@ fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Byte offsets `(start, len)` of each `<binary id="...">` payload in the raw file.
-fn binary_offsets(bytes: &[u8]) -> HashMap<String, (u64, usize)> {
-    let mut out = HashMap::new();
+fn binary_offsets(bytes: &[u8]) -> FastMap<String, (u64, usize)> {
+    binary_offsets_from(bytes, encoding_of(bytes), 0)
+}
+
+fn binary_offsets_from(bytes: &[u8], encoding: &'static encoding_rs::Encoding, mut pos: usize) -> FastMap<String, (u64, usize)> {
+    let mut out = FastMap::default();
     let needle = b"<binary";
     let close = b"</binary";
-    let mut pos = 0;
     while pos + needle.len() < bytes.len() {
         let Some(rel) = html::find_ascii_ci(&bytes[pos..], needle) else { break };
         let tag_start = pos + rel;
-        let Some(gt) = bytes[tag_start..].iter().position(|&b| b == b'>') else { break };
-        let header_end = tag_start + gt + 1;
-        let header = String::from_utf8_lossy(&bytes[tag_start..header_end]);
+        let end = html::tag_end(&bytes[tag_start..]);
+        if bytes.get(tag_start + end.saturating_sub(1)) != Some(&b'>') {
+            break;
+        }
+        let header_end = tag_start + end;
+        let header = encoding.decode_without_bom_handling(&bytes[tag_start..header_end]).0;
         let id = html::tokens(&header).next().and_then(|t| match t {
             Token::Tag(tag) => tag.attr("id"),
             _ => None,
@@ -93,11 +102,20 @@ fn binary_offsets(bytes: &[u8]) -> HashMap<String, (u64, usize)> {
 }
 
 /// FictionBook files from Russian libraries are often in windows-1251; the XML declaration says.
-fn decode(bytes: &[u8]) -> String {
+fn encoding_of(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).to_ascii_lowercase();
     let label = head.split_once("encoding=").and_then(|(_, rest)| rest.trim_start_matches(['"', '\'']).split(['"', '\'']).next().map(str::to_string));
-    let encoding = label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8);
-    encoding.decode(bytes).0.into_owned()
+    label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8)
+}
+
+fn decode_with<'a>(encoding: &'static encoding_rs::Encoding, bytes: &'a [u8]) -> Cow<'a, str> {
+    if encoding == encoding_rs::UTF_8 {
+        let slice = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        if let Ok(s) = std::str::from_utf8(slice) {
+            return Cow::Borrowed(s);
+        }
+    }
+    encoding.decode(bytes).0
 }
 
 fn metadata(source: &str) -> (Meta, Option<String>) {
@@ -127,7 +145,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                 let inside = path.iter().any(|p| p == "title-info");
                 if inside && tag.name == "sequence" && meta.series.is_empty() {
                     meta.series = tag.attr("name").unwrap_or_default();
-                    meta.series_index = tag.attr("number").and_then(|n| n.parse().ok()).unwrap_or(0.0);
+                    meta.series_index = tag.attr("number").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()).unwrap_or(0.0);
                 }
                 if inside && tag.name == "image" && path.iter().any(|p| p == "coverpage") {
                     cover = tag.attr("l:href").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("href")).map(|h| h.trim_start_matches('#').to_string());
@@ -166,60 +184,75 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
 
 /// The top-level sections of the main body, or the whole body when it has none.
 fn sections(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
-    let (mut body, mut depth, mut start) = (None, 0, 0);
-    for token in html::tokens(source) {
-        let Token::Tag(tag) = token else { continue };
-        match (tag.name.as_ref(), tag.close) {
-            ("body", false) if body.is_none() => body = Some(tag.at),
-            ("body", true) => {
+    let (mut body, mut depth, mut start, mut pos) = (None, 0usize, 0usize, 0usize);
+    while pos < len {
+        let Some(rel) = html::find_byte(&bytes[pos..], b'<') else { break };
+        let tag_at = pos + rel;
+        let rest = &bytes[tag_at..];
+        if rest.len() >= 4 && rest[1] == b'!' {
+            if rest.starts_with(b"<!--") {
+                pos = tag_at + source[tag_at..].find("-->").map_or(rest.len(), |i| i + 3);
+                continue;
+            }
+            if rest.starts_with(b"<![CDATA[") {
+                pos = tag_at + source[tag_at + 9..].find("]]>").map_or(rest.len(), |i| 9 + i + 3);
+                continue;
+            }
+        }
+        let Some(&next) = rest.get(1) else { break };
+        let (close, name_off) = if next == b'/' { (true, 2usize) } else { (false, 1usize) };
+        let first = rest.get(name_off).copied().unwrap_or(0);
+        if matches!(first, b'b' | b'B')
+            && rest.len() >= name_off + 4
+            && rest[name_off..name_off + 4].eq_ignore_ascii_case(b"body")
+            && is_tag_delim(rest.get(name_off + 4).copied())
+        {
+            if !close && body.is_none() {
+                body = Some(tag_at);
+            } else if close {
                 if out.is_empty() {
-                    out.extend(body.map(|from| &source[from..tag.at]));
+                    out.extend(body.map(|from| &source[from..tag_at]));
                 }
                 break;
             }
-            ("section", false) if body.is_some() && !tag.empty => {
-                if depth == 0 {
-                    start = tag.at;
+            pos = tag_at + html::tag_end(rest);
+        } else if matches!(first, b's' | b'S')
+            && rest.len() >= name_off + 7
+            && rest[name_off..name_off + 7].eq_ignore_ascii_case(b"section")
+            && is_tag_delim(rest.get(name_off + 7).copied())
+        {
+            let end = html::tag_end(rest);
+            if !close && body.is_some() {
+                let inner = &source[tag_at + 1..tag_at + end].trim_end_matches('>');
+                if !inner.trim_end().ends_with('/') {
+                    if depth == 0 {
+                        start = tag_at;
+                    }
+                    depth += 1;
                 }
-                depth += 1;
-            }
-            ("section", true) if depth > 0 => {
+            } else if close && depth > 0 {
                 depth -= 1;
                 if depth == 0 {
-                    out.push(&source[start..tag.at]);
+                    out.push(&source[start..tag_at]);
                 }
             }
-            _ => {}
+            pos = tag_at + end;
+        } else {
+            pos = tag_at + 1;
         }
     }
     out
 }
 
-/// A FictionBook title holds paragraphs; as one heading its lines are split by breaks.
-fn retitled(section: &str) -> String {
-    let mut out = String::with_capacity(section.len());
-    let (mut in_title, mut last) = (false, 0);
-    for token in html::tokens(section) {
-        let Token::Tag(tag) = token else { continue };
-        let end = tag.at + section[tag.at..].find('>').map_or(0, |i| i + 1);
-        let swap = match (tag.name.as_ref(), tag.close) {
-            ("title", close) => {
-                in_title = !close;
-                Some(if close { "</h2>" } else { "<h2>" })
-            }
-            ("p", false) if in_title => Some(""),
-            ("p", true) if in_title => Some("<br/>"),
-            _ => None,
-        };
-        if let Some(swap) = swap {
-            out.push_str(&section[last..tag.at]);
-            out.push_str(swap);
-            last = end;
-        }
+#[inline]
+fn is_tag_delim(byte: Option<u8>) -> bool {
+    match byte {
+        None => true,
+        Some(b) => b == b'>' || b == b'/' || b.is_ascii_whitespace(),
     }
-    out.push_str(&section[last..]);
-    out
 }
 
 #[cfg(test)]
@@ -263,5 +296,14 @@ mod tests {
         let book = read(&bytes).unwrap();
         assert_eq!(book.meta.title, "Анна Каренина");
         assert_eq!(book.chapters[0].blocks[0].text, "Все счастливые семьи");
+    }
+
+    #[test]
+    fn keeps_quoted_gt_in_titles_and_non_ascii_binary_ids_in_windows_1251() {
+        let xml = "<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\"><description><title-info><book-title>Т</book-title><coverpage><image l:href=\"#обложка.jpg\"/></coverpage></title-info></description><body><section><title attr=\"a>b\"><p>Глава</p></title><p>Текст</p></section></body><binary id=\"обложка.jpg\">aGVsbG8=</binary></FictionBook>";
+        let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(xml);
+        let book = read(&bytes).unwrap();
+        assert_eq!(book.cover.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(book.chapters[0].blocks[0].text, "Глава");
     }
 }

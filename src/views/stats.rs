@@ -3,6 +3,7 @@
 
 use super::cover;
 use crate::actions;
+use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Read, day_of};
 use crate::state::{App, Sheet};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
@@ -10,7 +11,7 @@ use crate::ui;
 use rune::memo::memo;
 use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// What some days of reading add up to.
 #[derive(Default)]
@@ -39,13 +40,13 @@ impl Tally {
 /// The words a minute that tell how long a book takes: the reader's own in that book once
 /// ten minutes of it are counted, else the reader's own in the whole library, else 250.
 pub struct Pace {
-    books: HashMap<BookId, i64>,
+    books: FastMap<BookId, i64>,
     library: i64,
 }
 
 impl Default for Pace {
     fn default() -> Pace {
-        Pace { books: HashMap::new(), library: 250 }
+        Pace { books: FastMap::default(), library: 250 }
     }
 }
 
@@ -53,7 +54,7 @@ impl Pace {
     pub fn of(reading: &[Read]) -> Pace {
         let mut total_seconds = 0i64;
         let mut total_words = 0i64;
-        let mut by_book: HashMap<BookId, (i64, i64)> = HashMap::new();
+        let mut by_book: FastMap<BookId, (i64, i64)> = FastMap::default();
         for read in reading {
             total_seconds += read.seconds;
             total_words += read.words;
@@ -101,8 +102,11 @@ fn date(day: i32) -> String {
 
 /// "12,345".
 fn grouped(n: i64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(n < 0));
+    if n < 0 {
+        out.push('-');
+    }
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
             out.push(',');
@@ -230,20 +234,19 @@ pub fn page(s: &App, p: &Palette) -> El {
                 if i == 0 {
                     return Cow::Borrowed("stats-head");
                 }
-                let st = s.stats_view(day_of(s.time()));
+                let st = s.stats_view(today);
                 let id = st.books.get(i - 1).and_then(|b| s.data.books.get(b.book_idx)).map_or(i as i64, |b| b.id);
                 Cow::Owned(format!("stats-{id}"))
             },
-            |s: &App, i| stats_row(s, i),
+            move |s: &App, i| stats_row(s, i, today),
         );
     super::library::main("stats", 28.0)
         .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)))
         .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()))
 }
 
-fn stats_row(s: &App, i: usize) -> El {
+fn stats_row(s: &App, i: usize, today: i32) -> El {
     let p = Palette::day();
-    let today = day_of(s.time());
     let st = s.stats_view(today);
     if i == 0 {
         let figures = memo("stats-figures", st.rev, || {
@@ -349,5 +352,18 @@ mod tests {
         assert_eq!(pace.time_to_read(&book(2, 26_600)).as_deref(), Some("1 h 40 min"));
         assert_eq!(pace.time_to_read(&book(3, 0)), None);
         assert_eq!(Pace::of(&[]).time_to_read(&book(3, 15_000)).as_deref(), Some("1 h 0 min"));
+        assert_eq!(grouped(-100), "-100");
+        assert_eq!(grouped(-1000), "-1,000");
+        assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");
+        assert!(!crate::views::time_left(u32::MAX).is_empty());
+
+        // Future reading days stay out of today/week totals, and extreme `today` does not underflow.
+        let mut app = App::blank(std::env::temp_dir());
+        app.data.reading.push(Read { book: 1, day: 1001, seconds: 500, words: 1000 });
+        app.data.reading.push(Read { book: 1, day: 1000, seconds: 120, words: 400 });
+        let st = app.stats_view(1000);
+        assert_eq!(st.today_seconds, st.days_30[29]);
+        assert_eq!(st.week_seconds, st.days_30[23..30].iter().sum::<i64>());
+        let _ = app.stats_view(i32::MIN);
     }
 }

@@ -6,17 +6,19 @@
 //! the records are read back over them.
 
 use super::{DB_NAME, Library};
-use rusqlite::types::Value as Sql;
-use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap};
+use crate::hash::{FastMap, FastSet};
+use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 pub const RECORDS: &str = "library.json";
 const COVERS: &str = ".ribbon/covers";
-/// The tables whose rows belong to a book.
-const OF_BOOKS: [&str; 5] = ["tags", "cells", "highlights", "bookmarks", "reading"];
 /// The parts of the records that say what the books are. The other parts say what their
 /// reader did with them.
 const ABOUT_BOOKS: [&str; 4] = ["books", "columns", "tags", "cells"];
@@ -25,28 +27,205 @@ const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_in
 /// GitHub takes no file larger than 100 MB.
 const LARGEST: u64 = 95_000_000;
 
-type Row = Map<String, Value>;
-
 fn fail(e: impl ToString) -> String {
     e.to_string()
 }
 
-/// The rows a query gives, each as its columns by name. A picture in a row is left out.
-fn rows(lib: &Library, sql: &str) -> Result<Vec<Row>, String> {
-    let mut statement = lib.db.conn.prepare(sql).map_err(fail)?;
-    let names: Vec<String> = statement.column_names().into_iter().map(String::from).collect();
-    let read = statement.query_map([], |row| {
-        names.iter().enumerate().map(|(i, name)| {
-            let value = match row.get::<_, Sql>(i)? {
-                Sql::Integer(n) => json!(n),
-                Sql::Real(n) => json!(n),
-                Sql::Text(text) => json!(text),
-                Sql::Null | Sql::Blob(_) => Value::Null,
+/// Table rows stored flat in one vector, with column names already sorted for JSON output.
+struct Table {
+    cols: Vec<String>,
+    vals: Vec<Sql>,
+    order: Vec<usize>,
+    book_col: Option<usize>,
+    col_col: Option<usize>,
+}
+
+impl Table {
+    #[inline]
+    fn row(&self, idx: usize) -> &[Sql] {
+        let ncols = self.cols.len();
+        &self.vals[idx * ncols..(idx + 1) * ncols]
+    }
+
+    fn sort_by_resolved(&mut self, paths: &FastMap<i64, String>, column_names: &FastMap<i64, String>) {
+        let ncols = self.cols.len();
+        let vals = &self.vals;
+        let (book_col, col_col) = (self.book_col, self.col_col);
+        self.order.sort_unstable_by(|&ai, &bi| {
+            let a = &vals[ai * ncols..(ai + 1) * ncols];
+            let b = &vals[bi * ncols..(bi + 1) * ncols];
+            for (ci, (av, bv)) in a.iter().zip(b.iter()).enumerate() {
+                let resolve = if Some(ci) == book_col {
+                    Some(paths)
+                } else if Some(ci) == col_col {
+                    Some(column_names)
+                } else {
+                    None
+                };
+                let ord = cmp_sql_cell(av, bv, resolve);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    fn write_json(&self, out: &mut Vec<u8>, key: &str, paths: &FastMap<i64, String>, column_names: &FastMap<i64, String>, comma_after: bool) {
+        out.extend_from_slice(b"  \"");
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(b"\": [");
+        if !self.order.is_empty() {
+            out.push(b'\n');
+            for (ri, &row_idx) in self.order.iter().enumerate() {
+                let row = self.row(row_idx);
+                if ri > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"    {\n");
+                for (ci, (name, val)) in self.cols.iter().zip(row.iter()).enumerate() {
+                    if ci > 0 {
+                        out.extend_from_slice(b",\n");
+                    }
+                    out.extend_from_slice(b"      ");
+                    write_json_str(out, name);
+                    out.extend_from_slice(b": ");
+                    if Some(ci) == self.book_col
+                        && let Sql::Integer(id) = val
+                        && let Some(path) = paths.get(id)
+                    {
+                        write_json_str(out, path);
+                    } else if Some(ci) == self.col_col
+                        && let Sql::Integer(id) = val
+                        && let Some(cname) = column_names.get(id)
+                    {
+                        write_json_str(out, cname);
+                    } else {
+                        write_sql_value(out, val);
+                    }
+                }
+                out.extend_from_slice(b"\n    }");
+            }
+            out.extend_from_slice(b"\n  ]");
+        } else {
+            out.push(b']');
+        }
+        if comma_after {
+            out.push(b',');
+        }
+        out.push(b'\n');
+    }
+}
+
+/// Reads a query into sorted column names and one contiguous cell vector, dropping excluded columns.
+fn read_table(lib: &Library, sql: &str, drop_cols: &[&str], resolve_refs: bool) -> Result<Table, String> {
+    let mut statement = lib.db.conn.prepare_cached(sql).map_err(fail)?;
+    let mut kept: Vec<(String, usize)> = statement
+        .column_names()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, name)| !drop_cols.contains(name))
+        .map(|(i, name)| (name.to_string(), i))
+        .collect();
+    kept.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let idxs: Vec<usize> = kept.iter().map(|(_, i)| *i).collect();
+    let cols: Vec<String> = kept.into_iter().map(|(n, _)| n).collect();
+    let book_col = resolve_refs.then(|| cols.iter().position(|c| c == "book")).flatten();
+    let col_col = resolve_refs.then(|| cols.iter().position(|c| c == "col")).flatten();
+    let mut vals = Vec::new();
+    let mut count = 0usize;
+    let mut rows = statement.query([]).map_err(fail)?;
+    while let Some(row) = rows.next().map_err(fail)? {
+        for &i in &idxs {
+            let v = match row.get::<_, Sql>(i).map_err(fail)? {
+                Sql::Blob(_) => Sql::Null,
+                other => other,
             };
-            Ok((name.clone(), value))
-        }).collect::<rusqlite::Result<Row>>()
-    });
-    read.map_err(fail)?.collect::<rusqlite::Result<_>>().map_err(fail)
+            vals.push(v);
+        }
+        count += 1;
+    }
+    let order = (0..count).collect();
+    Ok(Table { cols, vals, order, book_col, col_col })
+}
+
+fn write_json_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+    } else {
+        let _ = serde_json::to_writer(out, s);
+    }
+}
+
+fn write_i64(out: &mut Vec<u8>, n: i64) {
+    let mut buf = [0u8; 24];
+    let mut v = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+fn write_sql_value(out: &mut Vec<u8>, val: &Sql) {
+    match val {
+        Sql::Null | Sql::Blob(_) => out.extend_from_slice(b"null"),
+        Sql::Integer(n) => write_i64(out, *n),
+        Sql::Real(f) => {
+            if *f == 0.0 {
+                out.extend_from_slice(if f.is_sign_negative() { b"-0.0" } else { b"0.0" });
+            } else if f.is_finite() {
+                let _ = serde_json::to_writer(out, f);
+            } else {
+                out.extend_from_slice(b"null");
+            }
+        }
+        Sql::Text(s) => write_json_str(out, s),
+    }
+}
+
+fn cmp_sql_cell(a: &Sql, b: &Sql, resolve: Option<&FastMap<i64, String>>) -> Ordering {
+    enum Key<'a> {
+        Null,
+        Int(i64),
+        Real(f64),
+        Text(&'a str),
+    }
+    fn key_of<'a>(v: &'a Sql, resolve: Option<&'a FastMap<i64, String>>) -> Key<'a> {
+        match v {
+            Sql::Null | Sql::Blob(_) => Key::Null,
+            Sql::Integer(n) => match resolve.and_then(|m| m.get(n)) {
+                Some(s) => Key::Text(s.as_str()),
+                None => Key::Int(*n),
+            },
+            Sql::Real(f) => Key::Real(*f),
+            Sql::Text(s) => Key::Text(s.as_str()),
+        }
+    }
+    match (key_of(a, resolve), key_of(b, resolve)) {
+        (Key::Null, Key::Null) => Ordering::Equal,
+        (Key::Null, _) => Ordering::Less,
+        (_, Key::Null) => Ordering::Greater,
+        (Key::Int(x), Key::Int(y)) => x.cmp(&y),
+        (Key::Int(_), _) => Ordering::Less,
+        (_, Key::Int(_)) => Ordering::Greater,
+        (Key::Real(x), Key::Real(y)) => x.total_cmp(&y),
+        (Key::Real(_), _) => Ordering::Less,
+        (_, Key::Real(_)) => Ordering::Greater,
+        (Key::Text(x), Key::Text(y)) => x.cmp(y),
+    }
 }
 
 fn write_if_changed(file: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -57,48 +236,96 @@ fn write_if_changed(file: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn cover_file(book: &str) -> String {
+    format!("{}.jpg", book.replace('%', "%25").replace('/', "%2F"))
+}
+
+fn legacy_cover_file(book: &str) -> String {
     format!("{}.jpg", book.replace('/', "__"))
+}
+
+fn escape_exclude(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('/');
+    for c in path.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '#' | '!') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('\n');
+    out
 }
 
 /// Writes the records and the covers into the library folder. A book is named by its path
 /// in the folder and a custom column by its name, because the numbers that the database
 /// gives them are different on each machine.
 pub fn export(lib: &Library) -> Result<(), String> {
-    let mut books = rows(lib, "SELECT * FROM books ORDER BY path")?;
-    let field = |row: &Row, name: &str| Some((row.get("id")?.as_i64()?, row.get(name)?.as_str()?.to_string()));
-    let paths: HashMap<i64, String> = books.iter().filter_map(|book| field(book, "path")).collect();
-    let columns = rows(lib, "SELECT id, name FROM columns ORDER BY id")?;
-    let column_names: HashMap<i64, String> = columns.iter().filter_map(|column| field(column, "name")).collect();
-    for book in &mut books {
-        book.remove("id");
-        book.remove("cover");
-    }
-    let mut records = Row::new();
-    records.insert("books".into(), json!(books));
-    records.insert("columns".into(), json!(columns.iter().filter_map(|column| column.get("name")).collect::<Vec<_>>()));
-    records.insert("searches".into(), json!(rows(lib, "SELECT name, query FROM searches ORDER BY id")?));
-    records.insert("settings".into(), json!(rows(lib, "SELECT key, value FROM settings ORDER BY key")?));
-    for table in OF_BOOKS {
-        let mut list = rows(lib, &format!("SELECT * FROM {table}"))?;
-        for row in &mut list {
-            row.remove("id");
-            for (key, names) in [("book", &paths), ("col", &column_names)] {
-                if let Some(name) = row.get(key).and_then(Value::as_i64).and_then(|id| names.get(&id)) {
-                    row.insert(key.into(), json!(name));
-                }
-            }
+    let mut paths: FastMap<i64, String> = FastMap::default();
+    {
+        let mut stmt = lib.db.conn.prepare_cached("SELECT id, path FROM books").map_err(fail)?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(fail)? {
+            let (id, path) = row.map_err(fail)?;
+            paths.insert(id, path);
         }
-        // The same order each time, so that git sees only what changed.
-        list.sort_by_cached_key(|row| serde_json::to_string(row).unwrap_or_default());
-        records.insert(table.into(), json!(list));
     }
-    let mut text = serde_json::to_string_pretty(&records).map_err(fail)?;
-    text.push('\n');
-    write_if_changed(&lib.root.join(RECORDS), text.as_bytes())?;
+    let mut column_names: FastMap<i64, String> = FastMap::default();
+    let mut ordered_columns: Vec<String> = Vec::new();
+    {
+        let mut stmt = lib.db.conn.prepare_cached("SELECT id, name FROM columns ORDER BY id").map_err(fail)?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(fail)? {
+            let (id, name) = row.map_err(fail)?;
+            column_names.insert(id, name.clone());
+            ordered_columns.push(name);
+        }
+    }
+
+    let books = read_table(lib, "SELECT * FROM books ORDER BY path", &["id", "cover"], false)?;
+    let searches = read_table(lib, "SELECT name, query FROM searches ORDER BY id", &[], false)?;
+    let settings = read_table(lib, "SELECT key, value FROM settings ORDER BY key", &[], false)?;
+
+    let read_child = |table: &str| -> Result<Table, String> {
+        let mut t = read_table(lib, &format!("SELECT * FROM {table}"), &["id"], true)?;
+        // The same order each time, so that git sees only what changed.
+        t.sort_by_resolved(&paths, &column_names);
+        Ok(t)
+    };
+
+    let bookmarks = read_child("bookmarks")?;
+    let cells = read_child("cells")?;
+    let highlights = read_child("highlights")?;
+    let reading = read_child("reading")?;
+    let tags = read_child("tags")?;
+
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(b"{\n");
+    bookmarks.write_json(&mut out, "bookmarks", &paths, &column_names, true);
+    books.write_json(&mut out, "books", &paths, &column_names, true);
+    cells.write_json(&mut out, "cells", &paths, &column_names, true);
+    out.extend_from_slice(b"  \"columns\": [");
+    if !ordered_columns.is_empty() {
+        out.push(b'\n');
+        for (i, name) in ordered_columns.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(b"    ");
+            write_json_str(&mut out, name);
+        }
+        out.extend_from_slice(b"\n  ],\n");
+    } else {
+        out.extend_from_slice(b"],\n");
+    }
+    highlights.write_json(&mut out, "highlights", &paths, &column_names, true);
+    reading.write_json(&mut out, "reading", &paths, &column_names, true);
+    searches.write_json(&mut out, "searches", &paths, &column_names, true);
+    settings.write_json(&mut out, "settings", &paths, &column_names, true);
+    tags.write_json(&mut out, "tags", &paths, &column_names, false);
+    out.extend_from_slice(b"}\n");
+    write_if_changed(&lib.root.join(RECORDS), &out)?;
 
     let folder = lib.root.join(COVERS);
     fs::create_dir_all(&folder).map_err(fail)?;
-    let mut kept = BTreeSet::new();
+    let mut kept = FastSet::default();
     let mut stmt = lib.db.conn.prepare_cached("SELECT path, cover FROM books WHERE cover IS NOT NULL").map_err(fail)?;
     let covers = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(fail)?;
     for row in covers {
@@ -113,81 +340,399 @@ pub fn export(lib: &Library) -> Result<(), String> {
     Ok(())
 }
 
-fn sql(value: &Value) -> Sql {
-    match value {
-        Value::Bool(yes) => Sql::Integer(i64::from(*yes)),
-        Value::Number(n) => n.as_i64().map_or(Sql::Real(n.as_f64().unwrap_or(0.0)), Sql::Integer),
-        Value::String(text) => Sql::Text(text.clone()),
-        _ => Sql::Null,
+/// Interns known schema column names to static slices so JSON import avoids allocating
+/// hundreds of thousands of duplicate key `String`s.
+fn intern_col(name: &str) -> Cow<'static, str> {
+    match name {
+        "id" => Cow::Borrowed("id"),
+        "path" => Cow::Borrowed("path"),
+        "title" => Cow::Borrowed("title"),
+        "author" => Cow::Borrowed("author"),
+        "series" => Cow::Borrowed("series"),
+        "series_index" => Cow::Borrowed("series_index"),
+        "rating" => Cow::Borrowed("rating"),
+        "format" => Cow::Borrowed("format"),
+        "description" => Cow::Borrowed("description"),
+        "published" => Cow::Borrowed("published"),
+        "translator" => Cow::Borrowed("translator"),
+        "added" => Cow::Borrowed("added"),
+        "opened" => Cow::Borrowed("opened"),
+        "status" => Cow::Borrowed("status"),
+        "progress" => Cow::Borrowed("progress"),
+        "chapter" => Cow::Borrowed("chapter"),
+        "block" => Cow::Borrowed("block"),
+        "offset" => Cow::Borrowed("offset"),
+        "label" => Cow::Borrowed("label"),
+        "excerpt" => Cow::Borrowed("excerpt"),
+        "page" => Cow::Borrowed("page"),
+        "pages" => Cow::Borrowed("pages"),
+        "minutes_left" => Cow::Borrowed("minutes_left"),
+        "size" => Cow::Borrowed("size"),
+        "cover" => Cow::Borrowed("cover"),
+        "words" => Cow::Borrowed("words"),
+        "book" => Cow::Borrowed("book"),
+        "tag" => Cow::Borrowed("tag"),
+        "col" => Cow::Borrowed("col"),
+        "value" => Cow::Borrowed("value"),
+        "start_block" => Cow::Borrowed("start_block"),
+        "start_offset" => Cow::Borrowed("start_offset"),
+        "end_block" => Cow::Borrowed("end_block"),
+        "end_offset" => Cow::Borrowed("end_offset"),
+        "text" => Cow::Borrowed("text"),
+        "note" => Cow::Borrowed("note"),
+        "created" => Cow::Borrowed("created"),
+        "tint" => Cow::Borrowed("tint"),
+        "stroke" => Cow::Borrowed("stroke"),
+        "day" => Cow::Borrowed("day"),
+        "seconds" => Cow::Borrowed("seconds"),
+        "name" => Cow::Borrowed("name"),
+        "query" => Cow::Borrowed("query"),
+        "key" => Cow::Borrowed("key"),
+        other => Cow::Owned(other.to_string()),
     }
+}
+
+struct JsonSql(Sql);
+
+impl<'de> Deserialize<'de> for JsonSql {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = JsonSql;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON scalar")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(JsonSql(Sql::Integer(i64::from(v))))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(JsonSql(Sql::Integer(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(JsonSql(if let Ok(n) = i64::try_from(v) { Sql::Integer(n) } else { Sql::Real(v as f64) }))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(JsonSql(Sql::Real(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(JsonSql(Sql::Text(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(JsonSql(Sql::Text(v)))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(JsonSql(Sql::Null))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(JsonSql(Sql::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(JsonSql(Sql::Null))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(JsonSql(Sql::Null))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ImportRow(Vec<(Cow<'static, str>, Sql)>);
+
+impl ImportRow {
+    fn get_str(&self, key: &str) -> Option<&str> {
+        self.0.iter().find(|(k, _)| k.as_ref() == key).and_then(|(_, v)| match v {
+            Sql::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    fn get_ref(&self, key: &str) -> ToSqlOutput<'_> {
+        self.0.iter().find(|(k, _)| k.as_ref() == key).map_or(ToSqlOutput::Borrowed(ValueRef::Null), |(_, v)| sql_ref(v))
+    }
+}
+
+impl<'de> Deserialize<'de> for ImportRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ImportRow;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a record object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Vec::with_capacity(map.size_hint().unwrap_or(8));
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    let val: JsonSql = map.next_value()?;
+                    fields.push((intern_col(&key), val.0));
+                }
+                Ok(ImportRow(fields))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ImportRow(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ImportRecords {
+    columns: Vec<JsonSql>,
+    searches: Vec<ImportRow>,
+    settings: Vec<ImportRow>,
+    books: Vec<ImportRow>,
+    tags: Vec<ImportRow>,
+    cells: Vec<ImportRow>,
+    highlights: Vec<ImportRow>,
+    bookmarks: Vec<ImportRow>,
+    reading: Vec<ImportRow>,
+}
+
+impl<'de> Deserialize<'de> for ImportRecords {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ImportRecords;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a library backup object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut rec = ImportRecords::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "columns" => rec.columns = map.next_value::<Option<Vec<JsonSql>>>()?.unwrap_or_default(),
+                        "searches" => rec.searches = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "settings" => rec.settings = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "books" => rec.books = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "tags" => rec.tags = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "cells" => rec.cells = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "highlights" => rec.highlights = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "bookmarks" => rec.bookmarks = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "reading" => rec.reading = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(rec)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+#[inline]
+fn sql_ref(v: &Sql) -> ToSqlOutput<'_> {
+    ToSqlOutput::Borrowed(match v {
+        Sql::Null => ValueRef::Null,
+        Sql::Integer(n) => ValueRef::Integer(*n),
+        Sql::Real(f) => ValueRef::Real(*f),
+        Sql::Text(s) => ValueRef::Text(s.as_bytes()),
+        Sql::Blob(b) => ValueRef::Blob(b.as_slice()),
+    })
 }
 
 /// Reads the records back over a library whose books are taken in from their files. A
 /// record of a book that has no file is left out.
 pub fn import(lib: &Library) -> Result<(), String> {
     let text = fs::read_to_string(lib.root.join(RECORDS)).map_err(fail)?;
-    let records: Value = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
+    let records: ImportRecords = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
     let conn = &lib.db.conn;
-    let list = |name: &str| records[name].as_array().cloned().unwrap_or_default();
     let known = |table: &str| -> rusqlite::Result<BTreeSet<String>> {
         conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |row| row.get(0))?.collect()
     };
+    let covers_dir = lib.root.join(COVERS);
+    let cover_files: FastSet<String> = fs::read_dir(&covers_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let has_legacy_covers = cover_files.iter().any(|f| f.contains("__"));
     let write = || -> rusqlite::Result<()> {
-        for name in list("columns") {
-            conn.execute("INSERT OR IGNORE INTO columns (name) VALUES (?1)", [sql(&name)])?;
+        {
+            let mut stmt = conn.prepare_cached("INSERT OR IGNORE INTO columns (name) VALUES (?1)")?;
+            for name in &records.columns {
+                stmt.execute([sql_ref(&name.0)])?;
+            }
         }
-        for search in list("searches") {
-            conn.execute("INSERT OR REPLACE INTO searches (name, query) VALUES (?1, ?2)", [sql(&search["name"]), sql(&search["query"])])?;
+        {
+            let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO searches (name, query) VALUES (?1, ?2)")?;
+            for search in &records.searches {
+                stmt.execute([search.get_ref("name"), search.get_ref("query")])?;
+            }
         }
-        for setting in list("settings") {
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", [sql(&setting["key"]), sql(&setting["value"])])?;
+        {
+            let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)")?;
+            for setting in &records.settings {
+                stmt.execute([setting.get_ref("key"), setting.get_ref("value")])?;
+            }
         }
-        let column_ids: HashMap<String, i64> = conn.prepare("SELECT name, id FROM columns")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let column_ids: FastMap<String, i64> = conn
+            .prepare_cached("SELECT name, id FROM columns")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let existing_books: FastMap<String, i64> = conn
+            .prepare_cached("SELECT path, id FROM books")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         let fields = known("books")?;
-        let mut ids: HashMap<String, i64> = HashMap::new();
-        for book in list("books") {
-            let Some(path) = book["path"].as_str() else { continue };
-            let Ok(id) = conn.prepare_cached("SELECT id FROM books WHERE path = ?1")?.query_row([path], |row| row.get::<_, i64>(0)) else { continue };
-            let mut sets = Vec::new();
-            let mut values = Vec::new();
-            for (field, value) in book.as_object().into_iter().flatten().filter(|(field, _)| *field != "path" && fields.contains(*field)) {
-                sets.push(format!("{field} = ?"));
-                values.push(sql(value));
+        let mut ids: FastMap<&str, i64> = FastMap::with_capacity_and_hasher(records.books.len(), Default::default());
+        let mut key_buf: Vec<&str> = Vec::with_capacity(32);
+        let mut last_book_keys: Vec<String> = Vec::new();
+        let mut last_book_cover = false;
+        let mut last_book_sql = String::new();
+        let mut book_stmt: Option<rusqlite::Statement<'_>> = None;
+        let mut val_buf: Vec<ToSqlOutput<'_>> = Vec::with_capacity(32);
+        for book in &records.books {
+            let Some(path) = book.get_str("path") else { continue };
+            let Some(&id) = existing_books.get(path) else { continue };
+            key_buf.clear();
+            val_buf.clear();
+            for (field, value) in &book.0 {
+                let fname = field.as_ref();
+                if !matches!(fname, "id" | "path" | "cover") && fields.contains(fname) {
+                    key_buf.push(fname);
+                    val_buf.push(sql_ref(value));
+                }
             }
-            if let Ok(cover) = fs::read(lib.root.join(COVERS).join(cover_file(path))) {
-                sets.push("cover = ?".to_string());
-                values.push(Sql::Blob(cover));
+            let cover_bytes = if !cover_files.is_empty() {
+                let primary = cover_file(path);
+                if cover_files.contains(&primary) {
+                    fs::read(covers_dir.join(primary)).ok()
+                } else if has_legacy_covers {
+                    let legacy = legacy_cover_file(path);
+                    if cover_files.contains(&legacy) {
+                        fs::read(covers_dir.join(legacy)).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let has_cover = cover_bytes.is_some();
+            if let Some(bytes) = cover_bytes {
+                val_buf.push(ToSqlOutput::Owned(Sql::Blob(bytes)));
             }
-            if !sets.is_empty() {
-                values.push(Sql::Integer(id));
-                let query = format!("UPDATE books SET {} WHERE id = ?", sets.join(", "));
-                conn.prepare_cached(&query)?.execute(rusqlite::params_from_iter(values))?;
+            if !key_buf.is_empty() || has_cover {
+                val_buf.push(ToSqlOutput::Borrowed(ValueRef::Integer(id)));
+                let same_layout = book_stmt.is_some()
+                    && last_book_cover == has_cover
+                    && last_book_keys.len() == key_buf.len()
+                    && last_book_keys.iter().zip(key_buf.iter()).all(|(a, b)| a == b);
+                if !same_layout {
+                    last_book_keys.clear();
+                    last_book_keys.extend(key_buf.iter().map(|s| (*s).to_string()));
+                    last_book_cover = has_cover;
+                    last_book_sql.clear();
+                    last_book_sql.push_str("UPDATE books SET ");
+                    for (i, k) in key_buf.iter().enumerate() {
+                        if i > 0 {
+                            last_book_sql.push_str(", ");
+                        }
+                        last_book_sql.push_str(k);
+                        last_book_sql.push_str(" = ?");
+                    }
+                    if has_cover {
+                        if !key_buf.is_empty() {
+                            last_book_sql.push_str(", ");
+                        }
+                        last_book_sql.push_str("cover = ?");
+                    }
+                    last_book_sql.push_str(" WHERE id = ?");
+                    book_stmt = Some(conn.prepare(&last_book_sql)?);
+                }
+                if let Some(stmt) = &mut book_stmt {
+                    stmt.execute(rusqlite::params_from_iter(val_buf.drain(..)))?;
+                }
             }
-            ids.insert(path.to_string(), id);
+            ids.insert(path, id);
         }
-        for table in OF_BOOKS {
+        drop(book_stmt);
+        let all_books_replaced = ids.len() == existing_books.len();
+        let child_tables: [(&str, &[ImportRow]); 5] = [
+            ("tags", &records.tags),
+            ("cells", &records.cells),
+            ("highlights", &records.highlights),
+            ("bookmarks", &records.bookmarks),
+            ("reading", &records.reading),
+        ];
+        let mut last_keys: Vec<String> = Vec::new();
+        let mut last_sql = String::new();
+        for (table, list) in child_tables {
             let fields = known(table)?;
             // What the files said of a book gives way to what the records say.
-            for id in ids.values() {
-                conn.execute(&format!("DELETE FROM {table} WHERE book = ?1"), [id])?;
-            }
-            for row in list(table) {
-                let Some(book) = row["book"].as_str().and_then(|path| ids.get(path)) else { continue };
-                let mut names = vec!["book".to_string()];
-                let mut values = vec![Sql::Integer(*book)];
-                for (field, value) in row.as_object().into_iter().flatten().filter(|(field, _)| *field != "book" && fields.contains(*field)) {
-                    let value = match field.as_str() {
-                        "col" => match value.as_str().and_then(|name| column_ids.get(name)) {
-                            Some(id) => Sql::Integer(*id),
-                            None => continue,
-                        },
-                        _ => sql(value),
-                    };
-                    names.push(field.clone());
-                    values.push(value);
+            if all_books_replaced {
+                conn.execute(&format!("DELETE FROM {table}"), [])?;
+            } else {
+                let mut del = conn.prepare(&format!("DELETE FROM {table} WHERE book = ?1"))?;
+                for &id in ids.values() {
+                    del.execute([id])?;
                 }
-                let marks = vec!["?"; names.len()].join(", ");
-                conn.execute(&format!("INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})", names.join(", ")), rusqlite::params_from_iter(values))?;
+            }
+            last_keys.clear();
+            last_sql.clear();
+            let mut row_stmt: Option<rusqlite::Statement<'_>> = None;
+            'rows: for row in list {
+                let Some(&book) = row.get_str("book").and_then(|path| ids.get(path)) else { continue };
+                key_buf.clear();
+                val_buf.clear();
+                key_buf.push("book");
+                val_buf.push(ToSqlOutput::Borrowed(ValueRef::Integer(book)));
+                for (field, value) in &row.0 {
+                    let fname = field.as_ref();
+                    if matches!(fname, "id" | "book") || !fields.contains(fname) {
+                        continue;
+                    }
+                    let bound = if fname == "col" {
+                        let Some(col_id) = (match value {
+                            Sql::Text(name) => column_ids.get(name.as_str()),
+                            _ => None,
+                        }) else {
+                            continue 'rows;
+                        };
+                        ToSqlOutput::Borrowed(ValueRef::Integer(*col_id))
+                    } else {
+                        sql_ref(value)
+                    };
+                    key_buf.push(fname);
+                    val_buf.push(bound);
+                }
+                let same_layout = row_stmt.is_some()
+                    && last_keys.len() == key_buf.len()
+                    && last_keys.iter().zip(key_buf.iter()).all(|(a, b)| a == b);
+                if !same_layout {
+                    last_keys.clear();
+                    last_keys.extend(key_buf.iter().map(|s| (*s).to_string()));
+                    last_sql.clear();
+                    last_sql.push_str("INSERT OR REPLACE INTO ");
+                    last_sql.push_str(table);
+                    last_sql.push_str(" (");
+                    for (i, k) in key_buf.iter().enumerate() {
+                        if i > 0 {
+                            last_sql.push_str(", ");
+                        }
+                        last_sql.push_str(k);
+                    }
+                    last_sql.push_str(") VALUES (");
+                    for i in 0..key_buf.len() {
+                        if i > 0 {
+                            last_sql.push_str(", ");
+                        }
+                        last_sql.push('?');
+                    }
+                    last_sql.push(')');
+                    row_stmt = Some(conn.prepare(&last_sql)?);
+                }
+                if let Some(stmt) = &mut row_stmt {
+                    stmt.execute(rusqlite::params_from_iter(val_buf.drain(..)))?;
+                }
             }
         }
         Ok(())
@@ -222,7 +767,7 @@ fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
     export(lib)?;
     // A book too large for GitHub stays on this machine only.
-    let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| format!("/{}\n", lib.relative(&file)));
+    let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
     write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
     run(root, "git", &["add", "-A"])?;
     if run(root, "git", &["status", "--porcelain"])?.trim().is_empty() {
@@ -271,7 +816,10 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
         Err(why) if why.contains("already exists") => {
             let address = run(root, "gh", &["repo", "view", name, "--json", "sshUrl", "--jq", ".sshUrl"])?;
             run(root, "git", &["remote", "add", "origin", address.trim()])?;
-            run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).map_err(|_| format!("GitHub has a repository called {name} with other things in it. Choose another name."))?;
+            if run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).is_err() {
+                let _ = run(root, "git", &["remote", "remove", "origin"]);
+                return Err(format!("GitHub has a repository called {name} with other things in it. Choose another name."));
+            }
         }
         made => drop(made?),
     }
@@ -299,9 +847,9 @@ fn only_books(root: &Path) -> Result<(), String> {
     let file = root.join(RECORDS);
     // A repository of book files with no records has nothing of a reader in it.
     let Ok(text) = fs::read_to_string(&file) else { return Ok(()) };
-    let mut records: Row = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
+    let mut records: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
     records.retain(|part, _| ABOUT_BOOKS.contains(&part.as_str()));
-    for book in records.get_mut("books").and_then(Value::as_array_mut).into_iter().flatten() {
+    for book in records.get_mut("books").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
         if let Some(fields) = book.as_object_mut() {
             fields.retain(|field, _| ABOUT_A_BOOK.contains(&field.as_str()));
         }
@@ -314,6 +862,7 @@ mod tests {
     use super::*;
     use crate::book::Meta;
     use crate::library::db::{Highlight, Place, Read, Status};
+    use serde_json::{Value, json};
 
     const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
 
@@ -357,6 +906,38 @@ mod tests {
         assert_eq!((marks.len(), marks[0].note.as_str(), marks[0].start), (1, "A yawl.", place));
         assert_eq!(copy.db.reading().unwrap()[0].seconds, 600);
         assert_eq!(copy.db.setting("layout").as_deref(), Some("table"));
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn backup_keeps_distinct_covers_escaped_excludes_and_resilient_import() {
+        assert_ne!(cover_file("A/B.fb2"), cover_file("A__B.fb2"));
+        assert_eq!(escape_exclude("Anthology [Vol 1].epub"), "/Anthology \\[Vol 1\\].epub\n");
+
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-inv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        let book = "<FictionBook><description><title-info><book-title>T</book-title></title-info></description><body><section><p>Hi.</p></section></body></FictionBook>";
+        fs::create_dir_all(scratch.join("A")).unwrap();
+        fs::write(scratch.join("A/B.fb2"), book).unwrap();
+        fs::write(scratch.join("A__B.fb2"), book).unwrap();
+        lib.sync(10).unwrap();
+        for b in lib.db.books().unwrap() {
+            lib.db.set_cover(b.id, b.path.as_bytes()).unwrap();
+        }
+        export(&lib).unwrap();
+        let covers: Vec<_> = fs::read_dir(scratch.join(COVERS)).unwrap().flatten().collect();
+        assert_eq!(covers.len(), 2);
+
+        // Missing custom column row is skipped and `"id"` in books JSON is ignored.
+        let mut records: Value = serde_json::from_str(&fs::read_to_string(scratch.join(RECORDS)).unwrap()).unwrap();
+        records["books"][0]["id"] = json!(999);
+        records["cells"] = json!([{"book": "A/B.fb2", "col": "Missing", "value": "x"}]);
+        records["tags"] = json!([{"book": "A/B.fb2", "tag": "sea"}]);
+        fs::write(scratch.join(RECORDS), serde_json::to_string(&records).unwrap()).unwrap();
+        import(&lib).unwrap();
+        let b = lib.db.books().unwrap().into_iter().find(|b| b.path == "A/B.fb2").unwrap();
+        assert_eq!(b.tags, ["sea"]);
         let _ = fs::remove_dir_all(&scratch);
     }
 

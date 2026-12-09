@@ -3,6 +3,7 @@
 
 use super::html::{self, Token};
 use super::{Book, Chapter, ImageStore, Meta, TocEntry};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -139,25 +140,41 @@ fn trailing(record: &[u8], flags: usize) -> usize {
 
 /// PalmDOC compression: literals, a space joined to a letter, and copies from the last 2 KB.
 fn unpack(record: &[u8], out: &mut Vec<u8>) {
+    let len = record.len();
     let mut i = 0;
-    while let Some(&c) = record.get(i) {
+    while i < len {
+        let c = record[i];
         i += 1;
         match c {
             1..=8 => {
-                let end = (i + c as usize).min(record.len());
+                let end = (i + c as usize).min(len);
                 out.extend_from_slice(&record[i..end]);
                 i = end;
             }
             0 | 9..=0x7F => out.push(c),
-            0xC0..=0xFF => out.extend([b' ', c ^ 0x80]),
+            0xC0..=0xFF => {
+                out.push(b' ');
+                out.push(c ^ 0x80);
+            }
             0x80..=0xBF => {
-                let Some(&next) = record.get(i) else { break };
+                if i >= len {
+                    break;
+                }
+                let next = record[i];
                 i += 1;
                 let pair = (c as usize) << 8 | next as usize;
                 let (back, length) = ((pair >> 3) & 0x7FF, (pair & 7) + 3);
-                for _ in 0..length {
-                    let Some(at) = out.len().checked_sub(back).filter(|_| back > 0) else { break };
-                    out.push(out[at]);
+                if back == 0 || back > out.len() {
+                    continue;
+                }
+                let start = out.len() - back;
+                if back >= length {
+                    out.extend_from_within(start..start + length);
+                } else {
+                    for j in 0..length {
+                        let b = out[start + j];
+                        out.push(b);
+                    }
                 }
             }
         }
@@ -204,6 +221,7 @@ impl Huff {
     }
 
     fn unpack_into(&mut self, data: &[u8], depth: usize, out: &mut Vec<u8>) {
+        const MAX_OUTPUT: usize = 64 * 1024 * 1024;
         let mut left = data.len() as i64 * 8;
         let window = |at: usize| -> u64 {
             let mut buf = [0u8; 8];
@@ -214,7 +232,7 @@ impl Huff {
             u64::from_be_bytes(buf)
         };
         let (mut at, mut bits, mut x) = (0usize, 32i64, window(0));
-        while depth < 32 {
+        while depth < 32 && out.len() < MAX_OUTPUT {
             if bits <= 0 {
                 at += 4;
                 if at > data.len() {
@@ -258,9 +276,9 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let flow = (0..file.starts.len()).filter_map(|i| file.record(i)).find(|r| r.starts_with(b"FDST")).and_then(|fdst| be32(fdst, be32(fdst, 4)? + 4));
     let kf8 = flow.is_some();
     let (body, sheets) = raw.split_at(flow.unwrap_or(raw.len()).min(raw.len()));
-    let decode = |bytes: &[u8]| if file.utf8 { String::from_utf8_lossy(bytes).into_owned() } else { encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned() };
-    let text = decode(body);
-    let styles = html::Styles::parse(&decode(sheets));
+    let text = decode_bytes(body, file.utf8);
+    let valid_utf8 = file.utf8 && matches!(text, Cow::Borrowed(_));
+    let styles = if sheets.is_empty() { html::Styles::default() } else { html::Styles::parse(&decode_bytes(sheets, file.utf8)) };
     let first = |kind: u32| file.exth(kind).next().unwrap_or_default();
     let meta = Meta {
         title: Some(first(EXTH_TITLE)).filter(|t| !t.is_empty()).unwrap_or_else(|| file.name.clone()),
@@ -308,10 +326,21 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         return Ok(book);
     }
     // An old file's links and contents page point at byte positions in the markup as stored.
-    let contents = toc_links(&text);
+    let toc_at = toc_filepos(&text).map(|at| {
+        if valid_utf8 {
+            at
+        } else {
+            *decoded_offsets(body, file.utf8, std::iter::once(at)).get(&at).unwrap_or(&at)
+        }
+    });
+    let contents = toc_at.map_or_else(Vec::new, |at| toc_links_at(&text, at));
     let stored = |link: &html::Link| link.href.strip_prefix("filepos:").and_then(|at| at.parse::<usize>().ok());
-    let wanted = book.chapters.iter().flat_map(|c| &c.blocks).flat_map(|b| &b.links).filter_map(stored).chain(contents.iter().map(|c| c.1));
-    let shifted = if file.utf8 { BTreeMap::new() } else { decoded_offsets(body, wanted) };
+    let shifted = if valid_utf8 {
+        BTreeMap::new()
+    } else {
+        let wanted = book.chapters.iter().flat_map(|c| &c.blocks).flat_map(|b| &b.links).filter_map(stored).chain(contents.iter().map(|c| c.1));
+        decoded_offsets(body, file.utf8, wanted)
+    };
     let find = |filepos: usize| {
         let at = placed.partition_point(|(start, _)| *start <= *shifted.get(&filepos).unwrap_or(&filepos)).checked_sub(1)?;
         let chapter = placed[at].1;
@@ -328,6 +357,14 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     Ok(book)
 }
 
+fn decode_bytes(bytes: &[u8], utf8: bool) -> Cow<'_, str> {
+    if utf8 {
+        String::from_utf8_lossy(bytes)
+    } else {
+        encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0
+    }
+}
+
 /// Extra UTF-8 bytes a Windows-1252 byte 0x80..=0xFF adds beyond 1.
 fn win1252_extra(byte: u8) -> usize {
     if byte < 0x80 {
@@ -342,10 +379,50 @@ fn win1252_extra(byte: u8) -> usize {
     if byte < 0xA0 { LOW[(byte - 0x80) as usize] as usize } else { 1 }
 }
 
-/// Where byte positions of Windows-1252 text land once it is decoded: a byte above 0x7F
-/// becomes two or three.
-fn decoded_offsets(stored: &[u8], wanted: impl Iterator<Item = usize>) -> BTreeMap<usize, usize> {
+/// Where byte positions in stored markup land once decoded to UTF-8.
+fn decoded_offsets(stored: &[u8], utf8: bool, wanted: impl Iterator<Item = usize>) -> BTreeMap<usize, usize> {
+    if utf8 && std::str::from_utf8(stored).is_ok() {
+        return BTreeMap::new();
+    }
     let mut out: BTreeMap<usize, usize> = wanted.map(|at| (at, 0)).collect();
+    if out.is_empty() {
+        return out;
+    }
+    if utf8 {
+        // Invalid UTF-8 sequences become 3-byte U+FFFD under `from_utf8_lossy`.
+        let mut keys = out.iter_mut().peekable();
+        let (mut raw_pos, mut dec_pos) = (0usize, 0usize);
+        for chunk in stored.utf8_chunks() {
+            let valid_end = raw_pos + chunk.valid().len();
+            while let Some(pair) = keys.peek_mut() {
+                let at = *pair.0;
+                if at > valid_end {
+                    break;
+                }
+                *pair.1 = dec_pos + (at - raw_pos);
+                keys.next();
+            }
+            raw_pos = valid_end;
+            dec_pos += chunk.valid().len();
+            if !chunk.invalid().is_empty() {
+                let bad_end = raw_pos + chunk.invalid().len();
+                while let Some(pair) = keys.peek_mut() {
+                    let at = *pair.0;
+                    if at > bad_end {
+                        break;
+                    }
+                    *pair.1 = if at == bad_end { dec_pos + 3 } else { dec_pos };
+                    keys.next();
+                }
+                raw_pos = bad_end;
+                dec_pos += 3;
+            }
+        }
+        for (_, landed) in keys {
+            *landed = dec_pos;
+        }
+        return out;
+    }
     let (mut from, mut grown) = (0, 0);
     for (at, landed) in out.iter_mut() {
         let at = (*at).min(stored.len());
@@ -381,27 +458,59 @@ pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
 /// The byte ranges of the book's parts: a KF8 file strings whole XHTML documents together,
 /// an older one marks page breaks.
 fn parts(text: &str, kf8: bool) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let needle: &[u8] = if kf8 { b"<html" } else { b"<mbp:pagebreak" };
     let mut cuts = vec![0];
-    for token in html::tokens(text) {
-        let Token::Tag(tag) = token else { continue };
-        let cut = if kf8 { tag.name == "html" && !tag.close } else { tag.name == "mbp:pagebreak" };
-        if cut && tag.at > 0 {
-            cuts.push(tag.at);
+    let mut pos = 0;
+    while pos + needle.len() <= bytes.len() {
+        let Some(rel) = html::find_ascii_ci(&bytes[pos..], needle) else { break };
+        let at = pos + rel;
+        let after = bytes.get(at + needle.len()).copied();
+        let delim = after.is_none_or(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace());
+        if delim && at > 0 {
+            cuts.push(at);
         }
+        pos = at + needle.len();
     }
     cuts.push(text.len());
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
+fn toc_filepos(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let needle = b"<reference";
+    let mut pos = 0;
+    while pos + needle.len() <= bytes.len() {
+        let Some(rel) = html::find_ascii_ci(&bytes[pos..], needle) else { return None };
+        let at = pos + rel;
+        let after = bytes.get(at + needle.len()).copied();
+        if after.is_none_or(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace()) {
+            let end = html::tag_end(&bytes[at..]);
+            if let Some(Token::Tag(tag)) = html::tokens(&text[at..at + end]).next()
+                && tag.attr("type").as_deref() == Some("toc")
+            {
+                return tag.attr("filepos").and_then(|p| p.trim().parse::<usize>().ok());
+            }
+            pos = at + end;
+        } else {
+            pos = at + needle.len();
+        }
+    }
+    None
+}
+
 /// A Mobipocket table of contents is a page of links, each to a byte position in the text.
 /// The guide says where that page is.
+#[cfg(test)]
 fn toc_links(text: &str) -> Vec<(String, usize)> {
+    toc_filepos(text).map_or_else(Vec::new, |at| toc_links_at(text, at))
+}
+
+fn toc_links_at(text: &str, mut toc_at: usize) -> Vec<(String, usize)> {
+    if toc_at >= text.len() {
+        return Vec::new();
+    }
     let filepos = |tag: &html::Tag| tag.attr("filepos").and_then(|p| p.trim().parse::<usize>().ok());
-    let toc_at = html::tokens(text).find_map(|t| match t {
-        Token::Tag(tag) if tag.name == "reference" && tag.attr("type").as_deref() == Some("toc") => filepos(&tag),
-        _ => None,
-    });
-    let Some(mut toc_at) = toc_at.filter(|at| *at < text.len()) else { return Vec::new() };
     while !text.is_char_boundary(toc_at) {
         toc_at += 1;
     }
@@ -516,5 +625,38 @@ mod tests {
             let extra = if b >= 0x80 { win1252_extra(b) } else { 0 };
             assert_eq!(1 + extra, decoded.len(), "byte 0x{b:02x}");
         }
+    }
+
+    #[test]
+    fn toc_and_links_track_shifted_win1252_bom_and_lossy_utf8_offsets() {
+        let mut body = b"<guide><reference type=\"toc\" filepos=0000000000 /></guide>".to_vec();
+        let first_block = body.len();
+        body.extend_from_slice(b"<p>");
+        body.extend_from_slice(&[0x97u8; 40]);
+        body.extend_from_slice(format!("<a filepos={first_block:010}>NotTOC</a></p><mbp:pagebreak/>").as_bytes());
+        let toc_at = body.len();
+        body.extend_from_slice(format!("<p><a filepos={first_block:010}>Real TOC</a></p><mbp:pagebreak/><p>End</p>").as_bytes());
+        body[37..47].copy_from_slice(format!("{toc_at:010}").as_bytes());
+        let book = read(mobi(&[&body], 0, 1252)).unwrap();
+        assert_eq!(book.toc.len(), 1);
+        assert_eq!(book.toc[0].title, "Real TOC");
+
+        let prefix = b"\xEF\xBB\xBF<p><a filepos=";
+        let mid = b">go</a><p>a<p>b</p>";
+        let target = prefix.len() + 10 + b">go</a>".len();
+        let mut bom = prefix.to_vec();
+        bom.extend_from_slice(format!("{target:010}").as_bytes());
+        bom.extend_from_slice(mid);
+        let bom_book = read(mobi(&[&bom], 0, 1252)).unwrap();
+        // `\xEF\xBB\xBF` is literal Win-1252 text (`ï»¿`) as block 0; the link is block 1 pointing to block 2 (`a`).
+        assert_eq!(bom_book.chapters[0].blocks[1].links[0].to, Some((0, 2)));
+
+        let bad_prefix = b"<p>\xFF\xFF\xFF<a filepos=";
+        let bad_target = bad_prefix.len() + 10 + b">go</a>".len();
+        let mut lossy = bad_prefix.to_vec();
+        lossy.extend_from_slice(format!("{bad_target:010}").as_bytes());
+        lossy.extend_from_slice(mid);
+        let lossy_book = read(mobi(&[&lossy], 0, 65001)).unwrap();
+        assert_eq!(lossy_book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
     }
 }
