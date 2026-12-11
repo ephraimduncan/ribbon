@@ -24,6 +24,9 @@ fn main() {
         if let Some(folder) = after("--survey") {
             return demo::survey(std::path::Path::new(&folder), after("--dump").as_deref());
         }
+        if let Some(folder) = after("--search") {
+            return demo::search(std::path::Path::new(&folder), &after("--for").unwrap_or_default(), after("--book").and_then(|id| id.parse().ok()));
+        }
     }
     let spec = AppSpec::<App> {
         min_size: Some((960.0, 600.0)),
@@ -56,6 +59,7 @@ fn main() {
         setup: Some(|s: &mut App, waker| {
             s.waker = Some(waker);
             s.resume_backup();
+            s.keep_text_index();
         }),
         poll: Some(|s: &mut App, clock, tx| {
             let copied = s.take_in_next();

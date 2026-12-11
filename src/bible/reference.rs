@@ -1,20 +1,32 @@
 use super::books::{BOOKS, Book, Passage};
+use std::ops::Range;
 
 pub fn find(text: &str) -> Option<Passage> {
-    let mut before = ' ';
-    for (at, c) in text.char_indices() {
-        if !before.is_alphanumeric()
-            && c.is_alphanumeric()
-            && let Some(passage) = BOOKS.iter().enumerate().find_map(|(book, named)| passage(Scan(&text[at..]), book, named))
-        {
-            return Some(passage);
-        }
-        before = c;
-    }
-    None
+    all(text).next().map(|(_, passage)| passage)
 }
 
-fn passage(mut scan: Scan, book: usize, named: &Book) -> Option<Passage> {
+/// Each reference in the text, with the bytes it takes.
+pub fn all(text: &str) -> impl Iterator<Item = (Range<usize>, Passage)> + '_ {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let mut before = text[..from].chars().next_back().unwrap_or(' ');
+        for (at, c) in text[from..].char_indices() {
+            let at = from + at;
+            if !before.is_alphanumeric()
+                && c.is_alphanumeric()
+                && let Some((passage, rest)) = BOOKS.iter().enumerate().find_map(|(book, named)| passage(Scan(&text[at..]), book, named))
+            {
+                from = text.len() - rest.len();
+                return Some((at..from, passage));
+            }
+            before = c;
+        }
+        from = text.len();
+        None
+    })
+}
+
+fn passage<'a>(mut scan: Scan<'a>, book: usize, named: &Book) -> Option<(Passage, &'a str)> {
     scan.name(named)?;
     scan.eat(&["."]);
     scan.spaces();
@@ -24,12 +36,12 @@ fn passage(mut scan: Scan, book: usize, named: &Book) -> Option<Passage> {
         scan.number()
     });
     if named.chapters == 1 && verse.is_none() {
-        return Some(Passage { book, chapter: 1, verses: vec![first] });
+        return Some((Passage { book, chapter: 1, verses: vec![first] }, scan.0));
     }
     if first < 1 || first > named.chapters {
         return None;
     }
-    let Some(verse) = verse else { return Some(Passage::chapter(book, first)) };
+    let Some(verse) = verse else { return Some((Passage::chapter(book, first), scan.0)) };
     let last = scan.attempt(|scan| {
         scan.spaces();
         scan.eat(&["-", "–", "—"]).then_some(())?;
@@ -48,7 +60,7 @@ fn passage(mut scan: Scan, book: usize, named: &Book) -> Option<Passage> {
     }) {
         verses.push(more);
     }
-    Some(Passage { book, chapter: first, verses })
+    Some((Passage { book, chapter: first, verses }, scan.0))
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +189,14 @@ mod tests {
         assert_eq!(found("Jude 3"), "Jude 1:3");
         assert_eq!(found("Philemon 6"), "Philemon 1:6");
         assert_eq!(found("Jude 1:3"), "Jude 1:3");
+    }
+
+    #[test]
+    fn every_reference_in_a_text_is_found_once() {
+        let text = "Read John 3:16, 17 and 1 Cor. 13:4-7, then Ps 23.";
+        let found: Vec<(&str, String)> = all(text).map(|(at, passage)| (&text[at], passage.label())).collect();
+        assert_eq!(found, [("John 3:16, 17", "John 3:16–17".to_string()), ("1 Cor. 13:4-7", "1 Corinthians 13:4–7".to_string()), ("Ps 23", "Psalm 23".to_string())]);
+        assert_eq!(all("no references here").count(), 0);
     }
 
     #[test]

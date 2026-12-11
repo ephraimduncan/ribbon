@@ -6,10 +6,12 @@ use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
 use crate::library::search::{Context, Query, contains_ci};
+use crate::library::text::{Indexer, Listed};
 use crate::reader::Reader;
 use rune::{Pixels, TextEdit, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -260,6 +262,7 @@ pub struct App {
     ask_backup: Option<std::sync::mpsc::Sender<()>>,
     backup_seen: Backup,
     restoring: Option<Receiver<Result<PathBuf, String>>>,
+    indexer: Option<Indexer>,
     pub waker: Option<Waker>,
     pub demo: bool,
 }
@@ -270,6 +273,13 @@ pub fn now() -> i64 {
 
 fn config_file() -> Option<PathBuf> {
     Some(rune::dirs::AppDirs::new("Ribbon")?.config().join("config.json"))
+}
+
+/// The full-text index of a library is in the cache folder, not in the library, so that the backup and file sync do not carry it.
+fn index_file(root: &Path) -> Option<PathBuf> {
+    let mut hasher = crate::hash::FastHasher::default();
+    hasher.write(root.as_os_str().as_encoded_bytes());
+    Some(rune::dirs::AppDirs::new("Ribbon")?.cache().join("search").join(format!("{:016x}.db", hasher.finish())))
 }
 
 impl App {
@@ -313,6 +323,7 @@ impl App {
             ask_backup: None,
             backup_seen: Backup::Off,
             restoring: None,
+            indexer: None,
             waker: None,
             demo: false,
         }
@@ -350,6 +361,7 @@ impl App {
                 self.covers.borrow_mut().worker = None;
                 self.covers.borrow_mut().map.clear();
                 self.covers.borrow_mut().order.clear();
+                self.indexer = None;
                 self.screen = Screen::Library;
                 self.refresh();
                 self.resume_backup();
@@ -500,6 +512,22 @@ impl App {
         self.data_rev += 1;
         self.rebuild_index();
         self.selected.retain(|id| self.index.book_pos.contains_key(id));
+        self.keep_text_index();
+    }
+
+    pub fn keep_text_index(&mut self) {
+        if self.demo || self.waker.is_none() {
+            return;
+        }
+        let Some(root) = self.lib.as_ref().map(|lib| lib.root.clone()) else { return };
+        if self.indexer.is_none() {
+            let Some(file) = index_file(&root) else { return };
+            self.indexer = Some(Indexer::start(file, root, |_| {}));
+        }
+        let books = self.data.books.iter().map(|b| Listed { id: b.id, path: b.path.clone(), size: b.size }).collect();
+        if let Some(indexer) = &mut self.indexer {
+            indexer.keep(books);
+        }
     }
 
     fn rebuild_index(&mut self) {

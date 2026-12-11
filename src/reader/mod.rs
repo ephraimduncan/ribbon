@@ -297,14 +297,7 @@ impl Reader {
         }
         let toc_parsed: Vec<(Option<u32>, String)> = book.toc.iter().map(|entry| numbered(&entry.title)).collect();
         let toc_has_numbers = toc_parsed.iter().any(|(n, _)| n.is_some());
-        let toc_labels: Vec<String> = toc_parsed
-            .iter()
-            .map(|(n, rest)| match n {
-                Some(n) if rest.is_empty() => format!("Chapter {n}"),
-                Some(n) => format!("Chapter {n}, {rest}"),
-                None => rest.clone(),
-            })
-            .collect();
+        let toc_labels: Vec<String> = toc_parsed.iter().map(label).collect();
         let toc_sorted = book.toc.windows(2).all(|w| (w[0].chapter, w[0].block) <= (w[1].chapter, w[1].block));
         let pen = lib.db.setting("pen").and_then(|pen| {
             let (tint, stroke) = pen.split_once(',')?;
@@ -950,6 +943,14 @@ fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), ha
 pub fn parse_key(key: &str) -> Option<(usize, usize)> {
     let (chapter, block) = key.rsplit_once('b')?.1.split_once('-')?;
     Some((chapter.parse().ok()?, block.parse().ok()?))
+}
+
+pub fn label((number, name): &(Option<u32>, String)) -> String {
+    match number {
+        Some(n) if name.is_empty() => format!("Chapter {n}"),
+        Some(n) => format!("Chapter {n}, {name}"),
+        None => name.clone(),
+    }
 }
 
 pub fn numbered(title: &str) -> (Option<u32>, String) {
