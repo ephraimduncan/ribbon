@@ -25,6 +25,9 @@ CREATE INDEX verses_of ON verses(bible, chapter);
 CREATE INDEX verses_row ON verses(row);
 ";
 
+/// A quotation of more verses than this counts for its first verses only, so that "Psalm 119:1-176" does not fill the list.
+const MOST_VERSES: u16 = 40;
+
 /// Books parsed at the same time while the index is built.
 const AT_ONCE: usize = 4;
 
@@ -49,6 +52,8 @@ pub struct Hit {
     pub through: f32,
     pub text: String,
     pub marks: Vec<Range<usize>>,
+    /// The found words as bytes of the whole block, where `marks` are bytes of `text`.
+    pub found: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,14 +183,28 @@ impl TextIndex {
             let book = row >> BOOK_BITS;
             let place = Place { chapter: chapter as usize, block: block as usize, offset: start };
             let quote = if quotes_alone(&text, start..end) { self.before(row)? } else { None };
+            let found: Vec<Range<usize>> = std::iter::once(start..end).collect();
             let (text, marks) = match quote {
                 Some(quote) => clip(&quote, &[]),
-                None => clip(&text, std::slice::from_ref(&(start..end))),
+                None => clip(&text, &found),
             };
-            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks };
+            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found };
             cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses: (first..=last).collect() }, hit });
         }
         Ok(cites)
+    }
+
+    /// Each verse of a chapter that the books quote, with the number of books that quote it.
+    pub fn quoted(&self, bible: usize, chapter: u16) -> rusqlite::Result<Vec<(u16, usize)>> {
+        let mut books: std::collections::BTreeMap<u16, crate::hash::FastSet<BookId>> = std::collections::BTreeMap::new();
+        let mut find = self.conn.prepare_cached(&format!("SELECT DISTINCT row >> {BOOK_BITS}, first, last FROM verses WHERE bible = ?1 AND chapter = ?2"))?;
+        for row in find.query_map(params![bible as i64, chapter], |r| Ok((r.get::<_, BookId>(0)?, r.get::<_, u16>(1)?, r.get::<_, u16>(2)?)))? {
+            let (book, first, last) = row?;
+            for verse in first..=last.min(first.saturating_add(MOST_VERSES)) {
+                books.entry(verse).or_default().insert(book);
+            }
+        }
+        Ok(books.into_iter().map(|(verse, books)| (verse, books.len())).collect())
     }
 
     pub fn optimize(&self) -> rusqlite::Result<()> {
@@ -201,11 +220,11 @@ impl TextIndex {
     }
 
     fn marked_hit(&self, row: i64, chapter: i64, block: i64, through: i64, marked: &str) -> rusqlite::Result<Hit> {
-        let (text, marks) = unmark(marked);
+        let (whole, found) = unmark(marked);
         let book = row >> BOOK_BITS;
-        let place = Place { chapter: chapter as usize, block: block as usize, offset: marks.first().map_or(0, |m| m.start) };
-        let (text, marks) = clip(&text, &marks);
-        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks })
+        let place = Place { chapter: chapter as usize, block: block as usize, offset: found.first().map_or(0, |m| m.start) };
+        let (text, marks) = clip(&whole, &found);
+        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found })
     }
 
     fn head(&self, book: BookId, place: Place) -> rusqlite::Result<String> {
@@ -459,6 +478,7 @@ mod tests {
         let hit = &found[0].hits[0];
         assert_eq!(hit.place, Place { chapter: 1, block: 1, offset: text.find("prays").unwrap() });
         assert_eq!(marked(hit), ["prays", "Praying"]);
+        assert_eq!(hit.found.iter().map(|m| &text[m.clone()]).collect::<Vec<_>>(), ["prays", "Praying"]);
         assert_eq!(hit.head, "Chapter 2, Prayer");
         assert!(hit.through > 0.0 && hit.through < 1.0);
     }
@@ -579,5 +599,7 @@ mod tests {
         assert_eq!(cites[0].hit.head, "Chapter 3, Greater Works");
         assert_eq!(index.citing(&reference::find("John 14:13").unwrap()).unwrap().len(), 1);
         assert!(index.citing(&reference::find("Acts 2").unwrap()).unwrap().is_empty());
+        index.add(&listed(8), &book(&[("One", &["See John 14:12-14."])])).unwrap();
+        assert_eq!(index.quoted(john.book, 14).unwrap(), [(12, 2), (13, 2), (14, 1)]);
     }
 }

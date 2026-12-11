@@ -14,6 +14,7 @@ use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
 
@@ -135,6 +136,13 @@ pub struct Found {
     pub place: Place,
     pub label: String,
     pub snippet: String,
+    pub marks: Vec<Range<usize>>,
+}
+
+/// The words that a search of the library found in the block where the book opened.
+pub struct Sought {
+    pub place: Place,
+    pub words: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +186,7 @@ pub struct Reader {
     pub undo: Vec<i64>,
     pub find: TextEdit,
     pub found: Vec<Found>,
+    pub sought: Option<Sought>,
     pub auto: bool,
     pub swipe: f32,
     pub window: Cell<(f32, f32)>,
@@ -330,6 +339,7 @@ impl Reader {
             zen: false,
             undo: Vec::new(),
             find: TextEdit::new(""),
+            sought: None,
             found: Vec::new(),
             auto: false,
             swipe: 0.0,
@@ -823,7 +833,9 @@ impl Reader {
                         slice.to_string()
                     };
                     let place = Place { chapter, block, offset };
-                    found.push(Found { place, label: self.label_at(place), snippet });
+                    let at = offset - from;
+                    let marks = (at + nlen <= snippet.len() && snippet.is_char_boundary(at) && snippet.is_char_boundary(at + nlen)).then_some(at..at + nlen).into_iter().collect();
+                    found.push(Found { place, label: self.label_at(place), snippet, marks });
                     found.len() >= 300
                 };
                 if ascii && !has_special_ascii_lower(hay, has_i, has_k) {

@@ -10,6 +10,7 @@ mod keys;
 mod library;
 mod reader;
 mod state;
+mod text_search;
 mod theme;
 mod ui;
 mod views;
@@ -42,6 +43,7 @@ fn main() {
             ("reader-scroll", demo::reader_scroll),
             ("reader-night", demo::reader_night),
             ("reader-bible", demo::reader_bible),
+            ("text", demo::text),
             ("fetch", demo::fetch),
             ("stats", demo::stats),
             ("book-stats", demo::book_stats),
@@ -70,7 +72,8 @@ fn main() {
             let fetched = fetch::poll(s);
             let found = find::poll(s);
             let restored = s.finish_restore();
-            copied || read || fetched || found || restored || s.backup_news()
+            let searched = text_search::poll(s);
+            copied || read || fetched || found || restored || searched || s.backup_news()
         }),
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)

@@ -490,7 +490,8 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 }
             }
             let marks_sig = if mark_count == 0 { 0 } else { hasher.finish() };
-            memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p, marks_sig, mark_count), || {
+            let sought = r.sought.as_ref().filter(|sought| (sought.place.chapter, sought.place.block) == (chapter, index)).map(|sought| &sought.words);
+            memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p, marks_sig, mark_count, sought), || {
                 let heading = laid.shape == Shape::Heading;
                 let quote = laid.shape == Shape::Text { quote: true };
                 let src_block = &r.book.chapters[chapter].blocks[index];
@@ -545,7 +546,8 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 for hyphen in &composed.hyphens {
                     words = words.uncopied(hyphen.clone());
                 }
-                let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink));
+                let found = sought.into_iter().flatten().map(|range| TextHighlight::new(composed.display_at(range.start)..composed.display_at(range.end), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
+                let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)).chain(found);
                 let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
                 if heading {
                     el().key(key.clone()).w(width).pt(ty.line).child(words.key("words"))
@@ -882,7 +884,7 @@ fn found(r: &Reader) -> El {
                 }
                 let Some(hit) = r.found.get(i - 1) else { return el() };
                 col().key(format!("found-{}", i - 1)).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
-                    .child(text(&hit.snippet).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3))
+                    .child(rich(&hit.snippet, Vec::new()).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3).text_highlights(hit.marks.iter().map(|m| TextHighlight::new(m.clone(), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink))))
                     .child(text(&hit.label).font(face(12.0, 400.0, 16.0)).color(p.label).w_full().truncate())
                     .on_press_tx(go_to(hit.place))
             },

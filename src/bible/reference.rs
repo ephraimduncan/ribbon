@@ -5,6 +5,12 @@ pub fn find(text: &str) -> Option<Passage> {
     all(text).next().map(|(_, passage)| passage)
 }
 
+/// The reference that is all of the text, such as a search for "John 14:12".
+pub fn whole(text: &str) -> Option<Passage> {
+    let text = text.trim();
+    all(text).next().filter(|(at, _)| at.start == 0 && at.end == text.len()).map(|(_, passage)| passage)
+}
+
 /// Each reference in the text, with the bytes it takes.
 pub fn all(text: &str) -> impl Iterator<Item = (Range<usize>, Passage)> + '_ {
     let mut from = 0;
@@ -197,6 +203,14 @@ mod tests {
         let found: Vec<(&str, String)> = all(text).map(|(at, passage)| (&text[at], passage.label())).collect();
         assert_eq!(found, [("John 3:16, 17", "John 3:16–17".to_string()), ("1 Cor. 13:4-7", "1 Corinthians 13:4–7".to_string()), ("Ps 23", "Psalm 23".to_string())]);
         assert_eq!(all("no references here").count(), 0);
+    }
+
+    #[test]
+    fn a_reference_is_whole_only_when_it_is_all_of_the_text() {
+        assert_eq!(whole(" John 14:12 ").map(|p| p.label()), Some("John 14:12".into()));
+        assert_eq!(whole("Psalm 23").map(|p| p.label()), Some("Psalm 23".into()));
+        assert_eq!(whole("loyalty John 14:12"), None);
+        assert_eq!(whole("John 14:12 greater works"), None);
     }
 
     #[test]

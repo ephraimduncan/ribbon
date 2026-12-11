@@ -52,8 +52,10 @@ pub fn switch(s: &mut App) {
     });
 }
 
-fn show(s: &mut App, passage: Passage, tx: &mut Tx) {
+pub fn show(s: &mut App, passage: Passage, tx: &mut Tx) {
+    let quoted = s.text.as_ref().map(|t| t.quoted(&passage)).unwrap_or_default();
     act(s, |r, lib, _| {
+        r.bible.quoted = quoted;
         r.bible.go(&lib.db, passage);
         r.retype();
         land(r, tx);
@@ -156,6 +158,7 @@ fn chapter(r: &Reader, p: &Palette) -> El {
         .child(text(&title).font(name).color(p.ink).ml(INSET).mt(10.0).mb(28.0))
         .children(runs.is_empty().then(|| text(format!("This version does not have {title}.")).font(italic(size, line)).color(p.label).ml(INSET)))
         .children(runs.iter().map(|run| verse(r, p, run, font)))
+        .children(quoted(r, p, &title))
         .child(row().pl(INSET - 10.0).pt(28.0).justify_between().children(step("bible-before", false)).child(el().grow(1.0)).children(step("bible-after", true)))
         .selection_group(true)
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
@@ -167,6 +170,20 @@ fn chapter(r: &Reader, p: &Palette) -> El {
                 tx.live_only();
             }
         })
+}
+
+fn quoted(r: &Reader, p: &Palette, title: &str) -> Option<El> {
+    (!r.bible.quoted.is_empty()).then(|| {
+        let rows = r.bible.quoted.iter().map(|&(verse, books)| {
+            let name = format!("{title}:{verse}");
+            let ask = name.clone();
+            ui::nav_row(format!("quoted-{verse}"), &name, crate::views::plural(books, "book", "books"), false, p)
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| crate::text_search::ask_from_reader(s, ask.clone(), tx))
+        });
+        col().key("quoted").ml(INSET).mr(-8.0).mt(36.0).pt(18.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
+            .child(text(format!("Verses of {title} that your books quote")).font(italic(12.0, 16.0)).color(p.label).ml(8.0).mb(8.0))
+            .children(rows)
+    })
 }
 
 fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {

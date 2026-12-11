@@ -6,8 +6,9 @@ use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
 use crate::library::search::{Context, Query, contains_ci};
-use crate::library::text::{Indexer, Listed};
+use crate::library::text::{Indexer, Listed, Progress};
 use crate::reader::Reader;
+use crate::text_search::TextSearch;
 use rune::{Pixels, TextEdit, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
@@ -33,6 +34,7 @@ pub enum Nav {
     Want,
     Finished,
     Highlights,
+    Text,
     Stats,
     Shelf(String),
     Series(String),
@@ -263,6 +265,7 @@ pub struct App {
     backup_seen: Backup,
     restoring: Option<Receiver<Result<PathBuf, String>>>,
     indexer: Option<Indexer>,
+    pub text: Option<TextSearch>,
     pub waker: Option<Waker>,
     pub demo: bool,
 }
@@ -324,6 +327,7 @@ impl App {
             backup_seen: Backup::Off,
             restoring: None,
             indexer: None,
+            text: None,
             waker: None,
             demo: false,
         }
@@ -362,6 +366,7 @@ impl App {
                 self.covers.borrow_mut().map.clear();
                 self.covers.borrow_mut().order.clear();
                 self.indexer = None;
+                self.text = None;
                 self.screen = Screen::Library;
                 self.refresh();
                 self.resume_backup();
@@ -522,7 +527,17 @@ impl App {
         let Some(root) = self.lib.as_ref().map(|lib| lib.root.clone()) else { return };
         if self.indexer.is_none() {
             let Some(file) = index_file(&root) else { return };
-            self.indexer = Some(Indexer::start(file, root, |_| {}));
+            let reading = Arc::new(Mutex::new(Progress::default()));
+            let (told, waker) = (reading.clone(), self.waker.clone());
+            self.text = Some(TextSearch::start(&file, reading, self.waker.clone()));
+            self.indexer = Some(Indexer::start(file, root, move |progress| {
+                if let Ok(mut reading) = told.lock() {
+                    *reading = progress;
+                }
+                if let Some(wake) = &waker {
+                    wake();
+                }
+            }));
         }
         let books = self.data.books.iter().map(|b| Listed { id: b.id, path: b.path.clone(), size: b.size }).collect();
         if let Some(indexer) = &mut self.indexer {
@@ -625,6 +640,7 @@ impl App {
             Nav::Want => self.index.want,
             Nav::Finished => self.index.finished,
             Nav::Highlights => self.data.highlights.len(),
+            Nav::Text => 0,
             Nav::Shelf(shelf) => self.index.by_shelf.get(shelf.as_str()).copied().unwrap_or(0),
             Nav::Series(series) => self.index.series.binary_search_by(|(s, _)| s.as_str().cmp(series.as_str())).map_or(0, |i| self.index.series[i].1),
             Nav::Search(id) => self.index.by_search.get(id).copied().unwrap_or(0),
@@ -671,7 +687,7 @@ impl App {
             .enumerate()
             .filter(|(_, b)| {
                 let in_nav = match &self.nav {
-                    Nav::All | Nav::Highlights | Nav::Stats => true,
+                    Nav::All | Nav::Highlights | Nav::Text | Nav::Stats => true,
                     Nav::Reading => b.status == Status::Reading,
                     Nav::Want => b.status == Status::Want,
                     Nav::Finished => b.status == Status::Finished,
