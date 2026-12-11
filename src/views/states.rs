@@ -1,6 +1,3 @@
-//! The controls in each of their states, side by side, as the "States and behaviour" board
-//! draws them. A scene for checking the controls against that board; the app never opens it.
-
 use crate::state::App;
 use crate::theme::{self, Palette, face, italic, tracked};
 use crate::ui;

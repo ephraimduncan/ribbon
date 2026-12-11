@@ -1,5 +1,3 @@
-//! Breaks a paragraph into lines, hyphenating where a word would leave a line too loose.
-//!
 //! Rune justifies text but does not hyphenate, so Ribbon picks the breaks itself and hands
 //! Rune a string that can only wrap at those points: spaces inside a line become no-break
 //! spaces, and a word split at a line's end gets a real hyphen.
@@ -13,31 +11,23 @@ pub enum Face {
     Italic,
     Bold,
     BoldItalic,
-    /// The small capitals that open a chapter.
     Caps,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
-    /// The line's text in the source, without the space or newline that ends it.
     pub range: Range<usize>,
-    /// The line ends inside a word, so it shows a hyphen the source does not have.
     pub hyphen: bool,
 }
 
 pub struct Breaker<'a> {
     pub width: f32,
     pub indent: f32,
-    /// Bytes at the start of the text that are in no line: the marker of a list item, which
-    /// stands beside its first line.
     pub skip: usize,
-    /// The width of a piece of text set in a face.
     pub measure: &'a mut dyn FnMut(&str, Face) -> f32,
-    /// Appends byte offsets inside a word where it may be split with a hyphen.
     pub hyphenate: &'a mut dyn FnMut(&str, &mut Vec<usize>),
 }
 
-/// The face of each byte range of `text`, in order and without gaps.
 pub fn faces(text: &str, marks: &[Mark], caps: usize) -> Vec<(Range<usize>, Face)> {
     let len = text.len();
     if len == 0 {
@@ -109,7 +99,6 @@ impl Breaker<'_> {
         let mut face_cursor = 0usize;
 
         let mut start = self.skip;
-        // Width of the line so far, and where its last word ends.
         let (mut used, mut end) = (0.0, start);
         let mut at = start;
         let bytes = text.as_bytes();
@@ -162,7 +151,6 @@ impl Breaker<'_> {
                         word = cut..word.end;
                     }
                     None if end == start => {
-                        // Even the shortest syllable didn't fit on an empty line; place the word whole.
                         used += gap + whole;
                         end = word.end;
                         break;
@@ -213,7 +201,6 @@ impl Breaker<'_> {
         total
     }
 
-    /// The latest point in `word` that still fits in `room`, and whether it needs a hyphen.
     #[allow(clippy::too_many_arguments)]
     fn pick_split(
         &mut self,
@@ -238,28 +225,16 @@ impl Breaker<'_> {
     }
 }
 
+const DASHES: [char; 4] = ['-', '\u{2010}', '\u{2013}', '\u{2014}'];
+
 #[inline]
 pub(super) fn has_break_dash(word: &str) -> bool {
-    let b = word.as_bytes();
-    if b.len() < 3 {
-        return false;
-    }
-    let mid = &b[1..b.len() - 1];
-    if mid.contains(&b'-') {
-        return true;
-    }
-    // Check UTF-8 3-byte dashes: U+2010 (E2 80 90), U+2013 (E2 80 93), U+2014 (E2 80 94).
-    let mut i = 1;
-    while i + 3 < b.len() {
-        if b[i] == 0xE2 && b[i + 1] == 0x80 && matches!(b[i + 2], 0x90 | 0x93 | 0x94) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    let mut inner = word.chars();
+    inner.next();
+    inner.next_back();
+    inner.as_str().contains(DASHES)
 }
 
-/// Where a word may break: after a hyphen or dash it already has, and at its syllables.
 pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usize>), raw: &mut Vec<usize>, out: &mut Vec<(usize, bool)>) {
     out.clear();
     let mut run = 0;
@@ -295,7 +270,7 @@ pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usi
         }
         letters(run, i, out);
         run = i + c.len_utf8();
-        if matches!(c, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}') && i > 0 && run < word.len() {
+        if DASHES.contains(&c) && i > 0 && run < word.len() {
             out.push((run, false));
         }
     }
@@ -306,7 +281,6 @@ pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usi
 mod tests {
     use super::*;
 
-    /// Every character is ten wide, so widths count characters.
     fn lines(text: &str, width: f32, indent: f32) -> Vec<String> {
         let mut measure = |s: &str, _: Face| s.chars().count() as f32 * 10.0;
         let mut hyphenate = |word: &str, out: &mut Vec<usize>| {

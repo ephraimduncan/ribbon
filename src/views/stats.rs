@@ -1,10 +1,8 @@
-//! Reading statistics: how long, how fast and how often, for the whole library and for one
-//! book. The reader counts the time from one move through a book to the next.
-
 use super::cover;
 use crate::actions;
 use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Read, day_of};
+use crate::reader::WORDS_A_MINUTE;
 use crate::state::{App, Sheet};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
 use crate::ui;
@@ -13,7 +11,6 @@ use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-/// What some days of reading add up to.
 #[derive(Default)]
 struct Tally {
     seconds: i64,
@@ -31,14 +28,11 @@ fn tally<'a>(reading: impl IntoIterator<Item = &'a Read>) -> Tally {
 }
 
 impl Tally {
-    /// Words a minute, once there is a minute of reading to measure.
     fn speed(&self) -> Option<i64> {
         (self.seconds >= 60 && self.words > 0).then(|| self.words * 60 / self.seconds)
     }
 }
 
-/// The words a minute that tell how long a book takes: the reader's own in that book once
-/// ten minutes of it are counted, else the reader's own in the whole library, else 250.
 pub struct Pace {
     books: FastMap<BookId, i64>,
     library: i64,
@@ -46,7 +40,7 @@ pub struct Pace {
 
 impl Default for Pace {
     fn default() -> Pace {
-        Pace { books: FastMap::default(), library: 250 }
+        Pace { books: FastMap::default(), library: WORDS_A_MINUTE.into() }
     }
 }
 
@@ -62,7 +56,7 @@ impl Pace {
             entry.0 += read.seconds;
             entry.1 += read.words;
         }
-        let library = if total_seconds >= 60 && total_words > 0 { total_words * 60 / total_seconds } else { 250 };
+        let library = if total_seconds >= 60 && total_words > 0 { total_words * 60 / total_seconds } else { WORDS_A_MINUTE.into() };
         let books = by_book
             .into_iter()
             .filter_map(|(book, (seconds, words))| (seconds >= 600 && words > 0).then(|| (book, words * 60 / seconds)))
@@ -70,14 +64,12 @@ impl Pace {
         Pace { books, library }
     }
 
-    /// How long the whole book takes at that pace, where its words are counted.
     pub fn time_to_read(&self, book: &BookRow) -> Option<String> {
         let speed = self.books.get(&book.id).copied().unwrap_or(self.library);
-        (book.words > 0).then(|| span(book.words as i64 * 60 / speed.max(1)))
+        book.words.map(|words| span(words as i64 * 60 / speed.max(1)))
     }
 }
 
-/// "2 h 5 min", "42 min" or "under a minute".
 fn span(seconds: i64) -> String {
     match seconds / 60 {
         0 if seconds == 0 => "0 min".into(),
@@ -87,7 +79,6 @@ fn span(seconds: i64) -> String {
     }
 }
 
-/// The time read in all, short enough for the sidebar: "12 h" or "40 min".
 pub fn hours_from_seconds(seconds: i64) -> String {
     match seconds / 60 {
         minutes if minutes < 60 => format!("{minutes} min"),
@@ -95,12 +86,10 @@ pub fn hours_from_seconds(seconds: i64) -> String {
     }
 }
 
-/// "1 Dec": a day as `Read::day` counts them.
 fn date(day: i32) -> String {
     chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format("%-d %b").to_string()).unwrap_or_default()
 }
 
-/// "12,345".
 fn grouped(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(n < 0));
@@ -126,7 +115,6 @@ fn figure(name: &str, value: String, p: &Palette) -> El {
         .child(text(name).font(italic(12.0, 16.0)).color(p.label))
 }
 
-/// "1 h", "1 h 30" or "20 min": a length of time, short enough to stand beside a line of a chart.
 fn brief(seconds: i64) -> String {
     match (seconds / 3600, seconds % 3600 / 60) {
         (0, minutes) => format!("{minutes} min"),
@@ -135,11 +123,6 @@ fn brief(seconds: i64) -> String {
     }
 }
 
-/// The time read on each of the last thirty days, as a bar for each day.
-///
-/// The top of the chart is a round length of time, with a line there and at half of it. Today
-/// is in the ribbon's red. The day under the pointer is spelled out over the chart, and the
-/// other days step back.
 fn chart<'a>(reading: impl IntoIterator<Item = &'a Read>, today: i32, pointed: Option<i32>, p: &Palette) -> El {
     const DAYS: usize = 30;
     let mut seconds = [0i64; DAYS];
@@ -163,7 +146,6 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
     let bars = seconds.iter().enumerate().map(|(i, read)| {
         let day = day_of(i);
         let bar = match *read {
-            // A day with no reading keeps its place on the line as a dot.
             0 => el().size(3.0, 3.0).radius(1.5).mb(3.0).fill(p.leader),
             read => el().w_full().max_w(8.0).h((HEIGHT * read as f32 / top as f32).max(3.0)).corners([2.0, 2.0, 0.0, 0.0]).fill(if day == today { theme::ribbon() } else { p.ink }),
         };
@@ -186,7 +168,6 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
     let scale = el().w(GUTTER).h(HEIGHT)
         .child(text(brief(top)).font(small).color(p.label).absolute(10.0, -7.0))
         .child(text(brief(top / 2)).font(small).color(p.label).absolute(10.0, HEIGHT / 2.0 - 7.0));
-    // A date under the first day of each week back from today.
     let dates = (0..DAYS).map(|i| {
         let cell = row().grow(1.0).min_w(0.0).h(14.0);
         match DAYS - 1 - i {
@@ -210,12 +191,10 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         .child(row().pr(GUTTER).children(dates))
 }
 
-/// "Sat 14 Mar": a day as `Read::day` counts them, with its day of the week.
 fn weekday(day: i32) -> String {
     chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format("%a %-d %b").to_string()).unwrap_or_default()
 }
 
-/// The page of the whole library.
 pub fn page(s: &App, p: &Palette) -> El {
     let today = day_of(s.time());
     let st = s.stats_view(today);
@@ -299,7 +278,6 @@ fn stats_row(s: &App, i: usize, today: i32) -> El {
     })
 }
 
-/// The sheet of one book.
 pub fn sheet(s: &App, id: BookId) -> El {
     let p = Palette::day();
     let Some(book) = s.book(id) else { return el() };
@@ -312,8 +290,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
             .child(text(&book.title).font(tracked(face(20.0, 450.0, 26.0), -0.01)).color(p.ink).w_full().wrap().max_lines(2))
             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label))
             .child(text(format!("{:.0}% read", book.progress * 100.0)).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
-    // The library keeps the time left at 250 words a minute. The reader's own speed is truer.
-    let left = read.speed().filter(|_| book.reading.minutes_left > 0).map(|speed| span(i64::from(book.reading.minutes_left) * 250 * 60 / speed.max(1)));
+    let left = read.speed().filter(|_| book.reading.minutes_left > 0).map(|speed| span(i64::from(book.reading.minutes_left) * i64::from(WORDS_A_MINUTE) * 60 / speed.max(1)));
     let days = |day: Option<&i32>| dash(day.map(|day| date(*day)));
     let figures = row().w_full().flex_wrap().gaps(28.0, 24.0)
         .child(figure("Time read", span(read.seconds), &p))
@@ -325,7 +302,6 @@ pub fn sheet(s: &App, id: BookId) -> El {
         .child(figure("Time left at your speed", dash(left), &p))
         .child(figure("The whole book", dash(s.index.pace.time_to_read(book)), &p));
     let close = ui::button("close-stats", "Close", s).on_press(|s: &mut App| s.sheet = None);
-    // Over the reader, the book is open already.
     let buttons = if s.reader.is_some() {
         row().justify_end().child(close.default_button())
     } else {
@@ -345,19 +321,16 @@ mod tests {
     fn a_book_takes_its_words_at_the_readers_own_pace() {
         let read = |book, seconds, words| Read { book, day: 1, seconds, words };
         let book = |id, words| BookRow { id, words, ..BookRow::default() };
-        // Ten minutes in book 1 at 300 words a minute. Two minutes in book 2 are too few to go by.
         let pace = Pace::of(&[read(1, 600, 3_000), read(2, 120, 200)]);
-        assert_eq!(pace.time_to_read(&book(1, 30_000)).as_deref(), Some("1 h 40 min"));
-        // 3,200 words in 12 minutes over the library: 266 words a minute.
-        assert_eq!(pace.time_to_read(&book(2, 26_600)).as_deref(), Some("1 h 40 min"));
-        assert_eq!(pace.time_to_read(&book(3, 0)), None);
-        assert_eq!(Pace::of(&[]).time_to_read(&book(3, 15_000)).as_deref(), Some("1 h 0 min"));
+        assert_eq!(pace.time_to_read(&book(1, Some(30_000))).as_deref(), Some("1 h 40 min"));
+        assert_eq!(pace.time_to_read(&book(2, Some(26_600))).as_deref(), Some("1 h 40 min"));
+        assert_eq!(pace.time_to_read(&book(3, None)), None);
+        assert_eq!(Pace::of(&[]).time_to_read(&book(3, Some(15_000))).as_deref(), Some("1 h 0 min"));
         assert_eq!(grouped(-100), "-100");
         assert_eq!(grouped(-1000), "-1,000");
         assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");
         assert!(!crate::views::time_left(u32::MAX).is_empty());
 
-        // Future reading days stay out of today/week totals, and extreme `today` does not underflow.
         let mut app = App::blank(std::env::temp_dir());
         app.data.reading.push(Read { book: 1, day: 1001, seconds: 500, words: 1000 });
         app.data.reading.push(Read { book: 1, day: 1000, seconds: 120, words: 400 });

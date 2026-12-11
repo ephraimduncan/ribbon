@@ -1,11 +1,7 @@
-//! The books of the Bible, and a place in them.
-
 pub struct Book {
-    /// The name of the book in the files of the versions.
     pub code: &'static str,
     pub name: &'static str,
     pub chapters: u16,
-    /// The short names that people write, in lower case.
     pub short: &'static [&'static str],
 }
 
@@ -84,8 +80,6 @@ pub const BOOKS: [Book; 66] = [
     book("REV", "Revelation", 22, &["revelations", "rev"]),
 ];
 
-/// A chapter of a book, and the verses in it that a reference names. Chapters and verses
-/// count from 1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Passage {
     pub book: usize,
@@ -98,13 +92,11 @@ impl Passage {
         Passage { book, chapter, verses: Vec::new() }
     }
 
-    /// "John 14", or "Psalm 23" for one of the Psalms.
     pub fn chapter_label(&self) -> String {
         let book = &BOOKS[self.book];
         format!("{} {}", if book.code == "PSA" { "Psalm" } else { book.name }, self.chapter)
     }
 
-    /// "John 14:12", "Ezekiel 28:12–13", "1 Kings 1:5, 7".
     pub fn label(&self) -> String {
         let mut runs: Vec<(u16, u16)> = Vec::new();
         for &verse in &self.verses {
@@ -120,7 +112,6 @@ impl Passage {
         format!("{}:{}", self.chapter_label(), verses.join(", "))
     }
 
-    /// The chapter after this one or before it, into the next book at the end of a book.
     pub fn beside(&self, forward: bool) -> Option<Passage> {
         let chapters = BOOKS[self.book].chapters;
         match (forward, self.chapter) {

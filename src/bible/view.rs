@@ -1,5 +1,3 @@
-//! The Bible on screen: the pane beside the book, and the panel that goes to another place.
-
 use super::books::{BOOKS, NEW_TESTAMENT, Passage};
 use super::{Picked, Run, Tab, VERSIONS, WIDTH};
 use crate::library::db::{Stroke, Tint};
@@ -10,18 +8,13 @@ use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, it
 use crate::ui;
 use rune::{Align, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
 
-/// Where the words of a verse start, from the left edge of the list: past the number.
 const INSET: f32 = 46.0;
-/// The panel that goes to another place has six numbers to a row.
 const CELL: f32 = 39.0;
 const CELL_GAP: f32 = 2.0;
 
-/// Opens the Bible at the reference that the reader selected in the book.
 pub fn open(s: &mut App, passage: Passage, tx: &mut Tx) {
     let Some(r) = &mut s.reader else { return };
     let Some(picked) = r.picked.take() else { return };
-    // The Bible takes room from the book, so the text of the book moves. The selected words
-    // stay as far down the window as they were.
     let keep = (!r.bible.open).then(|| r.depth_of(picked.start));
     let pages = r.look.pages();
     if pages && keep.is_some() {
@@ -35,8 +28,6 @@ pub fn open(s: &mut App, passage: Passage, tx: &mut Tx) {
     }
 }
 
-/// Opens the Bible where it last was, or shuts it. The first block on screen keeps its
-/// place while the column of the book changes.
 pub fn toggle(s: &mut App, tx: &mut Tx) {
     let Some(r) = &mut s.reader else { return };
     r.jump = Some(r.place);
@@ -49,7 +40,6 @@ pub fn toggle(s: &mut App, tx: &mut Tx) {
     show(s, place, tx);
 }
 
-/// Turns the Bible on or off in the reader.
 pub fn switch(s: &mut App) {
     act(s, |r, lib, _| {
         r.bible.on = !r.bible.on;
@@ -70,7 +60,6 @@ fn show(s: &mut App, passage: Passage, tx: &mut Tx) {
     });
 }
 
-/// Brings the verse of the passage into view, or the top of a chapter that names no verse.
 fn land(r: &Reader, tx: &mut Tx) {
     let first = r.bible.place.verses.first().and_then(|&verse| r.bible.runs().into_iter().find(|run| run.holds(verse)).map(|run| run.first));
     match first {
@@ -102,7 +91,6 @@ pub fn pane(r: &Reader, p: &Palette) -> El {
             let Some(version) = VERSIONS.iter().position(|version| Some(version.id) == picked) else { return };
             act(s, |r, lib, _| {
                 r.bible.set_version(&lib.db, version);
-                // The verse the reader came for stays in view in the text of the new version.
                 if !r.bible.place.verses.is_empty() {
                     land(r, tx);
                 }
@@ -129,8 +117,6 @@ fn icon_button(key: &'static str, label: &'static str, icon: El, p: &Palette) ->
     ui::pressable(row().key(key).role("button").label(label).size(28.0, 28.0).center().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(icon))
 }
 
-/// The edge of the Bible. A drag on it sets the width, and a double press gives the first
-/// width again.
 fn grip(p: &Palette) -> El {
     el().key("bible-grip").label("Width of the Bible").pin(Some(-3.0), Some(0.0), None, Some(0.0)).w(5.0).hit().cursor(Cursor::ResizeColumn).hover_fill(p.hover())
         .on_drag(|s: &mut App, drag: &mut Drag, _| {
@@ -151,10 +137,8 @@ fn grip(p: &Palette) -> El {
         })
 }
 
-/// The chapter on screen: the name of the version, the name of the chapter, and the verses.
 fn chapter(r: &Reader, p: &Palette) -> El {
     let bible = &r.bible;
-    // The column is narrower than the book's, so the type is a size smaller.
     let size = (r.look.size * 0.89).round();
     let line = (r.look.line() * 0.89).round();
     let font = family(face(size, 400.0, line), r.family(r.look.font));
@@ -176,7 +160,6 @@ fn chapter(r: &Reader, p: &Palette) -> El {
         .selection_group(true)
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
-            // The menu appears on release, not during the drag.
             let picked = if change.dragging() { None } else { change.selection().and_then(Picked::of) };
             if picked != r.bible.picked {
                 r.bible.picked = picked;
@@ -186,8 +169,6 @@ fn chapter(r: &Reader, p: &Palette) -> El {
         })
 }
 
-/// A verse: its number, and its words with the mark the reader put on them. The verse that
-/// a reference names stands on a plinth.
 fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
     let bible = &r.bible;
     let named = bible.place.verses.iter().any(|&verse| run.holds(verse));
@@ -197,23 +178,19 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
     let underline = mark.filter(|mark| mark.1 == Stroke::Underline).map(|(tint, _)| Span::new(0, all).underline(theme::tint(tint).1));
     let words = rich(run.text, underline.into_iter().collect()).font(font).color(p.ink).grow(1.0).min_w(0.0).wrap().selectable(true).selection_color(p.selection()).key("words");
     let words = match mark {
-        // The ink over a band is the day's, so that the words stay dark on a dark page.
         Some((tint, Stroke::Marker)) => words.text_highlights([TextHighlight::new(0..all, theme::tint(tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)]),
         Some((tint, Stroke::Strike)) => words.strike(0, all, Some(theme::tint(tint).1)),
         _ => words,
     };
-    // The number is smaller than the words. A shorter line that starts lower puts it on their first line.
     let figures = tabular(face(12.0, if named { 500.0 } else { 400.0 }, font.line_height - 4.0));
     let cell = row().key(format!("verse-{}", run.first)).w_full().px(8.0).py(2.0).mb((font.size * 0.2).round()).gap(10.0).items_start().radius(RADIUS_CONTROL)
         .child(text(number).font(figures).color(if named { p.ink } else { p.label }).min_w(28.0).mt(4.0).align(Align::End))
         .child(words);
     let cell = if named { cell.fill(p.plinth) } else { cell };
-    // The menu is under the last of the selected verses.
     let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().pin(Some(0.0), None, Some(0.0), Some(-36.0)).justify_center().raise().child(pen_menu(r)));
     cell.children(menu)
 }
 
-/// The menu over selected verses: a colour marks them, and the stroke is the pen's.
 fn pen_menu(r: &Reader) -> El {
     let (tint, stroke) = r.pen;
     let colours = Tint::ALL.into_iter().map(|t| {
@@ -245,7 +222,6 @@ fn pen_menu(r: &Reader) -> El {
         }))
 }
 
-/// The panel over the Bible that goes to another book, chapter or verse.
 fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     let bible = &r.bible;
     let choice = |key: &'static str, name: &'static str, to: Tab| {
@@ -290,7 +266,6 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
             (numbers(&place.chapter_label(), cells.collect()), Some(verses))
         }
     };
-    // The panel is as tall as its numbers need, up to the room under the head of the Bible.
     let tallest = (r.window.get().1 - BAR_HEIGHT - 62.0).min(560.0);
     let height = count.map_or(tallest, |count| {
         let rows = f32::from(count.div_ceil(6).max(1));
@@ -299,8 +274,6 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     let panel = col().key("bible-index").absolute(12.0, 46.0).w(6.0 * CELL + 5.0 * CELL_GAP + 24.0).h(height).px(12.0).pt(12.0).gap(12.0).radius(RADIUS_SHEET).continuous_corners().fill(p.panel)
         .child(tabs)
         .child(col().key("bible-places").w_full().grow(1.0).min_h(0.0).child(list.pb(12.0)).scroll(ScrollSpec::default()))
-        // A press outside the panel puts it away. The buttons over it, in the head of the
-        // Bible, do their own work: one of them is the button that opened the panel.
         .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
             let outside = at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h;
             let head = at.x > -12.0 && (-46.0..0.0).contains(&at.y);
@@ -312,7 +285,6 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     float_panel(panel, p)
 }
 
-/// The books of the two testaments, each with the number of its chapters.
 fn books(r: &Reader, p: &Palette) -> El {
     let here = r.bible.place.book;
     let book = |i: usize| {
@@ -327,7 +299,6 @@ fn books(r: &Reader, p: &Palette) -> El {
                     r.bible.index = Some(Tab::Chapter);
                     return;
                 }
-                // A book of one chapter has no chapters to choose from.
                 r.bible.index = Some(Tab::Verse);
                 show(s, Passage::chapter(i, 1), tx);
             });
@@ -340,7 +311,6 @@ fn books(r: &Reader, p: &Palette) -> El {
         .children((NEW_TESTAMENT..BOOKS.len()).map(book))
 }
 
-/// The label over a part of a list.
 fn part(title: &str, p: &Palette) -> El {
     text(title).font(small_caps(tracked(face(13.0, 500.0, 16.0), 0.06))).color(p.label).px(8.0).pt(4.0).pb(8.0)
 }

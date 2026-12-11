@@ -44,7 +44,6 @@ def oklch(l, c, h):
 
 
 def colour(value):
-    """An (r, g, b, a) tuple for a CSS colour from the board, or a hex from the tree."""
     if not value:
         return None
     token = re.fullmatch(r"var\(--color-([a-z-]+)\)", value)
@@ -76,7 +75,6 @@ def squash(text):
 
 
 def letters(text):
-    """A paragraph by its letters alone: Ribbon adds hyphens where it breaks a word."""
     return re.sub(r"[\W_]+", "", text or "").lower()
 
 
@@ -84,12 +82,10 @@ def same_text(shown, said):
     if squash(shown) == squash(said):
         return True
     a, b = letters(shown), letters(said)
-    # A page shows a paragraph that it cuts whole and clips it; the board holds the visible part.
     return len(b) > 60 and (a == b or a.startswith(b))
 
 
 def within(board, root):
-    """The id of a node and of everything inside it."""
     out = {root}
     grew = True
     while grew:
@@ -100,7 +96,6 @@ def within(board, root):
 
 
 def hidden(board):
-    """Ids of nodes the board draws at no opacity, with everything inside them."""
     out = {n["id"] for n in board["nodes"] if str(n["style"].get("opacity", "1")) == "0"}
     grew = True
     while grew:
@@ -113,10 +108,7 @@ def hidden(board):
 def main():
     board_id, tree_path = sys.argv[1], sys.argv[2]
     renames = dict(pair.split("=") for pair in sys.argv[3:])
-    # "only=ID" checks one part of a board: the node with that id and what is inside it.
     only = renames.pop("only", None)
-    # "inside=KEY" is for a board that the app shows as a dialog: the element with that key is
-    # the frame of the board.
     frame = renames.pop("inside", None)
     board = json.loads((Path(__file__).parent.parent / "design" / "boards.json").read_text())[board_id]
     tree = json.loads(Path(tree_path).read_text())
@@ -139,7 +131,6 @@ def main():
             for old, new in renames.items():
                 said = said.replace(old, new)
             same = [e for e in texts if same_text(e["text"], said)]
-            # An empty field says its placeholder through its label.
             same = same or [e for e in shown if e.get("role") == "textbox" and not e.get("text") and squash(e.get("label")) == squash(said)]
             if not same:
                 missing.append(f'{rect[0]:.0f},{rect[1]:.0f}  "{said[:70]}"')
@@ -149,7 +140,6 @@ def main():
             size = px(style.get("fontSize"), 0)
             faults = []
             if abs(got[0] - rect[0]) > TEXT_SLACK or abs(got[1] - rect[1]) > PLACE:
-                # Right-aligned and centred text is laid out from its box's other edge.
                 if abs(got[0] + got[2] - rect[0] - rect[2]) > TEXT_SLACK or abs(got[1] - rect[1]) > PLACE:
                     faults.append(f"at {got[0]:.1f},{got[1]:.1f} not {rect[0]:.1f},{rect[1]:.1f}")
             if abs(got[3] - rect[3]) > PLACE and el.get("role") != "textbox":

@@ -1,5 +1,3 @@
-//! EPUB 2 and 3: a zip holding an OPF package, XHTML chapters and a table of contents.
-
 use super::html::{self, Token};
 use super::{Block, Book, Chapter, Kind, Meta, TocEntry};
 use crate::hash::FastMap;
@@ -22,7 +20,6 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let package = Package::parse(&opf, &opf_path);
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
-    // Where each spine file landed: its chapter, its first block there and the ids inside it.
     let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
@@ -61,15 +58,12 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     };
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
-    // The last chapter is a file with one note, or some of them.
     let mut notes = false;
     for (path, mut parsed) in read {
         parsed.settle(&usual);
         if parsed.blocks.is_empty() {
             continue;
         }
-        // Some books keep each note in a file of its own. The notes that follow each other
-        // are one chapter, so that they read as a list.
         let note = is_note(&parsed.blocks);
         let (chapter, first) = match book.chapters.last() {
             Some(last) if note && notes => (book.chapters.len() - 1, last.blocks.len()),
@@ -87,7 +81,6 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         }
     }
     let count = book.chapters.len();
-    // The chapter and block a path with a fragment names.
     let find = |href: &str| {
         let (path, fragment) = href.split_once('#').unwrap_or((href, ""));
         let (chapter, first, anchors) = placed.get(path)?;
@@ -112,7 +105,6 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             chapter.title = entry.title.clone();
         }
     }
-    // A book that names no cover often opens with it: a page that is only a picture.
     let opening = || book.chapters.iter().take(3).find_map(|c| match c.blocks.as_slice() {
         [only] => only.image.clone(),
         _ => None,
@@ -123,8 +115,6 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     Ok(book)
 }
 
-/// A file that is one note: a few lines, of which the first starts with the mark that links
-/// back to the note's place in the text.
 fn is_note(blocks: &[Block]) -> bool {
     let marked = |block: &Block| block.links.first().is_some_and(|link| link.range.start == 0 && link.range.len() <= 4);
     blocks.len() <= 4 && blocks.first().is_some_and(marked) && blocks.iter().all(|block| matches!(block.kind, Kind::Para | Kind::Quote))
@@ -143,7 +133,6 @@ struct Package {
 impl Package {
     fn parse(opf: &str, opf_path: &str) -> Package {
         let mut p = Package::default();
-        // id -> (path, media type, properties)
         let mut manifest: FastMap<String, (String, String, String)> = FastMap::default();
         let mut spine_ids = Vec::new();
         let mut ncx_id = None;
@@ -236,8 +225,6 @@ impl Package {
         let pictures = || manifest.iter().filter(|(_, item)| item.1.starts_with("image/"));
         let by_property = pictures().find(|(_, item)| item.2.split_whitespace().any(|p| p == "cover-image"));
         let by_meta = cover_id.and_then(|id| pictures().find(|(item, _)| **item == id));
-        // The metadata can name a cover that the manifest does not have. The picture called
-        // "cover" is the cover then.
         let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
         let by_name = || pictures().filter(|(id, item)| named(id) || named(&item.0)).min_by_key(|(_, item)| (item.0.len(), &item.0));
         p.styles = manifest.values().filter(|item| item.1 == "text/css" || item.0.ends_with(".css")).map(|item| item.0.clone()).collect();
@@ -255,8 +242,6 @@ impl Package {
     }
 }
 
-/// The entries of an NCX file or an EPUB 3 navigation document: title, target path with its
-/// fragment, and depth.
 fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
     let mut out: Vec<(String, String, usize)> = Vec::new();
     let ncx = path.ends_with(".ncx") || source.contains("<navMap");
@@ -264,7 +249,6 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
     for token in html::tokens(source) {
         match token {
             Token::Tag(tag) => match (tag.name.as_ref(), tag.close) {
-                // The title of the document comes before the entries, and is not the start of one.
                 ("navpoint", false) => (depth, label) = (depth + 1, None),
                 ("navpoint", true) => depth = depth.saturating_sub(1),
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
@@ -298,7 +282,6 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
     out
 }
 
-/// `href` as a path from the zip's root, given the file that links to it.
 fn join(from: &str, href: &str) -> String {
     let (href, fragment) = href.split_once('#').map_or((href, None), |(h, f)| (h, Some(f)));
     if href.is_empty() {
@@ -347,7 +330,6 @@ fn percent_decode(s: &str) -> Cow<'_, str> {
 
 pub(crate) const MAX_PREALLOC: usize = 16 * 1024 * 1024;
 
-/// A picture by its path inside the EPUB at `file`.
 pub fn image(file: &std::path::Path, path: &str) -> Option<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(file).ok()?).ok()?;
     let mut entry = zip.by_name(path).ok()?;

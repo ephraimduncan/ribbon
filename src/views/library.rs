@@ -1,5 +1,3 @@
-//! The library: the sidebar, and the covers, the table or the highlights beside it.
-
 use super::{cover, day, megabytes, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookRow, Highlight, Status};
@@ -19,13 +17,11 @@ pub fn view(s: &App) -> El {
         (_, false) if s.table => table(s, &p),
         (_, false) => covers(s, &p),
     };
-    // The page is a sheet of paper on the desk that the sidebar is part of.
     let page = row().grow(1.0).min_w(0.0).h_full().radius(RADIUS_SHEET).continuous_corners().fill(p.wall).child(content);
     let page = theme::page().into_iter().fold(page, El::box_shadow);
     row().key("library").w_full().h_full().fill(p.plinth).child(sidebar(s, &p)).child(row().grow(1.0).min_w(0.0).h_full().py(PAGE_INSET).pr(PAGE_INSET).child(page))
 }
 
-/// The desk that shows around the page.
 const PAGE_INSET: f32 = 6.0;
 
 fn sidebar(s: &App, p: &Palette) -> El {
@@ -54,7 +50,6 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .child(entry("nav-finished".into(), "Finished", Nav::Finished))
             .child(entry("nav-highlights".into(), "Highlights", Nav::Highlights))
             .child(entry("nav-stats".into(), "Statistics", Nav::Stats));
-        // A press on the title of a section folds its rows away. The count of them shows in their place.
         let section = |title: &'static str, count: usize, build_rows: &dyn Fn() -> Vec<El>| {
             let folded = s.folded.contains(title);
             let head = row().key(format!("section-{title}")).role("button").label(title).expanded(!folded).h(28.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
@@ -98,8 +93,6 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .child(text(root).font(face(12.0, 400.0, 17.0)).color(p.ink).truncate_middle())
             .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
             .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
-        // The backup is a row like the rows above it: a name, the leader, and how it stands. A
-        // press starts a backup, or shows why the last one failed.
         let (stands, colour) = match &backup {
             Backup::Off => ("off".to_string(), p.label),
             Backup::Saving => ("saving…".to_string(), p.label),
@@ -121,17 +114,12 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .on_press(|s: &mut App| match s.backup() {
                 Backup::Off => actions::ask_backup(s),
                 Backup::Failed(why) => s.sheet = Some(Sheet::BackupFailed(why)),
-                // A backup that is on its way needs no second one.
                 Backup::Saving => {}
                 Backup::Saved(_) => {
                     s.back_up_soon();
                 }
             });
-        // A line sets the foot apart from the lists, which scroll up to it.
         let rule = el().h(1.0).mx(8.0).mb(4.0).fill(p.hairline);
-        // The places stay where they are. The lists under them scroll when a library has more
-        // shelves and series than the window is tall. Their padding is inside the scroll, so that
-        // the mark of the open row shows at the edge.
         let side = col().key("sidebar").w(232.0).h_full().py(20.0).gap(24.0).fill(p.plinth)
             .child(row().h(12.0).window_drag())
             .child(places.px(12.0))
@@ -149,7 +137,6 @@ fn sidebar(s: &App, p: &Palette) -> El {
 
 const NO_SHELF: &str = "Not on a shelf";
 
-/// Narrows the books on screen to one shelf, or to the books on none.
 fn shelf_filter(s: &App, p: &Palette) -> El {
     let name = match s.shelf.as_deref() {
         None => "All shelves",
@@ -178,7 +165,6 @@ fn add_books(s: &App) -> El {
 
 fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> El {
     let mut left = row().gap(12.0).center_y().child(ui::search_field("search", &s.search, hint, width, |s| &mut s.search));
-    // A shelf's own row in the sidebar already shows that shelf alone.
     if !s.data.shelves.is_empty() && !matches!(s.nav, Nav::Shelf(_)) {
         left = left.child(shelf_filter(s, p));
     }
@@ -197,7 +183,6 @@ fn layout_and_add(s: &App) -> El {
 }
 
 pub(super) fn main(key: &'static str, gap: f32) -> El {
-    // The margins count from the edge of the window, as the boards do.
     col().key(key).grow(1.0).min_w(0.0).h_full().pl(56.0).pr(56.0 - PAGE_INSET).pt(20.0 - PAGE_INSET).gap(gap)
 }
 
@@ -290,7 +275,6 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
         return memo("hero", (s.data_rev, book.id), || col().key("hero").w_full().pb(40.0).child(continue_reading(s, book, &p)));
     }
     if i + 1 == header {
-        // The sort control is as wide as its words only: its menu takes the width of the control.
         let sort = row().key("sort").h(20.0).gap(6.0).center_y()
             .child(text(sort_name(s.grid_sort)).font(face(13.0, 500.0, 20.0)).color(p.ink))
             .child(ui::chevron(p.ink))
@@ -341,7 +325,6 @@ fn sort_name(sort: Sort) -> &'static str {
     }
 }
 
-/// The book being read, with where it stands and a way back in.
 fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
     let titles = col().gap(6.0)
@@ -369,8 +352,6 @@ fn standing(book: &BookRow) -> String {
     }
 }
 
-/// A press on a cover opens the book. With Command or Shift held, or once some books are
-/// ticked, it ticks the book instead.
 fn press_cover(s: &mut App, id: i64, tx: &mut Tx) {
     let mods = tx.mods();
     if mods.cmd || mods.shift || !s.selected.is_empty() {
@@ -404,11 +385,8 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
 }
 
 const DASH: &str = "—";
-/// The least width of the title column, which has the room that the other columns leave.
 const TITLE: f32 = 240.0;
 
-/// A column of the table that gives up some of its width when the window is too narrow for
-/// them all. The header cell and the cells below it narrow by the same amount.
 fn narrows(cell: El) -> El {
     cell.shrink().min_w(110.0)
 }
@@ -428,7 +406,6 @@ fn table(s: &App, p: &Palette) -> El {
     let tick_all = row().key("check-all").role("checkbox").label("Select all").checked(all).w(28.0).h(30.0).center_y().child(ui::checkbox(all)).on_press(move |s: &mut App| s.tick_all(!all));
     let mut header = row().key("header").h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(tick_all)
-        // The title has the room that the other columns leave.
         .child(head("head-title", "Title", None, SortBy::Title).min_w(TITLE))
         .child(narrows(head("head-author", "Author", Some(170.0), SortBy::Author)))
         .child(narrows(head("head-series", "Series", Some(170.0), SortBy::Series)))
@@ -525,7 +502,6 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
         })
 }
 
-/// The actions for the ticked books, floating over the foot of the table.
 fn bulk_bar(s: &App) -> El {
     let count = text(format!("{} selected", s.selected.len())).font(tabular(face(13.0, 400.0, 16.0))).color(rune::oklcha(1.0, 0.0, 0.0, 0.65));
     ui::floating_bar("bulk")

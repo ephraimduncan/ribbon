@@ -1,9 +1,5 @@
-//! Finds a Bible reference in text that the reader selected.
-
 use super::books::{BOOKS, Book, Passage};
 
-/// The first reference in the text: "Luke 10:10", "Luke 10 10", "Luke 22:28, 29",
-/// "1 Cor. 13:4-7", "Luke 22 v 19", or a chapter alone, as "Ps 23".
 pub fn find(text: &str) -> Option<Passage> {
     let mut before = ' ';
     for (at, c) in text.char_indices() {
@@ -18,7 +14,6 @@ pub fn find(text: &str) -> Option<Passage> {
     None
 }
 
-/// The reference at the start of the text, if it starts with the name of this book.
 fn passage(mut scan: Scan, book: usize, named: &Book) -> Option<Passage> {
     scan.name(named)?;
     scan.eat(&["."]);
@@ -28,7 +23,6 @@ fn passage(mut scan: Scan, book: usize, named: &Book) -> Option<Passage> {
         scan.before_a_verse().then_some(())?;
         scan.number()
     });
-    // "Jude 3" names a verse, because the book has one chapter.
     if named.chapters == 1 && verse.is_none() {
         return Some(Passage { book, chapter: 1, verses: vec![first] });
     }
@@ -43,7 +37,6 @@ fn passage(mut scan: Scan, book: usize, named: &Book) -> Option<Passage> {
         scan.number()
     });
     let mut verses: Vec<u16> = (verse..=last.unwrap_or(verse).max(verse)).collect();
-    // "28, 29" are two verses. The "4" of "3:16, 4:2" starts a reference of its own.
     while let Some(more) = scan.attempt(|scan| {
         scan.spaces();
         scan.eat(&[","]).then_some(())?;
@@ -58,12 +51,10 @@ fn passage(mut scan: Scan, book: usize, named: &Book) -> Option<Passage> {
     Some(Passage { book, chapter: first, verses })
 }
 
-/// What is left of the text to read.
 #[derive(Clone, Copy)]
 struct Scan<'a>(&'a str);
 
 impl Scan<'_> {
-    /// Reads with `f`, and goes back to where it was when `f` finds nothing.
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         let from = *self;
         let found = f(self);
@@ -73,7 +64,6 @@ impl Scan<'_> {
         found
     }
 
-    /// Takes the first of the words that the text starts with, in any case.
     fn eat(&mut self, words: &[&str]) -> bool {
         let Some(word) = words.iter().find(|word| self.0.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word))) else { return false };
         self.0 = &self.0[word.len()..];
@@ -92,7 +82,6 @@ impl Scan<'_> {
         self.0.starts_with(|c: char| c.is_ascii_digit())
     }
 
-    /// A number of one to three figures.
     fn number(&mut self) -> Option<u16> {
         let figures = self.0.find(|c: char| !c.is_ascii_digit()).unwrap_or(self.0.len());
         if !(1..=3).contains(&figures) {
@@ -103,8 +92,6 @@ impl Scan<'_> {
         Some(number)
     }
 
-    /// The name of a book, as "2 Samuel", "II Sam", "2nd Samuel" or "Second Samuel" for the
-    /// second book of Samuel. The name ends where its letters end: "John" is not in "Johnson".
     fn name(&mut self, book: &Book) -> Option<()> {
         let name = match book.name.split_once(' ') {
             Some((number, name)) if number.len() == 1 => {
@@ -127,8 +114,6 @@ impl Scan<'_> {
         })
     }
 
-    /// What stands between a chapter and a verse: a colon or a full stop, "v" or "verse", or
-    /// only a space.
     fn before_a_verse(&mut self) -> bool {
         let spaced = self.spaces();
         if self.eat(&[":", "."]) {

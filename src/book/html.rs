@@ -1,5 +1,4 @@
-//! A lenient reader for the markup inside ebooks: XHTML chapters, old Mobipocket HTML, OPF and
-//! NCX files, and FictionBook XML. Books in the wild are often malformed, so nothing here fails.
+//! Books in the wild are often malformed, so nothing here fails.
 
 use crate::hash::FastMap;
 use std::borrow::Cow;
@@ -15,9 +14,9 @@ pub struct Tag<'a> {
     pub name: Cow<'a, str>,
     pub close: bool,
     pub empty: bool,
-    /// Byte offset of the tag's `<` in the source.
     pub at: usize,
     attrs: &'a str,
+    body: &'a str,
 }
 
 impl<'a> Tag<'a> {
@@ -54,7 +53,6 @@ fn decode_attr(value: &str) -> Option<Cow<'_, str>> {
     }
 }
 
-/// Visits every `(key, raw_value)` attribute pair in `attrs` in one pass, stopping if `visit` returns false.
 #[inline]
 fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> bool) {
     let bytes = attrs.as_bytes();
@@ -110,7 +108,6 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> 
     }
 }
 
-/// All attributes `Builder::tag` inspects, extracted in a single pass over `tag.attrs`.
 #[derive(Default)]
 struct TagAttrs<'a> {
     id: Option<&'a str>,
@@ -137,7 +134,6 @@ impl<'a> TagAttrs<'a> {
             return out;
         }
         for_each_attr(attrs, |k, v| {
-            // Fast length dispatch avoids redundant case-insensitive comparisons.
             match k.len() {
                 2 if k.eq_ignore_ascii_case("id") => {
                     if out.id.is_none() {
@@ -185,7 +181,6 @@ impl<'a> TagAttrs<'a> {
     }
 }
 
-/// Fast 8-byte SWAR scan for a single byte `needle` inside `haystack`.
 #[inline]
 pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     const LO: u64 = 0x0101_0101_0101_0101;
@@ -217,7 +212,6 @@ pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-/// Fast 8-byte SWAR scan for `lo` or `hi` (used for ASCII case-insensitive first-byte matching).
 #[inline]
 pub(crate) fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
     if a == b {
@@ -265,8 +259,6 @@ pub fn tokens(src: &str) -> Tokens<'_> {
     Tokens { src, at: 0 }
 }
 
-/// Finds `needle` (already lowercase ASCII) inside `haystack` without allocating.
-/// Uses an 8-byte two-character SWAR filter (first + last byte simultaneously) for `nlen >= 2`.
 #[inline]
 pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
@@ -385,6 +377,7 @@ impl<'a> Iterator for Tokens<'a> {
             };
             let attrs = &inner[name_end..];
             let empty = attrs.trim_end().ends_with('/');
+            let mut body = "";
             if !close && !empty {
                 let close_needle: Option<&[u8]> = match name.as_ref() {
                     "script" => Some(b"</script"),
@@ -394,10 +387,11 @@ impl<'a> Iterator for Tokens<'a> {
                 if let Some(needle) = close_needle {
                     let tail = src_bytes.get(self.at..).unwrap_or(&[]);
                     let skip = find_ascii_ci(tail, needle).unwrap_or(tail.len());
+                    body = &self.src[self.at..self.at + skip];
                     self.at += skip;
                 }
             }
-            return Some(Token::Tag(Tag { name, close, empty, at, attrs }));
+            return Some(Token::Tag(Tag { name, close, empty, at, attrs, body }));
         }
     }
 }
@@ -407,8 +401,6 @@ fn starts_markup(bytes: &[u8]) -> bool {
     matches!(bytes.get(1), Some(&b) if b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
 }
 
-/// The length of the tag at the start of `bytes`, its `>` included. A `>` inside a quoted
-/// attribute does not end the tag.
 #[inline]
 pub(crate) fn tag_end(bytes: &[u8]) -> usize {
     let mut quote = 0u8;
@@ -433,14 +425,10 @@ pub(crate) fn tag_end(bytes: &[u8]) -> usize {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
-    /// A heading with its level, 1 to 6. The sixth is also a heading that the book sets as
-    /// small as its text, which is not the title of a chapter.
     Heading(u8),
     Para,
     Quote,
-    /// A break between scenes: a rule or an empty line in the source.
     Break,
-    /// A picture. The block's `image` says which; its text is the picture's description.
     Image,
 }
 
@@ -451,8 +439,6 @@ pub struct Mark {
     pub bold: bool,
 }
 
-/// A link in a block's text. The file's format knows where an `href` leads; `to` is the
-/// chapter and block it found, and stays empty for a link that leaves the book.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
     pub range: Range<usize>,
@@ -466,25 +452,14 @@ pub struct Block {
     pub text: String,
     pub marks: Vec<Mark>,
     pub links: Vec<Link>,
-    /// Where the book's style sheet sets the block: a caption in the middle, a source at the right.
     pub align: Align,
-    /// From a paragraph element, which stands apart from the next where the book does not
-    /// indent its paragraphs.
     pub paragraph: bool,
-    /// Set smaller than the text around it, as a caption is.
     pub small: bool,
-    /// A picture the book wants as wide as the column.
     pub wide: bool,
-    /// Where the file keeps the picture: a path in an EPUB, a record in a Kindle file.
     pub image: Option<String>,
-    /// How many bytes at the start of the text are the bullet or the number of a list item,
-    /// with the space after it.
     pub marker: usize,
-    /// How far the lines after the first stand in from it, in ems: a hanging indent.
     pub hang: f32,
-    /// The book sets space over the block, where most of its text has none.
     pub spaced: bool,
-    /// The book starts the block at the margin, whether or not it indents its paragraphs.
     pub unindented: bool,
 }
 
@@ -502,42 +477,28 @@ impl Default for Kind {
     }
 }
 
-/// What a style sheet says about an element, as far as a reader's own typography follows it:
-/// publishers mark headings, captions and emphasis with classes more often than with tags.
-/// A field is `None` where the rules say nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Style {
     italic: Option<bool>,
     bold: Option<bool>,
     align: Option<Align>,
-    /// Set in capitals: `text-transform: uppercase`.
     upper: Option<bool>,
     size: Option<Size>,
-    /// The space at the left of the element, in ems.
     margin: Option<f32>,
     padding: Option<f32>,
-    /// How far the first line stands in from the lines after it, in ems.
     indent: Option<f32>,
-    /// As wide as what holds it: `width: 100%`.
     wide: Option<bool>,
     display: Option<Display>,
-    /// Raised above the line, as the number of a note or a verse is.
     raised: Option<bool>,
-    /// Set below the line, as the 2 of CO2 is.
     lowered: Option<bool>,
-    /// The space over and under the element, in ems.
     above: Option<f32>,
     below: Option<f32>,
-    /// The height the rules give the element, in ems. An element with a height and no text
-    /// is there for its space.
     height: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Size {
-    /// A multiple of the size of the text around the element.
     Times(f32),
-    /// A multiple of the size that a book's text has when no rule sets one.
     Fixed(f32),
 }
 
@@ -549,7 +510,6 @@ enum Display {
 }
 
 impl Style {
-    /// This style with a later rule for the same element laid over it.
     #[inline]
     fn over(self, later: Style) -> Style {
         Style {
@@ -571,9 +531,6 @@ impl Style {
         }
     }
 
-    /// The style of the text in an element with this style, inside text of the style `outer`.
-    /// Emphasis, alignment and the first-line indent pass down. Sizes multiply and margins add up.
-    /// The space over and under an element and its height are its own.
     #[inline]
     fn inside(self, outer: Style) -> Style {
         let size = match (self.size, outer.size) {
@@ -595,7 +552,6 @@ impl Style {
         }
     }
 
-    /// The size of the text, as a multiple of the size that a book's text has when no rule sets one.
     #[inline]
     fn scale(&self) -> f32 {
         match self.size {
@@ -604,43 +560,33 @@ impl Style {
         }
     }
 
-    /// How far the first line of a block stands in from the edge, in ems.
     #[inline]
     fn inset(&self) -> f32 {
         self.margin.unwrap_or(0.0) + self.padding.unwrap_or(0.0) + self.indent.unwrap_or(0.0).min(0.0)
     }
 }
 
-/// The rules of a book's style sheets.
 #[derive(Clone, Default)]
 pub struct Styles {
     rules: Vec<Rule>,
-    /// Per-tag pre-merged bare style `(0, 1)` plus indices of descendant rules ending in that bare tag.
     by_tag: FastMap<String, (Style, Vec<usize>)>,
-    /// Rules whose last step names at least one class, keyed by its first class.
     by_class: FastMap<String, Vec<usize>>,
 }
 
-/// One selector with what it declares.
 #[derive(Clone)]
 struct Rule {
-    /// The elements the selector names, outermost first: two for `div.poem p`.
     steps: Vec<Step>,
     style: Style,
-    /// How many classes and how many tags the selector names. A rule with more wins.
     weight: (usize, usize),
 }
 
 #[derive(Clone)]
 struct Step {
-    /// Empty for any tag.
     tag: String,
     classes: Vec<String>,
 }
 
 impl Step {
-    /// An id, an attribute or a state such as `:first-child` picks some of the elements, and
-    /// this reader cannot tell which. A rule with one of them is left out.
     fn parse(text: &str) -> Option<Step> {
         if text.contains(['#', '[', ':', '*', '@']) {
             return None;
@@ -663,16 +609,12 @@ impl Step {
     }
 }
 
-/// An element the text is inside.
 struct Open<'a> {
     name: Cow<'a, str>,
     classes: Cow<'a, str>,
     display: Option<Display>,
-    /// The cascaded style of text inside this element.
     computed: Style,
-    /// How many blocks the document had when the element opened.
     blocks: usize,
-    /// The element's own height and the space under it, in ems.
     height: f32,
     below: f32,
 }
@@ -697,14 +639,12 @@ impl Styles {
         while let Some(open) = rest.find('{') {
             let selectors = rest[..open].rsplit(['}', ';']).next().unwrap_or("");
             rest = &rest[open + 1..];
-            // A media query holds rules of its own: read on into it.
             if selectors.trim_start().starts_with('@') && !selectors.contains("font-face") && !selectors.contains("page") {
                 continue;
             }
             let close = rest.find('}').unwrap_or(rest.len());
             let style = declared(&rest[..close]);
             rest = rest.get(close + 1..).unwrap_or("");
-            // `p + p` and `h2 ~ p` are about the element before, which this reader does not keep.
             for selector in selectors.split(',').filter(|selector| !selector.contains(['+', '~'])) {
                 let steps: Option<Vec<Step>> = if selector.contains('>') {
                     selector.replace('>', " ").split_whitespace().map(Step::parse).collect()
@@ -714,7 +654,6 @@ impl Styles {
                 let Some(steps) = steps else { continue };
                 let Some(last) = steps.last() else { continue };
                 if steps.len() == 1 && last.classes.is_empty() && !last.tag.is_empty() {
-                    // Bare single-tag rule has the lowest non-zero weight `(0, 1)`; merge directly in order.
                     let slot = self.by_tag.entry(last.tag.clone()).or_default();
                     slot.0 = slot.0.over(style);
                     continue;
@@ -731,8 +670,6 @@ impl Styles {
         }
     }
 
-    /// What the rules say of an element inside the elements `open`. A rule that names more
-    /// goes over one that names less, and a later rule over an earlier one.
     #[inline]
     fn of(&self, tag: &str, classes: &str, open: &[Open<'_>], scratch: &mut Vec<usize>) -> Style {
         if self.by_tag.is_empty() && self.by_class.is_empty() {
@@ -789,7 +726,6 @@ impl Styles {
     }
 }
 
-/// The style sheets a document carries in its own `<style>` elements.
 #[cfg(test)]
 pub fn embedded(src: &str) -> String {
     let mut out = String::new();
@@ -817,7 +753,6 @@ pub fn embedded(src: &str) -> String {
     out
 }
 
-/// The style a rule's declarations give.
 fn declared(body: &str) -> Style {
     let mut style = Style::default();
     if body.is_empty() {
@@ -858,8 +793,7 @@ fn declared(body: &str) -> Style {
             "padding" => style.padding = side(value, 3),
             "text-indent" => style.indent = length(value),
             "width" => style.wide = Some(value == "100%"),
-            // A share of the page's height, and a page is about 1.4 times as tall as it is wide.
-            "height" => style.height = length(value).map(|ems| if value.ends_with('%') { ems * 1.4 } else { ems }),
+            "height" => style.height = length(value).map(|ems| if value.ends_with('%') { ems * (PAGE_HEIGHT / PAGE_WIDTH) } else { ems }),
             "vertical-align" => (style.raised, style.lowered) = (Some(value == "super"), Some(value == "sub")),
             "display" => {
                 style.display = match value {
@@ -874,18 +808,17 @@ fn declared(body: &str) -> Style {
     style
 }
 
-/// A length in ems. A percentage is a share of the page's width, which a book sets about
-/// 30 ems wide.
+const PAGE_WIDTH: f32 = 30.0;
+const PAGE_HEIGHT: f32 = 42.0;
+
 fn length(value: &str) -> Option<f32> {
     if value == "0" {
         return Some(0.0);
     }
-    let units = [("rem", 1.0), ("em", 1.0), ("px", 1.0 / 16.0), ("pt", 1.0 / 12.0), ("in", 6.0), ("cm", 2.36), ("mm", 0.236), ("%", 0.3)];
+    let units = [("rem", 1.0), ("em", 1.0), ("px", 1.0 / 16.0), ("pt", 1.0 / 12.0), ("in", 6.0), ("cm", 2.36), ("mm", 0.236), ("%", PAGE_WIDTH / 100.0)];
     units.iter().find_map(|(unit, ems)| Some(value.strip_suffix(unit)?.trim().parse::<f32>().ok()? * ems).filter(|n| n.is_finite()))
 }
 
-/// One side of a `margin` or a `padding` given as one to four lengths: 0 for the top, then
-/// the right, the bottom and the left.
 fn side(value: &str, side: usize) -> Option<f32> {
     let mut it = value.split_whitespace();
     let a = it.next()?;
@@ -928,43 +861,27 @@ fn font_size(value: &str) -> Option<Size> {
 #[derive(Default)]
 pub struct Parsed {
     pub blocks: Vec<Block>,
-    /// What the style sheet gives each block, until `settle` weighs it against the whole book.
     raw: Vec<Raw>,
-    /// Element ids, each with the block it sits in or before.
     pub anchors: HashMap<String, usize>,
-    /// Where each block starts in the source, in bytes.
     pub starts: Vec<usize>,
     pub title: Option<String>,
 }
 
-/// What a book's style gives one block. A size or a margin says something about the block
-/// only beside those of the rest of the book.
 #[derive(Clone, Copy, Default)]
 struct Raw {
     size: f32,
-    /// How far the first line stands in from the edge, in ems.
     inset: f32,
-    /// The first line stands in from the lines after it.
     indented: bool,
-    /// A short line all in bold with no full stop, as a heading is written.
     bold_line: bool,
-    /// The block has its kind from its tag: a heading, a picture or a break.
     tagged: bool,
-    /// The space over the block, in ems.
     above: f32,
-    /// The size the heading's own element gives its text, where the block is in one.
     heading: f32,
 }
 
-/// How most of a book's text is set. A book can set all of its text large, or all of it in
-/// from the edge, and then neither makes a heading or a quotation.
 pub struct Usual {
     size: f32,
     inset: f32,
-    /// The space over a block, in ems.
     above: f32,
-    /// Most paragraphs have an indented first line. A book without that sets its paragraphs
-    /// apart with space.
     pub indented: bool,
 }
 
@@ -986,7 +903,6 @@ pub fn usual<'a>(parts: impl IntoIterator<Item = &'a Parsed>) -> Usual {
     Usual { size: middle(sizes).unwrap_or(1.0), inset: middle(insets).unwrap_or(0.0), above: middle(spaces).unwrap_or(0.0), indented: 2 * indented > paragraphs }
 }
 
-/// The value in the middle of the text: half of the text has a smaller one.
 fn middle(mut values: Vec<(f32, usize)>) -> Option<f32> {
     match values.len() {
         0 => return None,
@@ -1003,38 +919,26 @@ fn middle(mut values: Vec<(f32, usize)>) -> Option<f32> {
 }
 
 impl Parsed {
-    /// Decides what each block is from how it is set beside the book's usual text: a short
-    /// line set larger is a heading, text set in from the edge is a quotation, and text set
-    /// smaller is a caption.
     pub fn settle(&mut self, usual: &Usual) {
-        // A page of contents or of notes can be all in large type, and its lines are not
-        // headings. A heading is larger than the text of its own page too.
         let own = middle(self.blocks.iter().zip(&self.raw).filter(|(_, raw)| !raw.tagged).map(|(block, raw)| (raw.size, block.text.len())).collect()).unwrap_or(usual.size);
         let lines = self.raw.iter().filter(|raw| !raw.tagged && (raw.size - own).abs() < 0.01).count();
         let body = if lines >= 5 { usual.size.max(own) } else { usual.size };
         for (block, raw) in self.blocks.iter_mut().zip(&self.raw) {
             block.spaced = raw.above - usual.above >= 0.5;
-            // "Also by" on a title page is in a heading, and the book sets it as small as its
-            // text. It is not the title of a chapter.
             if raw.heading > 0.0 && raw.size <= 0.8 * raw.heading && raw.size <= 1.05 * usual.size {
                 block.kind = Kind::Heading(6);
             }
         }
-        // The block after a dedication.
         let mut dedication = None;
         for (i, (block, raw)) in self.blocks.iter_mut().zip(&self.raw).enumerate().filter(|(_, (_, raw))| !raw.tagged) {
             let size = raw.size / body;
             let short = (block.text.len() <= 120 || block.text.chars().count() <= 120) && !ruled(&block.text);
-            // A dedication or an epigraph is set larger and in italics, and it is not a heading.
-            // A heading in italics is in the middle of the page, but a dedication can end with
-            // such a line.
             let italic = 2 * block.marks.iter().filter(|mark| mark.italic).map(|mark| mark.range.len()).sum::<usize>() > block.text.len();
             let dedicated = short && (1.1..1.3).contains(&size) && italic && (block.align != Align::Center || dedication == Some(i));
             if dedicated {
                 dedication = Some(i + 1);
             }
             let inset = |raw: &Raw| raw.inset - usual.inset >= 0.8;
-            // A passage that stands in from the edge can have a title, which stands in with it.
             let titles = inset(raw) && self.raw.get(i + 1).is_some_and(|next| !next.tagged && inset(next));
             if short && size >= 1.3 {
                 block.kind = Kind::Heading(2);
@@ -1043,18 +947,15 @@ impl Parsed {
             } else if inset(raw) {
                 block.kind = Kind::Quote;
             } else if raw.bold_line && block.kind == Kind::Para {
-                // A verse in bold is short too, but it stands in from the edge or in a quotation.
                 block.kind = Kind::Heading(3);
             }
             block.small = raw.size / usual.size <= 0.9;
         }
-        // Such a rule under a heading is a part of the heading, and not a line of text.
         for i in 1..self.blocks.len() {
             if matches!(self.blocks[i - 1].kind, Kind::Heading(_)) && ruled(&self.blocks[i].text) {
                 self.blocks[i] = Block { kind: Kind::Break, ..Block::default() };
             }
         }
-        // Quotations in sequence that each start with a number or a letter are a list.
         let numbers: Vec<usize> = self.blocks.iter().map(|block| if block.kind == Kind::Quote && block.marker == 0 { own_marker(&block.text).unwrap_or(0) } else { 0 }).collect();
         for (i, block) in self.blocks.iter_mut().enumerate().filter(|(i, _)| numbers[*i] > 0) {
             if (i > 0 && numbers[i - 1] > 0) || numbers.get(i + 1).is_some_and(|next| *next > 0) {
@@ -1064,8 +965,6 @@ impl Parsed {
     }
 }
 
-/// Turns markup into the blocks a reader lays out. `rename` maps a format's own tag names to
-/// HTML ones first (FictionBook's `emphasis` to `i`); return the name unchanged otherwise.
 pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
     let mut parsed = read_with(src, styles, rename);
     let usual = usual([&parsed]);
@@ -1073,8 +972,6 @@ pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) ->
     parsed
 }
 
-/// As `blocks_with`, for one document of several: `settle` the result with the `usual` style
-/// of them all.
 pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
     let mut all = tokens(src);
     let mut b = Builder::new(styles);
@@ -1082,8 +979,6 @@ pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> P
         match token {
             Token::Text(text) => b.text(text),
             Token::Tag(tag) => {
-                // An empty element inside a sentence does not part it: "A Beautiful Mind<div></div>,
-                // starring Russell Crowe" is one line.
                 if !tag.close && tag.name == "div" && !b.text.is_empty() {
                     let mut peek = all;
                     if matches!(peek.next(), Some(Token::Tag(next)) if next.close && next.name == "div") {
@@ -1107,7 +1002,6 @@ pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> P
     b.out
 }
 
-/// Like `read_with`, applying any `<style>` blocks inside `src` in the same pass.
 pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
     let mut tok = tokens(src);
     let mut b = Builder::new(base);
@@ -1123,13 +1017,8 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
                         continue;
                     }
                 }
-                if !tag.close && !tag.empty && tag.name == "style" {
-                    // `Tokens::next` has already moved `tok.at` past the CSS body to `</style`.
-                    let body_start = tag.at + tag_end(&src.as_bytes()[tag.at..]);
-                    let css = &src[body_start..tok.at];
-                    if !css.trim().is_empty() {
-                        b.styles.to_mut().parse_into(css);
-                    }
+                if tag.name == "style" && !tag.body.trim().is_empty() {
+                    b.styles.to_mut().parse_into(tag.body);
                 }
                 b.tag(tag.name.clone(), &tag);
             }
@@ -1150,45 +1039,30 @@ struct Builder<'a, 's> {
     marks: Vec<Mark>,
     kind: Option<Kind>,
     start: usize,
-    /// Inline single-size fast path: only spills to `sizes` if a second distinct font size appears.
     size_single: Option<(f32, usize)>,
     sizes: Vec<(f32, usize)>,
-    /// Whether the block element the text is in is a paragraph or blockquote.
     in_para: bool,
-    /// The elements the text is inside, outermost first.
     open: Vec<Open<'a>>,
     scratch: Vec<usize>,
     quote: u32,
-    /// Depth inside elements whose text is not book text.
     skip: u32,
-    /// Depth inside elements the style sheet does not show.
     hidden: u32,
     in_title: bool,
-    /// Inside an `hgroup`, whose parts are the lines of one heading.
     grouped: bool,
-    /// The lists the text is inside, innermost last.
     lists: Vec<List>,
-    /// The bullet or the number that the next text of a list item starts with.
     marker: String,
-    /// How many bytes at the start of the text are that bullet or number.
     marked: usize,
-    /// The space that waits over the next block, in ems: the largest of the margins that
-    /// meet there, and the heights of the empty elements.
     margin: f32,
     spacer: f32,
-    /// The text so far is only a no-break space, which holds an empty line open.
     padded: bool,
     waiting: Vec<String>,
     links: Vec<Link>,
-    /// The link being read: where it starts in the text, and its target.
     href: Option<(usize, String)>,
 }
 
 #[derive(Default)]
 struct List {
-    /// The number of the last item, or none for bullets.
     number: Option<u32>,
-    /// The blocks that start an item.
     items: Vec<usize>,
 }
 
@@ -1297,7 +1171,6 @@ impl<'a, 's> Builder<'a, 's> {
         } else if self.grouped && is_block(name) {
             self.push_raw('\n');
         } else if is_block(name) {
-            // A title that a file wraps in a block of its own is still the heading it is in.
             let heading = self.kind.filter(|_| self.text.is_empty() && self.open.iter().any(|open| matches!(open.name.as_bytes(), [b'h', b'1'..=b'6'])));
             self.flush();
             self.kind = heading;
@@ -1305,7 +1178,6 @@ impl<'a, 's> Builder<'a, 's> {
             self.in_para = matches!(name, "p" | "blockquote");
             match name.as_bytes() {
                 [b'h', level @ b'1'..=b'6'] => self.kind = Some(Kind::Heading(level - b'0')),
-                // A paragraph ends where the next begins, closed or not.
                 b"p" if self.open.last().is_some_and(|top| top.name == "p") => self.pop_open(self.open.len() - 1),
                 b"li" => {
                     self.marker = match self.lists.last_mut().and_then(|list| list.number.as_mut()) {
@@ -1336,7 +1208,6 @@ impl<'a, 's> Builder<'a, 's> {
             let style = own.over(self.styles.of(name, &classes, &self.open, &mut self.scratch)).over(inline);
             match style.display {
                 Some(Display::None) => self.hidden += 1,
-                // A span set as a block stands on a line of its own.
                 Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
                 _ => {}
             }
@@ -1401,7 +1272,6 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    /// Unwinds the open element stack to `at`, keeping every depth counter in step with it.
     fn pop_open(&mut self, at: usize) {
         let old = self.style();
         let mut breaks = 0usize;
@@ -1502,14 +1372,12 @@ impl<'a, 's> Builder<'a, 's> {
         let decoded = if find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
         let s = decoded.as_ref();
 
-        // Fast bulk-copy path for both ASCII and UTF-8 prose (smart quotes, em-dashes, accents).
         if !upper && !raised && !lowered {
             let bytes = s.as_bytes();
             let len = bytes.len();
             let mut i = 0usize;
             let before_len = self.text.len();
             let mut marker_added = 0usize;
-            // Handle boundary with text emitted by the previous token (e.g. `<i>Hello.</i>World`, `“Hi”<i>Bob</i>`).
             if let Some(&last) = self.text.as_bytes().last()
                 && (matches!(last, b'.' | b'!' | b'?' | b'"' | b'\'' | b')' | b'A'..=b'Z') || last >= 0x80)
             {
@@ -1593,9 +1461,6 @@ impl<'a, 's> Builder<'a, 's> {
                         marker_added = marker.len();
                     }
                 }
-                // Scan a whole paragraph-sized run of normal text including single spaces `' '`
-                // and common smart punctuation, stopping only at irregular whitespace, soft
-                // hyphens, or potential `mend` boundaries (`”` + alnum, `[.!?]` + Upper/quote).
                 let run_start = i;
                 while i < len {
                     let cur = bytes[i];
@@ -1701,7 +1566,6 @@ impl<'a, 's> Builder<'a, 's> {
         if trimmed_len > 0 {
             self.record_size(style.scale(), trimmed_len);
         }
-        // Fallback path for uppercase transform or superscript digits.
         for c in s.chars().filter(|c| *c != '\u{ad}') {
             if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
                 self.mend(c);
@@ -1728,8 +1592,6 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    /// Puts back the space that some files lose between two sentences: "wisely.Whoever" and
-    /// "You!”Then". `next` is the character about to join the text.
     fn mend(&mut self, next: char) {
         if self.text.ends_with('”') && next.is_alphanumeric() {
             let at = self.text.len();
@@ -1739,7 +1601,6 @@ impl<'a, 's> Builder<'a, 's> {
         }
         let mut back = self.text.chars().rev();
         let Some(capital) = back.next().filter(|c| c.is_uppercase()) else { return };
-        // A capital alone can be an initial, or the end of "Ph.D". One that starts a word starts a sentence.
         if !next.is_lowercase() && !(next.is_whitespace() && matches!(capital, 'A' | 'I')) {
             return;
         }
@@ -1759,7 +1620,6 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    /// Moves the marks and the links along after `by` bytes went into the text at `at`.
     fn shift(&mut self, at: usize, by: usize) {
         let moved = |range: &mut Range<usize>| {
             let open = range.start == range.end;
@@ -1790,8 +1650,6 @@ impl<'a, 's> Builder<'a, 's> {
         self.text.push(c);
     }
 
-    /// Ends the link being read and gives back its target, so a link that runs on into the
-    /// next block can start again there.
     fn close_link(&mut self) -> Option<String> {
         let (start, href) = self.href.take()?;
         let end = self.text.trim_end().len();
@@ -1806,7 +1664,6 @@ impl<'a, 's> Builder<'a, 's> {
         let href = self.close_link();
         let end = self.text.trim_end().len();
         self.text.truncate(end);
-        // A paragraph that holds only a no-break space is an empty line.
         let padded = std::mem::take(&mut self.padded);
         if self.text.is_empty() {
             self.spacer += if padded { 1.0 } else { 0.0 };
@@ -1824,7 +1681,6 @@ impl<'a, 's> Builder<'a, 's> {
 
     fn emit(&mut self) {
         let style = self.style();
-        // The first line stands out to the left of the others, in the room that a margin gives it.
         let hang = style.indent.map_or(0.0, |indent| -indent).max(0.0);
         let hang = if hang >= 0.5 && style.margin.unwrap_or(0.0) + style.padding.unwrap_or(0.0) >= 0.9 * hang { hang } else { 0.0 };
         if let Some(at) = glued(&self.text).filter(|_| hang > 0.0) {
@@ -1856,15 +1712,12 @@ impl<'a, 's> Builder<'a, 's> {
         if let Some(list) = self.lists.last_mut().filter(|_| marked > 0) {
             list.items.push(self.out.blocks.len());
         }
-        // A paragraph with a hanging indent that starts with a number is an item of a list too.
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
         let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
         let unindented = style.indent.is_some_and(|indent| indent.abs() <= 0.2);
         self.place(self.start, Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
     }
 
-    /// Takes the bullets off a list whose items number themselves, so that an item reads
-    /// "ii. Kelly wins" and not "• ii. Kelly wins". The item's own number is its marker then.
     fn keep_own_markers(&mut self, items: &[usize]) {
         let own = |block: &Block| own_marker(&block.text[block.marker..]);
         if items.is_empty() || !items.iter().all(|&item| own(&self.out.blocks[item]).is_some()) {
@@ -1881,7 +1734,6 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    /// Adds a block, and points the ids read since the last one at it.
     fn place(&mut self, at: usize, block: Block, raw: Raw) {
         for id in self.waiting.drain(..) {
             self.out.anchors.entry(id).or_insert(self.out.blocks.len());
@@ -1892,8 +1744,6 @@ impl<'a, 's> Builder<'a, 's> {
     }
 }
 
-/// How many bytes at the start of a list item are a number or a letter that the text gives
-/// itself, with the space after it: "ii. ", "3) " or "(a) ".
 fn own_marker(text: &str) -> Option<usize> {
     let (word, _) = text.split_once(' ')?;
     let inner = word.strip_prefix('(').unwrap_or(word).strip_suffix(['.', ')'])?;
@@ -1903,13 +1753,10 @@ fn own_marker(text: &str) -> Option<usize> {
     (!inner.is_empty() && (digits || roman || letter)).then_some(word.len() + 1)
 }
 
-/// The text is only underscores or dashes: a rule that a file draws with text.
 fn ruled(text: &str) -> bool {
     text.chars().count() >= 3 && text.chars().all(|c| matches!(c, '_' | '-' | '–' | '—' | '─' | '━' | '='))
 }
 
-/// How many bytes at the start of a paragraph are a bullet that the text gives itself, with
-/// the space after it.
 fn own_bullet(text: &str) -> usize {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
@@ -1918,7 +1765,6 @@ fn own_bullet(text: &str) -> usize {
     }
 }
 
-/// Where the space is missing in "12.See the paper": after the number that starts a note.
 fn glued(text: &str) -> Option<usize> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     let after = text[digits..].strip_prefix('.')?;
@@ -2130,11 +1976,9 @@ mod tests {
 
     #[test]
     fn malformed_tags_and_extreme_styles_keep_parser_invariants() {
-        // Extreme relative font step does not overflow i32.
         let p = blocks(r#"<p><font size="+2147483645">big</font></p>"#);
         assert_eq!(p.blocks[0].text, "big");
 
-        // Unclosed and self-closing tags do not leak depth counters.
         assert_eq!(blocks(r#"<p style="display:none">secret<p>shown</p>"#).blocks[0].text, "shown");
         assert_eq!(blocks("<div><blockquote>a</div><p>plain</p>").blocks[1].kind, Kind::Para);
         assert_eq!(blocks("<blockquote/><p>plain</p>").blocks[0].kind, Kind::Para);
@@ -2143,11 +1987,9 @@ mod tests {
         assert_eq!(title_empty.blocks[0].text, "body");
         assert_eq!(title_empty.title, None);
 
-        // Self-closing script and style tags do not swallow what follows.
         assert_eq!(blocks(r#"<html><head><script src="a.js"/></head><body><p>Hello</p></body></html>"#).blocks[0].text, "Hello");
         assert!(embedded(r#"<style type="text/css"/><p>Hello</p>"#).trim().is_empty());
 
-        // Deeply nested relative sizes stay positive and finite.
         let shrink = r#"<span style="font-size:0.5em">"#.repeat(160);
         let grow = r#"<span style="font-size:2em">"#.repeat(160);
         let close = "</span>".repeat(160);
@@ -2158,11 +2000,9 @@ mod tests {
         assert!(length("NaNem").is_none());
         assert!(length("1e38in").is_none());
 
-        // Block start offsets stay monotonically non-decreasing across inline images and rules.
         let img = blocks(r#"<p>before<img src="recindex:1"/>after</p>"#);
         assert!(img.starts.windows(2).all(|w| w[0] <= w[1]), "unsorted starts: {:?}", img.starts);
 
-        // Space restored after a closing quote stays outside the following mark.
         let quoted = blocks("<p>“Hello”<i>World</i></p>");
         assert_eq!(quoted.blocks[0].text, "“Hello” World");
         assert_eq!(&quoted.blocks[0].text[quoted.blocks[0].marks[0].range.clone()], "World");

@@ -1,6 +1,3 @@
-//! Find books: search a public-domain source and put what is found in the library.
-//! The source is Project Gutenberg, whose books are in the public domain and need no permission.
-
 use crate::book::html::{self, Token};
 use crate::state::{App, Nav};
 use crate::theme::{Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
@@ -10,23 +7,17 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 pub const SOURCE: &str = "Project Gutenberg";
-/// The site that answers a search. Its books need no permission to download.
 const SITE: &str = "https://www.gutenberg.org";
-/// How Ribbon names itself to the site it asks.
 const AGENT: &str = "Ribbon/0.1 (ebook reader)";
-/// The format Ribbon reads first; a book's plain copy is not what is wanted.
 const EPUB: &str = "application/epub+zip";
 
-/// What a source says about one book.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Book {
     pub title: String,
     pub author: String,
-    /// Where the EPUB file is.
     pub epub: String,
 }
 
-/// Where the search stands.
 pub enum Results {
     Idle,
     Searching,
@@ -48,9 +39,7 @@ enum Answer {
 pub struct Find {
     pub query: TextEdit,
     pub results: Results,
-    /// Books whose file is on its way, by where their EPUB is.
     pub getting: BTreeSet<String>,
-    /// Books already put in the library, by where their EPUB is.
     pub added: BTreeSet<String>,
     send: Sender<Answer>,
     answers: Receiver<Answer>,
@@ -73,7 +62,6 @@ impl Find {
         }
     }
 
-    /// Searches for `query` on a thread of its own. A later search wins over an earlier one.
     fn ask(&mut self, query: String) {
         self.asks += 1;
         let (ask, send, waker) = (self.asks, self.send.clone(), self.waker.clone());
@@ -91,7 +79,6 @@ impl Find {
         self.added.clear();
     }
 
-    /// Starts a download on a thread of its own.
     fn fetch(&mut self, book: &Book) {
         let key = book.epub.clone();
         if !self.getting.insert(key.clone()) {
@@ -110,7 +97,6 @@ impl Find {
     }
 }
 
-/// Takes in the answers that have come back. True when one did.
 pub fn poll(s: &mut App) -> bool {
     let Some(find) = &mut s.find else {
         return false;
@@ -140,7 +126,6 @@ pub fn poll(s: &mut App) -> bool {
     changed
 }
 
-/// Writes a downloaded book to a scratch file and puts it in the library.
 fn take_in(s: &mut App, key: String, result: Result<Vec<u8>, String>) {
     let bytes = match result {
         Ok(bytes) => bytes,
@@ -151,7 +136,6 @@ fn take_in(s: &mut App, key: String, result: Result<Vec<u8>, String>) {
         Nav::Shelf(shelf) => shelf.clone(),
         _ => String::new(),
     };
-    // A scratch file named only for its format; the library names the book itself.
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -185,7 +169,6 @@ pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
     true
 }
 
-/// Opens the dialog. A scene searches for nothing.
 pub fn open(s: &mut App) {
     if s.demo {
         return;
@@ -193,7 +176,6 @@ pub fn open(s: &mut App) {
     s.find = Some(Find::new(s.waker.clone()));
 }
 
-/// Runs the search for what is in the field.
 pub fn ask(s: &mut App) {
     let Some(find) = &mut s.find else { return };
     let query = find.query.text.trim().to_string();
@@ -203,7 +185,6 @@ pub fn ask(s: &mut App) {
     find.ask(query);
 }
 
-/// Downloads one result into the library.
 pub fn download(s: &mut App, epub: &str) {
     let Some(find) = &mut s.find else { return };
     let Results::Found(found) = &find.results else {
@@ -215,7 +196,6 @@ pub fn download(s: &mut App, epub: &str) {
     find.fetch(&book);
 }
 
-/// The dialog over the library: a search field, and what was found.
 pub fn view(s: &App) -> Option<El> {
     let p = Palette::day();
     let find = s.find.as_ref()?;
@@ -270,7 +250,6 @@ fn leave(s: &mut App) {
 }
 
 fn find_query(s: &mut App) -> &mut TextEdit {
-    // The field is only drawn while the dialog is open.
     s.find
         .as_mut()
         .map(|f| &mut f.query)
@@ -338,7 +317,6 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
         .child(button)
 }
 
-/// Asks Project Gutenberg for `query`, reading only what the search list says about each book.
 fn search(query: &str) -> Result<Vec<Book>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
@@ -360,7 +338,6 @@ fn search(query: &str) -> Result<Vec<Book>, String> {
     Ok(books(&page))
 }
 
-/// Downloads a book's EPUB file.
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(60)))
@@ -374,13 +351,9 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     answer.body_mut().read_to_vec().map_err(|e| e.to_string())
 }
 
-/// The books in a Project Gutenberg OPDS search page, each with its EPUB download address.
-///
-/// An entry has a title, the author's name, and links; the EPUB one asks for `EPUB` acquisition.
 fn books(page: &str) -> Vec<Book> {
     let mut out = Vec::new();
     let mut current: Option<Book> = None;
-    // Which element's text is being read.
     let mut field: Option<&str> = None;
     for token in html::tokens(page) {
         match token {
@@ -430,7 +403,6 @@ fn books(page: &str) -> Vec<Book> {
     out
 }
 
-/// A site path made into a whole address.
 fn resolve(href: &str) -> String {
     match href.strip_prefix('/') {
         Some(rest) => format!("{SITE}/{rest}"),
@@ -487,7 +459,6 @@ mod tests {
     fn a_download_goes_into_the_library() {
         use std::io::Write;
 
-        // A minimal EPUB, built in memory.
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, body) in [
             (
@@ -530,7 +501,6 @@ mod tests {
                 .added
                 .contains("https://x.test/book.epub")
         );
-        // No scratch file is left behind.
         let leftovers = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
             .flatten()

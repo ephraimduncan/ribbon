@@ -1,5 +1,3 @@
-//! What the window shows for each state of the app.
-
 mod first_run;
 mod library;
 mod sheets;
@@ -37,13 +35,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     window
 }
 
-/// A book's cover at a size, or the designed stand-in when the file has none.
 pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
     let p = Palette::day();
     let layer = || el().absolute(0.0, 0.0).size(w, h).radius(RADIUS_COVER);
     let mut frame = el().size(w, h).radius(RADIUS_COVER);
     if lifted {
-        // The deeper shadow is a layer of its own under the picture, so that it can fade in.
         let near = theme::cover_shadow(true).into_iter().fold(layer(), El::box_shadow).group_opacity(0.0, 1.0);
         let ease = Curve::tween(0.15, Easing::EASE_OUT);
         frame = theme::cover_shadow(false).into_iter().fold(frame, El::box_shadow).hover_group().hover_motion(ease, ease).child(near);
@@ -52,12 +48,10 @@ pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
         Some(pixels) => el().size(w, h).pixels_fit(&pixels, SurfaceFit::Fill).clip_rounded(RADIUS_COVER),
         None => stand_in(&book.title, &book.author, w, h).fill(p.plinth).radius(RADIUS_COVER),
     };
-    // A thumbnail in a list is too small for a hinge.
     let hinge = (w >= 90.0).then(|| el().absolute(0.0, 0.0).size((w * 0.05).round(), h).corners([RADIUS_COVER, 0.0, 0.0, RADIUS_COVER]).linear_gradient(FRAC_PI_2, theme::spine()));
     frame.child(face).children(hinge).child(layer().box_shadow(theme::cover_edge()))
 }
 
-/// The cover of a book that has none: its title at the top and its author at the foot.
 pub fn stand_in(title: &str, author: &str, w: f32, h: f32) -> El {
     let p = Palette::day();
     if w < 90.0 {
@@ -82,7 +76,6 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// "12 March": the day a highlight was made.
 pub fn day(seconds: i64) -> String {
     use crate::hash::FastMap;
     use std::cell::RefCell;
@@ -104,7 +97,6 @@ pub fn day(seconds: i64) -> String {
     })
 }
 
-/// When something happened, short: "14:05" for a time today, and "1 Dec" for a day before.
 pub fn stamp(seconds: i64, now: i64) -> String {
     let local = |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local));
     match (local(seconds), local(now)) {

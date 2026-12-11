@@ -1,5 +1,3 @@
-//! Ribbon, an ebook reader.
-
 mod actions;
 mod bible;
 mod book;
@@ -89,7 +87,6 @@ fn view_item(title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem
     MenuItem::new(title, action).menu("View").key_equivalent(keys.parse().expect("a valid shortcut"))
 }
 
-/// A headless run draws a scene, so it must not open the library of the person at the keyboard.
 fn start() -> App {
     if rune::tooling::headless_run().is_some() {
         return App::blank(std::env::temp_dir());
