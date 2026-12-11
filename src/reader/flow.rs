@@ -1,7 +1,3 @@
-//! A chapter as a column of laid-out blocks: where each line of each paragraph starts, and how
-//! tall everything is. Pages are windows onto this column, so every height is a whole number
-//! of lines and a page never cuts through one.
-
 use super::lines::{Breaker, Face, cuts_into, faces, has_break_dash};
 #[cfg(test)]
 use super::lines::Line;
@@ -16,19 +12,14 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-/// The type a book is set in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Type {
     pub family: &'static str,
     pub size: f32,
-    /// Line height, a whole number of points.
     pub line: f32,
-    /// Width of the text column.
     pub column: f32,
     pub justify: bool,
-    /// Height of a page's text in the paged layout; 0 where the text scrolls.
-    pub page: f32,
-    /// The tallest a picture may be drawn, so that all of it is in view at once.
+    pub page: Option<f32>,
     pub tallest: f32,
 }
 
@@ -52,7 +43,6 @@ impl Type {
         }
     }
 
-    /// The size of the small capitals that open a chapter: 14 beside 18.
     pub fn caps(&self) -> f32 {
         (self.size * 14.0 / 18.0).round()
     }
@@ -61,18 +51,15 @@ impl Type {
         self.size * 1.5
     }
 
-    /// The room between the bullet or the number of a list item and its text.
     pub fn marker_gap(&self) -> f32 {
         (self.size * 0.4).round()
     }
 
-    /// A chapter's title, and the room one line of it takes: 44 on 48 beside 18.
     pub fn title(&self) -> TextStyle {
         let size = (self.size * 44.0 / 18.0).round();
         TextStyle { line_height: (size * 48.0 / 44.0).round(), tracking: size * -0.02, ..TextStyle::new(size, 500.0) }.family(Family::Named(self.family))
     }
 
-    /// The type of a caption: four fifths of the text's, on tighter lines.
     fn small(&self) -> Type {
         Type { size: (self.size * 0.8).round(), line: (self.line * 0.8).round(), ..*self }
     }
@@ -88,20 +75,13 @@ pub const TITLE_FOOT: f32 = 38.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    /// The head of a chapter: a small label over a large title. One of the two can be empty.
-    /// `italic` is the parts of the title that the book sets in italics, and `hang` is how
-    /// far the lines after the first stand in.
     Opening { label: String, title: String, italic: Vec<Range<usize>>, hang: f32 },
-    /// A heading inside a chapter, with one empty line over it.
     Heading,
     Text { quote: bool },
-    /// An empty line between scenes.
     Gap,
-    /// A picture at the size it is drawn, by the name the book's file knows it by.
     Picture { name: String, width: f32, height: f32 },
 }
 
-/// Compact line span: start offset, end offset, and whether it ends with an added hyphen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LineSpan {
     start: u32,
@@ -130,19 +110,12 @@ impl LineSpan {
     }
 }
 
-/// The rendered form of a text block, built on demand when a block enters view or is selected.
 #[derive(Clone, Debug)]
 pub struct Composed {
-    /// The block's text as Rune draws it: it can only wrap where the lines end.
     pub display: String,
-    /// Ranges of `display` that are not in the regular face.
     pub spans: Vec<(Range<usize>, Face)>,
-    /// Hyphens in `display` that the book does not have.
     pub hyphens: Vec<Range<usize>>,
-    /// Pairs of matching offsets in the book's text and in `display`, in order.
     anchors: Vec<(usize, usize)>,
-    /// Ranges of `display` that are links, each with where it leads: `to:3:17` for chapter 3,
-    /// block 17, or `web:` and an address.
     pub links: Vec<(Range<usize>, String)>,
 }
 
@@ -167,28 +140,18 @@ pub struct Laid {
     pub shape: Shape,
     lines: Vec<LineSpan>,
     caps: u32,
-    /// How far the first line stands in from the others. It stands out to the left of them
-    /// where this is less than 0.
     pub indent: f32,
-    /// The bullet or the number of a list item. It stands at the left of the first line, in
-    /// the room that `hang` gives it, and is not in `display`.
     pub marker: String,
-    /// Where a press on the marker leads, as a link in `links` does.
     pub marker_link: Option<String>,
-    /// How far the lines stand in from the left: those of a list item, and those under the
-    /// first line of a hanging indent.
     pub hang: f32,
     pub height: f32,
-    /// How much of the height is empty room under the last line.
     pub air: f32,
     pub align: Align,
-    /// Set in the caption's smaller type.
     pub small: bool,
     composed: OnceCell<Composed>,
 }
 
 impl Laid {
-    /// A block with no text of its own.
     fn bare(shape: Shape, height: f32) -> Laid {
         Laid {
             shape,
@@ -221,13 +184,11 @@ impl Laid {
         self.lines.partition_point(|l| l.start() <= source).saturating_sub(1)
     }
 
-    /// How far below the block's top the line holding `source` starts.
     pub fn line_top(&self, source: usize, line: f32) -> f32 {
         let lead = if self.shape == Shape::Heading { line } else { 0.0 };
         lead + self.line_of(source) as f32 * if self.small { (line * 0.8).round() } else { line }
     }
 
-    /// The block's composed display text, spans, hyphens and links, built once on demand.
     pub fn composed(&self, block: &Block) -> &Composed {
         self.composed.get_or_init(|| {
             let heading = self.shape == Shape::Heading;
@@ -269,7 +230,6 @@ impl Laid {
     }
 }
 
-/// A chapter laid out: its blocks, and where each one starts in the column.
 pub struct Column {
     pub blocks: Vec<Laid>,
     pub tops: Vec<f32>,
@@ -284,7 +244,6 @@ impl Column {
         ((self.height / page).ceil() as usize).max(1)
     }
 
-    /// The page that shows a point in the chapter.
     pub fn page_of(&self, block: usize, offset: usize, line: f32, page: f32) -> usize {
         if page <= 0.0 || !page.is_finite() {
             return 0;
@@ -293,7 +252,6 @@ impl Column {
         ((self.tops[block] + laid.line_top(offset, line) + 0.5) / page).max(0.0) as usize
     }
 
-    /// The block and offset at the top of a page.
     pub fn at(&self, y: f32, line: f32) -> (usize, usize) {
         let block = self.tops.partition_point(|top| *top <= y + 0.5).saturating_sub(1);
         let Some(laid) = self.blocks.get(block) else { return (0, 0) };
@@ -329,10 +287,6 @@ impl FaceKey {
     }
 }
 
-/// Slot layout inside the 128x128 direct advance matrix:
-/// - `0`: start-of-word sentinel (`adv[0][c] = chars[c]`)
-/// - `1..=7`: smart punctuation (`‘`, `’`, `“`, `”`, `–`, `—`, `…`)
-/// - `33..=126`: printable ASCII indexed directly by byte value
 const EXTRA_CHARS: [char; 7] = ['‘', '’', '“', '”', '–', '—', '…'];
 const NO_PREV: usize = 0;
 /// ASCII separator present in every Latin typeface that does not kern with letters or punctuation.
@@ -343,16 +297,11 @@ fn slot_char(slot: u8) -> char {
     if slot >= 33 { slot as char } else { EXTRA_CHARS[(slot - 1) as usize] }
 }
 
-/// True when `f` followed by `b` can form a multi-glyph ligature (`fi`, `fl`, `ff`, `ft`, etc.).
-/// Those cells stay `NaN` in `adv[b'f']` so the fast loop falls through automatically.
 #[inline]
 fn is_f_lig_pair(prev: u8, cur: u8) -> bool {
     prev == b'f' && matches!(cur, b'f' | b'i' | b'l' | b't' | b'b' | b'h' | b'j' | b'k')
 }
 
-/// Decodes one matrix slot from UTF-8 `bytes` at `*i`, advancing `*i`.
-/// Returns `Some(Ok(slot))` for a matrix glyph, `Some(Err(()))` for U+2060 word joiner,
-/// or `None` for any character outside the 101-glyph matrix.
 #[inline]
 fn decode_slot(bytes: &[u8], i: &mut usize) -> Option<Result<u8, ()>> {
     let b = bytes[*i];
@@ -360,36 +309,33 @@ fn decode_slot(bytes: &[u8], i: &mut usize) -> Option<Result<u8, ()>> {
         *i += 1;
         return Some(Ok(b));
     }
-    if b == 0xE2 && *i + 2 < bytes.len() {
-        let b1 = bytes[*i + 1];
-        let b2 = bytes[*i + 2];
-        if b1 == 0x80 {
-            let slot = match b2 {
-                0x98 => 1, // ‘
-                0x99 => 2, // ’
-                0x9C => 3, // “
-                0x9D => 4, // ”
-                0x93 => 5, // –
-                0x94 => 6, // —
-                0xA6 => 7, // …
-                _ => return None,
-            };
-            *i += 3;
-            return Some(Ok(slot));
-        }
-        if b1 == 0x81 && b2 == 0xA0 {
-            *i += 3;
-            return Some(Err(()));
-        }
+    let three = bytes.get(*i..*i + 3)?;
+    if three == JOINER_UTF8 {
+        *i += 3;
+        return Some(Err(()));
     }
-    None
+    let slot = EXTRA_UTF8.iter().position(|extra| extra == three)?;
+    *i += 3;
+    Some(Ok(slot as u8 + 1))
 }
 
-/// Cached shaping metrics for one font face and size.
-///
-/// `adv[prev][cur]` stores `chars[cur] + kern(prev, cur)` directly (with `adv[0][cur] = chars[cur]`).
-/// Uncached pairs and `f`-ligature pairs hold `f32::NAN`, so IEEE-754 NaN propagation lets the word
-/// loop sum advances with a single branchless load per byte and check `is_nan()` once per word.
+const EXTRA_UTF8: [[u8; 3]; 7] = {
+    let mut out = [[0; 3]; 7];
+    let mut k = 0;
+    while k < 7 {
+        out[k] = utf8(EXTRA_CHARS[k]);
+        k += 1;
+    }
+    out
+};
+const JOINER_UTF8: [u8; 3] = utf8(JOINER);
+
+const fn utf8(c: char) -> [u8; 3] {
+    let mut buf = [0; 4];
+    let bytes = c.encode_utf8(&mut buf).as_bytes();
+    [bytes[0], bytes[1], bytes[2]]
+}
+
 struct FontMetrics {
     style: TextStyle,
     space: f32,
@@ -438,7 +384,6 @@ impl FontMetrics {
         let w_nn = rl.x(nn_end).unwrap_or(0.0) - rl.x(nn_start).unwrap_or(0.0);
         let space = (w_n_n - w_nn).max(0.0);
         let hyphen = adv[NO_PREV][b'-' as usize];
-        // English hyphenation never leaves fewer than 2 letters before a hyphen.
         let min_alpha = (b'a'..=b'z').map(|b| adv[NO_PREV][b as usize]).fold(f32::INFINITY, f32::min);
         let min_hyphen_room = if min_alpha.is_finite() { hyphen + min_alpha * 1.5 } else { hyphen };
         FontMetrics { style, space, hyphen, min_hyphen_room, adv, warm_pairs: 0, words: FastMap::default() }
@@ -460,7 +405,6 @@ impl FontMetrics {
             return;
         }
         self.warm_pairs += unique.len();
-        // Shape in chunks so coordinates stay modest and f32 precision holds.
         let mut joined = String::with_capacity(320 * 6);
         let mut spots: Vec<(u8, u8, usize, usize)> = Vec::with_capacity(320);
         for chunk in unique.chunks(320) {
@@ -551,8 +495,6 @@ impl FontMetrics {
         val
     }
 
-    /// Fast table measurement when every character is in the 101-glyph matrix and no `f`-ligature
-    /// occurs. Populates any missing pair lazily.
     #[inline]
     fn measure_table(&mut self, ts: &mut TextSystem, piece: &str) -> Option<f32> {
         let bytes = piece.as_bytes();
@@ -604,8 +546,6 @@ impl FontMetrics {
     }
 }
 
-/// True when `s` contains no right-to-left scripts or bidi control characters, so its glyphs lay out
-/// left-to-right inside a batched `RunLayout`.
 fn is_ltr_simple(s: &str) -> bool {
     if s.is_ascii() {
         return true;
@@ -616,7 +556,6 @@ fn is_ltr_simple(s: &str) -> bool {
     })
 }
 
-/// Compact inline storage for hyphenation break offsets of one word.
 enum SmallBreaks {
     Inline { len: u8, cuts: [u8; 7] },
     Heap(Box<[usize]>),
@@ -666,11 +605,9 @@ thread_local! {
     static CACHE: RefCell<SharedCache> = RefCell::new(SharedCache::default());
 }
 
-/// One measured word inside a single-face paragraph, reusable across column-width and justify changes.
 #[derive(Clone, Copy)]
 struct WordRun {
     start: u32,
-    /// Low 30 bits: byte end; bit 30: followed by `\n`; bit 31: has internal break dash.
     end_flags: u32,
     width: f32,
 }
@@ -718,12 +655,9 @@ enum MeasuredBlock {
     Other,
     Opening { one_line_width: f32, one_line_height: f32 },
     Single { start: u32, end: u32, key: FaceKey },
-    /// Multi-face paragraph: word widths cached, `space_w` is regular space width when uniform.
     Multi { start: u32, end: u32, key: FaceKey },
 }
 
-/// Cached per-word widths for one chapter at a fixed `(family, size, font_epoch)`,
-/// so window resizes, margin changes, and justify toggles re-break lines without re-measuring text.
 struct MeasuredChapter {
     words: Vec<WordRun>,
     blocks: Vec<MeasuredBlock>,
@@ -734,15 +668,12 @@ pub struct Flow {
     pub rev: u64,
     hyphenate: bool,
     english: bool,
-    /// The book indents its paragraphs; one that does not gets a line of space after each.
     indented: bool,
     columns: Vec<Option<Rc<Column>>>,
     measured: Vec<Option<MeasuredChapter>>,
     measured_epoch: u64,
     next_pending: usize,
-    /// Total text bytes of each chapter, for O(1) page-count estimates before layout.
     chapter_bytes: Vec<usize>,
-    /// Prefix sums of page counts per chapter for `cached_page_height` (empty when dirty).
     page_prefix: Vec<usize>,
     cached_page_height: f32,
 }
@@ -763,7 +694,6 @@ fn hyphenate_cached(hyphens: &mut FastMap<Box<str>, SmallBreaks>, word: &str, ou
     hyphens.insert(word.into(), SmallBreaks::from_vec(breaks));
 }
 
-/// Breaks a single-face paragraph directly from its cached per-word widths.
 #[allow(clippy::too_many_arguments)]
 fn break_from_words(
     text: &str,
@@ -882,8 +812,6 @@ fn break_from_words(
     lines
 }
 
-/// Fused single-pass line breaker for a single-face paragraph.
-/// Uses the 128x128 NaN-propagating advance matrix and records per-word widths into `words_out`.
 #[allow(clippy::too_many_arguments)]
 fn break_single_face(
     text: &str,
@@ -1065,8 +993,6 @@ fn break_single_face(
     lines
 }
 
-/// Picks the latest candidate cut in `word_str` whose prefix still fits in `room`.
-/// Walks left-to-right once on the advance matrix instead of re-measuring from byte 0 per cut.
 fn pick_split_single(
     word_str: &str,
     word_start: usize,
@@ -1148,8 +1074,6 @@ impl Flow {
         }
     }
 
-    /// Updates `self` for a new `Type`, reusing line breaks when only `page` or `line` changed
-    /// and reusing measured per-word widths when only `column` width or `justify` changed.
     pub fn retype(&mut self, ty: Type, book: &Book) {
         if self.ty == ty {
             return;
@@ -1174,7 +1098,7 @@ impl Flow {
             && old.justify == ty.justify
             && old.tallest == ty.tallest;
         if same_breaks {
-            let line_changed = old.line != ty.line || (old.page > 0.0) != (ty.page > 0.0);
+            let line_changed = old.line != ty.line || old.page.is_some() != ty.page.is_some();
             let grid = ty.line;
             let small_line = ty.small().line;
             let apart_space = self.space();
@@ -1182,7 +1106,7 @@ impl Flow {
             for (ch, slot) in self.columns.iter_mut().enumerate() {
                 let Some(col_rc) = slot else { continue };
                 let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. }));
-                let page_mode_changed = (old.page > 0.0) != (ty.page > 0.0);
+                let page_mode_changed = old.page.is_some() != ty.page.is_some();
                 if line_changed && (has_opening_or_pic || (page_mode_changed && labels_next(book, ch))) {
                     *slot = None;
                     if ch < self.next_pending {
@@ -1239,7 +1163,6 @@ impl Flow {
         self.columns.get(chapter).cloned().flatten()
     }
 
-    /// The pages before `chapter`, and the pages in the whole book, using cached prefix sums.
     pub fn page_counts(&mut self, chapter: usize, column_width: f32, height: f32, font_size: f32) -> (usize, usize) {
         if self.page_prefix.is_empty() || self.cached_page_height != height {
             let per_page = (column_width * height / (font_size * font_size * 0.75)).max(200.0);
@@ -1261,16 +1184,12 @@ impl Flow {
         (self.page_prefix[idx], *self.page_prefix.last().unwrap_or(&0))
     }
 
-    /// The chapter's column, laid out now if it was not yet. `size` gives a picture's width
-    /// and height in pixels.
     pub fn column(&mut self, book: &Book, chapter: usize, size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> Rc<Column> {
         if let Some(column) = self.laid(chapter) {
             return column;
         }
         let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(chapter, &c.blocks, size)).unwrap_or_default();
-        // A scroll shows such a label over the title it belongs to. Pages keep the page that
-        // the book gives it.
-        if self.ty.page == 0.0 && labels_next(book, chapter) {
+        if self.ty.page.is_none() && labels_next(book, chapter) {
             let label = &book.chapters[chapter].blocks[0];
             blocks[0] = CACHE.with_borrow_mut(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
         }
@@ -1283,7 +1202,6 @@ impl Flow {
         column
     }
 
-    /// The first chapter not laid out yet.
     pub fn pending(&mut self) -> Option<usize> {
         while self.next_pending < self.columns.len() && self.columns[self.next_pending].is_some() {
             self.next_pending += 1;
@@ -1419,17 +1337,13 @@ impl Flow {
         let mut new_words: Vec<WordRun> = if building { Vec::with_capacity(blocks.len() * 16) } else { Vec::new() };
         let mut new_blocks: Vec<MeasuredBlock> = if building { Vec::with_capacity(blocks.len()) } else { Vec::new() };
 
-        // "Chapter 12" over the chapter's name, in two headings, is one opening. "Notes" over
-        // "Chapter 1" is not: there the second heading starts a part of the chapter.
         let joined = match blocks {
             [label, title, ..] => matches!(label.kind, Kind::Heading(1..=5)) && matches!(title.kind, Kind::Heading(_)) && !label.text.contains('\n') && (numbers_a_part(&label.text) || !numbers_a_part(&title.text)),
             _ => false,
         };
-        // A title page or a dedication has its text in the middle, and its headings stay there.
         let mut text_blocks = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
         let middle = text_blocks.peek().is_some() && text_blocks.all(|block| block.align == Align::Center);
 
-        // Single thread-local borrow for the entire chapter.
         CACHE.with_borrow_mut(|cache| {
             if building {
                 self.prewarm_blocks(blocks, cache, epoch);
@@ -1481,7 +1395,6 @@ impl Flow {
                             cuts_buf,
                         )
                     }
-                    // A rule under a heading is a part of the heading.
                     Kind::Break if i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) => {
                         if building {
                             new_blocks.push(MeasuredBlock::Other);
@@ -1527,12 +1440,9 @@ impl Flow {
                         )
                     }
                     Kind::Para => {
-                        // An entry under a part in a list of contents stands in as the entries after it do.
                         let entry = i > 0 && matches!(blocks[i - 1].kind, Kind::Heading(_)) && linked(&blocks[i - 1]) && linked(block);
                         let indent = if indented && (after_text || entry) && block.align == Align::Start && !block.spaced && !block.unindented { ty.indent() } else { 0.0 };
-                        // A novel opens a chapter in small capitals; a book of headed points does not.
                         let novel = indented && block.marks.is_empty() && block.marker == 0 && block.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'));
-                        // A line of three words is not where the text starts.
                         let caps = if opens && novel { Some(opening_words(&block.text)).filter(|c| *c < block.text.len()).unwrap_or(0) } else { 0 };
                         lay_text_block(
                             block,
@@ -1572,22 +1482,16 @@ impl Flow {
         out
     }
 
-    /// The space that sets one block apart from the next. Pages keep every block on the grid
-    /// of lines. A scroll has no grid to keep, and a smaller space reads better there.
     fn space(&self) -> f32 {
-        if self.ty.page > 0.0 { self.ty.line } else { (self.ty.line * 0.6).round() }
+        if self.ty.page.is_some() { self.ty.line } else { (self.ty.line * 0.6).round() }
     }
 
-    /// A picture with a line of air over it, and one under it unless its caption follows. A
-    /// large picture spans the column as a plate does in a printed book; a small one keeps its
-    /// own size. One the file does not have takes no room.
     fn picture(&self, found: Option<(&str, (f32, f32))>, wide: bool, caption: bool) -> Laid {
         let ty = self.ty;
         let Some((name, (width, height))) = found.filter(|(_, (w, h))| *w >= 1.0 && *h >= 1.0) else { return Laid::bare(Shape::Gap, 0.0) };
         let air = if caption { ty.line } else { 2.0 * ty.line };
         let spans = wide || width >= ty.column * 0.5;
         let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
-        // Stretched past twice its size a picture goes soft.
         let scale = widest.min((ty.tallest - air).max(1.0) / height).clamp(0.0, 2.0);
         let (width, height) = ((width * scale).round(), (height * scale).round());
         Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + air)
@@ -1602,9 +1506,6 @@ fn link_target(link: &crate::book::html::Link) -> Option<String> {
     }
 }
 
-/// How far each block's lines stand in from the left: a list item's as far as its marker
-/// asks, and those of a hanging indent as far as the book says. The items of one list
-/// stand in as far as its widest marker asks, so that their text starts at one place.
 fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mut TextSystem, fonts: &mut FastMap<FaceKey, FontMetrics>) -> Vec<f32> {
     let item = |block: &Block| block.marker > 0 && matches!(block.kind, Kind::Para | Kind::Quote);
     let mut hangs: Vec<f32> = blocks
@@ -1629,12 +1530,7 @@ fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mu
     hangs
 }
 
-/// Adds vertical separation around quotations, lists, and blocks with explicit top spacing.
 fn apply_spacing(blocks: &[Block], out: &mut [Laid], indented: bool, space: f32) {
-    // Where paragraphs follow each other with no space, a quotation with its source and a
-    // list still stand apart from the text before and after them. Small text has that
-    // space already. Where paragraphs have space after them, the last item of a list has
-    // none of its own.
     let quoted = |i: usize| blocks[i].kind == Kind::Quote || (i > 0 && blocks[i].align == Align::End && blocks[i - 1].kind == Kind::Quote);
     let apart = |i: usize, laid: &[Laid]| quoted(i) || laid[i].hang > 0.0;
     let is_text = |laid: &Laid| matches!(laid.shape, Shape::Text { .. });
@@ -1645,7 +1541,6 @@ fn apply_spacing(blocks: &[Block], out: &mut [Laid], indented: bool, space: f32)
             out[i].air += space;
         }
     }
-    // Where the book sets space over a block, the block before it ends with that space.
     for i in 1..blocks.len() {
         let before = matches!(out[i - 1].shape, Shape::Text { .. } | Shape::Heading);
         let short = space - out[i - 1].air;
@@ -1789,9 +1684,6 @@ fn lay_text_block(
     }
 }
 
-/// The head of a chapter. The title is the end of the text of `from`, and keeps the lines,
-/// the italics and the hanging indent that the book gives it. A label with no title is as
-/// tall as the label, so that the title in the next block stands under it.
 #[allow(clippy::too_many_arguments)]
 fn lay_opening_cached(
     label: &str,
@@ -1819,7 +1711,6 @@ fn lay_opening_cached(
                 let layout = ts.layout_rich(title, &[], style, 1.0, Some(avail));
                 let h = layout.height();
                 if let Some(blocks) = out_blocks {
-                    // If it fits on one line, remember its measured width so wider/same columns skip layout_rich.
                     if !title.contains('\n') && h <= style.line_height + 0.5 {
                         let w = ts.measure(title, style, 1.0).0;
                         blocks.push(MeasuredBlock::Opening { one_line_width: w, one_line_height: h });
@@ -1842,7 +1733,6 @@ fn lay_opening_cached(
     Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
 }
 
-/// True when every ASCII space after `skip` in `text` belongs to `Face::Regular`, so `space_w` is uniform.
 fn all_spaces_regular(text: &str, skip: usize, block_faces: &[(Range<usize>, Face)]) -> bool {
     let bytes = text.as_bytes();
     for (range, face) in block_faces {
@@ -1903,8 +1793,6 @@ fn measure_multi_words(text: &str, skip: usize, heading: bool, block_faces: &[(R
     }
 }
 
-/// Breaks a multi-face paragraph from cached word widths, touching `faces()` only on the rare
-/// overflowing word that actually needs mid-word hyphenation or dash splitting.
 #[allow(clippy::too_many_arguments)]
 fn break_multi_from_words(
     block: &Block,
@@ -2036,15 +1924,16 @@ fn break_multi_from_words(
     lines
 }
 
-fn stack_blocks(blocks: &[Laid], page: f32) -> (Vec<f32>, f32) {
+fn stack_blocks(blocks: &[Laid], page: Option<f32>) -> (Vec<f32>, f32) {
     let mut tops = Vec::with_capacity(blocks.len());
     let mut height: f32 = 0.0;
     for laid in blocks {
-        // A page can cut a paragraph between two lines, but not a picture or a title.
         let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Opening { .. });
-        let used = if page > 0.0 { height % page } else { 0.0 };
-        if whole && used > 0.5 && used + laid.height > page + 0.5 {
-            height += page - used;
+        if let Some(page) = page {
+            let used = height % page;
+            if whole && used > 0.5 && used + laid.height > page + 0.5 {
+                height += page - used;
+            }
         }
         tops.push(height);
         height += laid.height;
@@ -2052,8 +1941,6 @@ fn stack_blocks(blocks: &[Laid], page: f32) -> (Vec<f32>, f32) {
     (tops, height)
 }
 
-/// The chapter is one line that numbers a part of the book, and the next chapter opens with
-/// the part's title: "Chapter 1" in a file of its own.
 pub fn labels_next(book: &Book, chapter: usize) -> bool {
     let heading = |block: &Block| matches!(block.kind, Kind::Heading(_));
     let alone = |chapter: &Chapter| matches!(chapter.blocks.as_slice(), [only] if heading(only) && numbers_a_part(&only.text));
@@ -2061,21 +1948,17 @@ pub fn labels_next(book: &Book, chapter: usize) -> bool {
     alone(this) && !alone(next) && next.blocks.first().is_some_and(heading)
 }
 
-/// The whole block is one link, as an entry in a list of contents is.
 fn linked(block: &Block) -> bool {
     block.links.first().is_some_and(|link| link.range.start == 0) && block.links.last().is_some_and(|link| link.range.end == block.text.len())
 }
 
-/// How much of a chapter's first paragraph is set in small capitals: its first three words.
 fn opening_words(text: &str) -> usize {
     let mut spaces = text.match_indices(' ').map(|(at, _)| at);
     spaces.nth(2).unwrap_or(text.len()).min(text.find('\n').unwrap_or(text.len()))
 }
 
-/// U+2060, which takes no room and lets no line end beside it.
 pub const JOINER: char = '\u{2060}';
 
-/// Writes the lines out as one string that wraps only where they end.
 fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
     let mut display = String::with_capacity(text.len() + text.len() / 5 + lines.len() * 2);
     let mut anchors = Vec::with_capacity(text.len() / 6 + 2);
@@ -2244,7 +2127,7 @@ mod tests {
             ],
             ..Book::default()
         };
-        let mut flow = Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 500.0, justify: false, page: 0.0, tallest: 20.0 }, &book);
+        let mut flow = Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 500.0, justify: false, page: None, tallest: 20.0 }, &book);
         flow.column(&book, 0, &mut |_| None);
         flow.column(&book, 1, &mut |_| None);
         assert_eq!(flow.page_counts(1, 500.0, 0.0, 18.0), (1, 2));
@@ -2342,13 +2225,13 @@ mod tests {
             indented: true,
             ..Book::default()
         };
-        let base = Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: 667.0, tallest: 667.0 };
+        let base = Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: Some(667.0), tallest: 667.0 };
         let mut reused = Flow::new(base, &book);
         let _ = reused.column(&book, 0, &mut |_| None);
         for next in [
             Type { column: 440.0, ..base },
-            Type { page: 725.0, column: 440.0, ..base },
-            Type { page: 0.0, column: 440.0, ..base },
+            Type { page: Some(725.0), column: 440.0, ..base },
+            Type { page: None, column: 440.0, ..base },
             Type { justify: false, column: 440.0, ..base },
             Type { size: 20.0, line: 32.0, ..base },
         ] {

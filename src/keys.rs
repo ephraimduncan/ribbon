@@ -1,5 +1,3 @@
-//! What the keyboard does outside a text field.
-
 use crate::actions;
 use crate::reader::{Layout, Panel, view};
 use crate::state::{App, Nav, Screen};
@@ -25,8 +23,6 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-/// Command-plus and Command-minus make everything larger or smaller on every screen, and
-/// Command-0 gives it the design's size again. The View menu has the same keys on macOS.
 fn zoom(s: &mut App, event: &KeyEvent) -> bool {
     let zoom = match &event.key {
         Key::Command('=' | '+') => s.zoom + 0.1,
@@ -54,7 +50,6 @@ fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(r) = &mut s.reader else { return false };
     let space = matches!(&event.key, Key::Text(t) if t == " ");
-    // Any key pauses auto-scroll, and Space starts it again.
     if r.look.layout == Layout::AutoScroll && (r.auto || space) {
         r.auto = space && !r.auto;
         tx.request_poll();

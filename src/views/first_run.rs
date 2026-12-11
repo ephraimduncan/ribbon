@@ -1,5 +1,3 @@
-//! The first run: where the library folder goes, and what will be in it.
-
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, face, italic, tabular, tracked};
 use crate::ui;
@@ -26,7 +24,6 @@ pub fn view(s: &App) -> El {
     let create = row().gap(16.0).center_y()
         .child(ui::primary("create", "Create library").default_button().on_press(App::create_library))
         .child(text("Opens EPUB, MOBI, AZW3 and FB2.").font(face(12.0, 400.0, 16.0)).color(p.label));
-    // At the foot, away from the three steps of a new library.
     let foot = col().items_start().pin(Some(54.0), None, None, Some(28.0))
         .child(ui::word("import", "Import books from another library…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, true)))
         .child(ui::word("restore", "Restore a backup from GitHub…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, false)));
@@ -37,7 +34,6 @@ pub fn view(s: &App) -> El {
     row().key("first-run").w_full().h_full().fill(p.wall).child(left).child(folder(&p))
 }
 
-/// A picture of the folder Ribbon will make, as Finder would list it.
 fn folder(p: &Palette) -> El {
     let name = |indent: f32, title: &str| row().h(28.0).pl(indent).center_y().child(text(title).font(face(13.0, 500.0, 16.0)).color(p.ink));
     let file = |indent: f32, title: &str, size: &str| {

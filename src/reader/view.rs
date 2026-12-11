@@ -1,5 +1,3 @@
-//! The reader on screen: pages or a scroll of text, the toolbar, and the panels it opens.
-
 use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape, labels_next};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
@@ -22,7 +20,6 @@ pub fn block_key(prefix: &str, chapter: usize, block: usize) -> String {
     format!("{prefix}b{chapter}-{block}")
 }
 
-/// Runs a reader action that needs the library and the time.
 pub(crate) fn act(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64)) {
     let now = s.time();
     if let (Some(lib), Some(reader)) = (&s.lib, &mut s.reader) {
@@ -30,7 +27,6 @@ pub(crate) fn act(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64)) {
     }
 }
 
-/// Changes how the page looks, lays the book out again and remembers the choice.
 fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
     act(s, |r, lib, _| {
         f(r);
@@ -49,7 +45,6 @@ pub fn close(s: &mut App, tx: &mut Tx) {
     s.refresh();
 }
 
-/// Starts or stops the zen mode. It starts with the panels and the toolbar put away.
 pub fn toggle_zen(s: &mut App, tx: &mut Tx) {
     let Some(r) = &mut s.reader else { return };
     r.zen = !r.zen;
@@ -104,8 +99,6 @@ pub fn view(s: &App, _: &mut Cx<App>) -> El {
     window
 }
 
-/// A picture as large as the window lets it be, up to twice its own size. A press anywhere
-/// puts it back.
 fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
     let (window_w, window_h) = r.window.get();
     let (w, h) = r.picture_size(name).unwrap_or((1.0, 1.0));
@@ -149,7 +142,6 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
         .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).on_press_tx(bible::view::toggle)))
         .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
-            // The time up to this moment counts, so the page is saved before the sheet reads the figures.
             act(s, |r, lib, now| r.save(lib, now));
             s.refresh();
             s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
@@ -212,8 +204,6 @@ fn paged(r: &Reader, p: &Palette) -> El {
     row().w_full().h_full().children(r.panel.map(|_| side_panel(r, p))).child(sheet).children(r.bible.open.then(|| bible::view::pane(r, p)))
 }
 
-/// A swipe drags the page with the fingers. Let go past a quarter of the width and it turns;
-/// short of that it comes back.
 fn swipe(s: &mut App, dx: f32, dy: f32, phase: rune::GesturePhase, tx: &mut Tx) -> bool {
     let Some(r) = &mut s.reader else { return false };
     let width = r.window.get().0;
@@ -233,7 +223,6 @@ fn swipe(s: &mut App, dx: f32, dy: f32, phase: rune::GesturePhase, tx: &mut Tx) 
     }
 }
 
-/// One page: the part of the chapter's column that it shows.
 fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize, prefix: &'static str) -> El {
     let spread = r.spread();
     let top = number as f32 * spread.height;
@@ -260,17 +249,13 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
     leaf
 }
 
-/// Lets the reader select the text inside, and hears the selection when the drag ends.
 fn selectable(e: El) -> El {
     e.selection_group(true)
         .selection_copy(|selection| Some(selection.text().replace('\u{a0}', " ").replace(super::flow::JOINER, "")))
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
-            // The menu appears on release, not during the drag.
             let picked = if change.dragging() { None } else { change.selection().and_then(|sel| r.pick(sel)) };
             if picked == r.picked {
-                // A drag changes nothing until it ends. A press can be on a highlight, whose
-                // menu the same press opens, so the view is drawn again after it.
                 if change.dragging() {
                     tx.live_only();
                 }
@@ -284,7 +269,6 @@ fn selectable(e: El) -> El {
         })
 }
 
-/// The selection menu or the note field, under the line where the selection ends.
 fn floating(r: &Reader, chapter: usize, line_top: impl Fn(usize, usize) -> Option<f32>) -> Option<El> {
     let line = r.look.line();
     let width = r.spread().column;
@@ -302,9 +286,6 @@ fn floating(r: &Reader, chapter: usize, line_top: impl Fn(usize, usize) -> Optio
     Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(pen_menu(r, None)))
 }
 
-/// The menu over selected text, or over a highlight that was pressed: a colour, a stroke,
-/// and what else can be done. Over a selection a colour makes the highlight. Over a
-/// highlight the colours and the strokes change it, and the last item removes it.
 fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
     let on = mark.map(|mark| mark.id);
     let (tint, stroke) = mark.map_or(r.pen, |mark| (mark.tint, mark.stroke));
@@ -339,7 +320,6 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
         .child(row().key("strokes").role("radiogroup").gap(2.0).children(strokes))
         .child(bar_rule());
     let Some(mark) = mark else {
-        // While the Bible is on, a reference in the selected words opens there.
         let passage = r.picked.as_ref().filter(|_| r.bible.on).and_then(|picked| bible::reference::find(&picked.text));
         let under: Vec<i64> = r.picked.iter().flat_map(|picked| r.highlights.iter().filter(move |h| h.start.chapter == picked.start.chapter && h.start < picked.end && picked.start < h.end)).map(|h| h.id).collect();
         return bar.keeps_text_selection()
@@ -364,7 +344,6 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                 }
                 tx.clear_text_selection();
             }))
-            // Text selected on a highlight is also a way to take the highlight off.
             .children((!under.is_empty()).then(|| ui::bar_item("menu-remove", "Remove highlight").on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 act(s, |r, lib, _| {
                     for id in &under {
@@ -394,7 +373,6 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
             }
         }))
         .child(ui::bar_item("menu-remove", "Remove").on_press(move |s: &mut App| act(s, |r, lib, _| r.remove_highlight(lib, id))))
-        // A press anywhere else puts the menu away.
         .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
             let outside = at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h;
             match s.reader.as_mut().filter(|_| outside) {
@@ -404,7 +382,6 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
         })
 }
 
-/// A colour of the pen in a dark bar. The colour of the pen has a ring.
 pub(crate) fn tint_dot(tint: Tint, pen: Pen) -> El {
     let day = Palette::day();
     let mut dot = el().size(16.0, 16.0).radius(8.0).fill(theme::tint(tint).0);
@@ -414,7 +391,6 @@ pub(crate) fn tint_dot(tint: Tint, pen: Pen) -> El {
     ui::pressable(row().key(format!("tint-{}", tint.name())).role("button").label(format!("{} in {}", pen.1.name(), tint.name().to_lowercase())).size(26.0, 28.0).center().radius(5.0).child(dot))
 }
 
-/// A stroke of the pen in a dark bar. It shows on a letter, in the colour of the pen.
 pub(crate) fn stroke_letter(stroke: Stroke, pen: Pen) -> El {
     let day = Palette::day();
     let chosen = theme::rgb(0x3A3A3A);
@@ -433,7 +409,6 @@ pub(crate) fn bar_rule() -> El {
     el().w(1.0).h(16.0).mx(5.0).fill(theme::rgb(0x4A4A4A))
 }
 
-/// Opens the system dictionary on a Mac, and Wiktionary elsewhere.
 fn look_up(words: &str, tx: &mut Tx) {
     let query: String = words.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
     if cfg!(target_os = "macos") {
@@ -464,7 +439,6 @@ fn note_field(draft: &NoteDraft) -> El {
     theme::floating().into_iter().fold(panel, El::box_shadow).box_shadow(theme::ring(1.0, rune::oklcha(0.0, 0.0, 0.0, 0.07)))
 }
 
-/// A block of the book as an element: a chapter's title, a heading, a gap or a paragraph.
 fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key: String) -> El {
     let (ty, flow_rev) = {
         let f = r.flow.borrow();
@@ -475,7 +449,6 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
         Shape::Gap => el().w(width).h(laid.height),
         Shape::Picture { name, width: w, height: h } => {
             let opened = name.clone();
-            // On a dark page a picture at full strength glares, so it is drawn a little back.
             let picture = el().role("button").label("Open the picture").size(*w, *h).pixels_fit(&r.picture(name, *w), SurfaceFit::Fill).clip_rounded(theme::RADIUS_COVER)
                 .opacity(if p.dark { 0.88 } else { 1.0 })
                 .cursor(Cursor::Pointer)
@@ -533,7 +506,6 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                     }
                 });
                 let rules = composed.links.iter().filter(|_| !heading).map(|(range, _)| Span::new(range.start, range.end).underline(p.leader));
-                // The part of each highlight that is in this block, as a range of the text on screen.
                 let source = &src_block.text;
                 let marked: Vec<(std::ops::Range<usize>, &Highlight)> = if mark_count == 0 {
                     Vec::new()
@@ -549,7 +521,6 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let underlines = with(Stroke::Underline).map(|(range, h)| Span::new(range.start, range.end).underline(theme::tint(h.tint).1));
                 let inset = if quote { ty.indent() } else { 0.0 };
                 let font = if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() };
-                // The first line of a hanging indent starts in the room at the left of the others.
                 let hung = if laid.marker.is_empty() { laid.hang } else { 0.0 };
                 let mut words = rich(composed.display.clone(), spans.chain(rules).chain(underlines).collect()).font(font).color(p.ink)
                     .w(width - 2.0 * inset - laid.hang + hung).pl(hung).wrap_greedy().selectable(true).selection_color(p.selection());
@@ -559,11 +530,9 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                     Side::Start if ty.justify && !heading => words.justify(),
                     Side::Start => words,
                 };
-                // A link is underlined where it rests, except in a heading, which links back to the contents.
                 for (range, target) in &composed.links {
                     words = words.link(Link::new(range.clone(), target.clone()).hover(LinkPaint::new().underline(p.ink)));
                 }
-                // A press on a highlight opens its menu. A link inside a highlight keeps its own press.
                 for (range, mark) in marked.iter().filter(|(range, _)| !composed.links.iter().any(|(link, _)| link.start < range.end && range.start < link.end)) {
                     words = words.link(Link::new(range.clone(), format!("mark:{}", mark.id)));
                 }
@@ -576,7 +545,6 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 for hyphen in &composed.hyphens {
                     words = words.uncopied(hyphen.clone());
                 }
-                // The ink over a band is the day's, so that the words stay dark on a dark page.
                 let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink));
                 let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
                 if heading {
@@ -597,7 +565,6 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
     }
 }
 
-/// Goes where a link in the text leads: to a place in the book, or out to the web.
 fn follow(s: &mut App, target: &str, tx: &mut Tx) {
     if let Some(mark) = target.strip_prefix("mark:") {
         if let Some(r) = &mut s.reader {
@@ -638,15 +605,11 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             let ended = visible.end >= r.rows();
             if ended != r.ended {
                 r.ended = ended;
-                // The end of the book is kept at once: the book is finished.
                 r.save(lib, now);
             }
-            // A block the reader was sent to stays the place while it is in view, though the
-            // end of the block before it shows above.
             if !visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
                 let (chapter, block) = r.block_of(visible.start.min(r.rows().saturating_sub(1)));
                 r.place = Place { chapter, block, offset: 0 };
-                // Each move through the scroll counts as reading. The place is kept when the book closes.
                 r.log(lib, r.through(), now);
             }
             before != r.standing_key()
@@ -661,34 +624,26 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             false
         });
     let body = row().grow(1.0).min_h(0.0).children(r.panel.map(|_| side_panel(r, p))).child(sheet).children(r.bible.open.then(|| bible::view::pane(r, p)));
-    // Where the paged layout has running heads, the scroll says how far the reader has come.
-    // The toolbar covers this band while it shows.
     let (through, left) = r.standing();
     let side = if r.panel.is_some() { SIDE } else { 0.0 };
     let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.still_margin()).pr(r.still_margin()).justify_between().center_y().opacity(if r.zen { 0.0 } else { 1.0 })
         .child(running_head(through, p))
         .child(running_head(left, p));
-    // While the Bible is open, the line under the toolbar stays when the toolbar goes, so
-    // that the edge of the Bible ends on it.
     let head = if r.bible.open { head.border_sides([0.0, 0.0, 1.0, 0.0], p.hairline) } else { head };
     col().w_full().h_full().child(head).child(body)
 }
 
-/// A row of the scroll layout: one block, centred, with its notes in the margin.
 fn scroll_row(s: &App, i: usize) -> El {
     let Some(r) = &s.reader else { return el() };
     let p = r.look.palette();
     let line = r.look.line();
     if i == r.rows() {
-        // Under the last line of the book are a short rule and room, so that the end can come up
-        // from the foot of the window.
         return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).items_center().child(el().w(40.0).h(1.0).fill(p.leader));
     }
     let (chapter, index) = r.block_of(i);
     let column = r.column(chapter);
     let Some(laid) = column.blocks.get(index) else { return el() };
     let width = r.flow.borrow().ty.column;
-    // The block's height holds the air under a paragraph or a caption, which the text alone does not.
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
@@ -705,14 +660,11 @@ fn scroll_row(s: &App, i: usize) -> El {
     if let Some(float) = floating(r, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
         cell = cell.child(float);
     }
-    // A new chapter starts after some air, except at the top of the book, and under the label
-    // that numbers it.
     let lead = if index == 0 && chapter > 0 && !labels_next(&r.book, chapter - 1) { 3.0 * line } else { 0.0 };
     row().w_full().pt(lead).justify_center().child(cell)
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {
-    // The three lists are choices in a track, as the settings of the Aa panel are.
     let choice = |key: &'static str, name: &'static str, panel: Panel| {
         tab(key, name, r.panel == Some(panel), p).on_press(move |s: &mut App| {
             if let Some(r) = &mut s.reader {
@@ -737,7 +689,6 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
     if r.look.pages() { el().h_full().pt(BAR_HEIGHT).child(side) } else { side }
 }
 
-/// One of three lists to choose from, in a track over them.
 pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) -> El {
     let cell = row().key(key).role("tab").checked(on).focusable(true).w_frac(1.0 / 3.0).h(28.0).center().radius(4.0).child(ui::label(name, p).color(if on { p.ink } else { p.label }));
     if on { cell.fill(p.segment) } else { cell }
@@ -755,22 +706,15 @@ fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
     }
 }
 
-/// An entry of the contents.
 struct Entry<'a> {
-    /// The number of the chapter, where the list has a column of them. It is empty for an
-    /// entry that has no number.
     number: Option<String>,
     name: &'a str,
     page: Option<usize>,
-    /// The reader is in this part of the book.
     here: bool,
-    /// The entry has entries of its own under it, as "Part I" has its chapters.
     part: bool,
     depth: usize,
 }
 
-/// A row of the contents: a number, a name, the leader and a page. A long name goes on to
-/// the next line. A part is a label over its chapters.
 fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
     let figures = tabular(face(12.0, 400.0, 16.0));
     let page = text(entry.page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label);
@@ -781,7 +725,6 @@ fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
         let label = text(name).font(small_caps(tracked(face(13.0, 500.0, 16.0), 0.06))).color(p.label).shrink().truncate();
         return el().key(key).w_full().pt(8.0).child(line.key("part").child(label).child(el().grow(1.0)).child(page));
     }
-    // Where the entries have no numbers, an entry under another stands in from it.
     let step = if entry.number.is_some() { 0.0 } else { 14.0 * entry.depth.min(3) as f32 };
     line.key(key).pl(8.0 + step)
         .children(entry.number.map(|number| text(number).font(figures).color(p.label).w(18.0)))
@@ -830,7 +773,6 @@ fn bookmarks(r: &Reader, p: &Palette) -> El {
     }
     col().key("bookmarks").w_full().children(r.bookmarks.iter().map(|mark| {
         let id = mark.id;
-        // The part of the book over the page and the day: two bookmarks in one chapter differ in those.
         let page = format!("Page {}", mark.page);
         let (name, at) = if mark.label.is_empty() { (page, String::new()) } else { (mark.label.clone(), format!("{page} · ")) };
         col().key(format!("bookmark-{id}")).role("link").px(8.0).py(8.0).gap(2.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
@@ -947,10 +889,8 @@ fn found(r: &Reader) -> El {
         )
 }
 
-/// The panel the Aa button opens: paper, typeface, size, spacing, margins and layout.
 fn appearance(r: &Reader, p: &Palette) -> El {
     let look = r.look;
-    // The night swatch's letters are a shade lighter than the night page's own ink.
     let night = Palette { ink: theme::rgb(0xE8E8E8), ..Palette::night() };
     let papers = [(Paper::White, "White", Palette::day()), (Paper::Paper, "Paper", Palette::paper()), (Paper::Dusk, "Dusk", Palette::dusk()), (Paper::Night, "Night", night)];
     let swatches = row().gap(12.0).children(papers.into_iter().map(|(paper, name, tone)| {
@@ -960,7 +900,6 @@ fn appearance(r: &Reader, p: &Palette) -> El {
         col().key(name).role("radio").checked(on).grow(1.0).gap(6.0).items_center()
             .child(tile)
             .child(text(name).font(face(12.0, 400.0, 16.0)).color(if on { p.ink } else { p.label }))
-            // A theme change applies at once, with no fade.
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 restyle(s, |r| r.look.paper = paper);
@@ -978,7 +917,6 @@ fn appearance(r: &Reader, p: &Palette) -> El {
     }));
     let share = (look.size - SIZES.0) / (SIZES.1 - SIZES.0);
     let track = row().key("size").role("slider").label("Type size").range_value(f64::from(look.size), f64::from(SIZES.0), f64::from(SIZES.1)).grow(1.0).h(24.0).center_y().focusable(true)
-        // The knob is 14 wide, so the filled part stops short of the end to keep it on the track.
         .child(el().w_frac((share * 0.98).min(0.935)).h(2.0).fill(p.ink))
         .child(el().size(14.0, 14.0).radius(7.0).fill(p.ink))
         .child(el().grow(1.0).h(2.0).fill(p.segment))
@@ -1034,14 +972,12 @@ fn appearance(r: &Reader, p: &Palette) -> El {
     float_panel(panel, p)
 }
 
-/// The edge, the shadow and the arrival of a panel that floats over the page.
 pub(crate) fn float_panel(panel: El, p: &Palette) -> El {
     let panel = if p.dark { panel.box_shadow(theme::panel_ring()) } else { theme::floating().into_iter().fold(panel.box_shadow(theme::ring(1.0, rune::oklcha(0.0, 0.0, 0.0, 0.07))), El::box_shadow) };
     panel.transition(rune::Transition::scale(0.97).combined(rune::Transition::opacity()))
         .transition_motion(rune::Curve::tween(0.15, rune::Easing::EASE_OUT), rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
 }
 
-/// Three choices in a track, in the reader's own colours.
 fn choices(key: &'static str, names: [&'static str; 3], chosen: usize, p: &Palette, pick: impl Fn(&mut Reader, usize) + Copy + 'static) -> El {
     row().key(key).role("radiogroup").padding(2.0).radius(6.0).fill(p.track).children(names.into_iter().enumerate().map(|(i, name)| {
         let on = i == chosen;
@@ -1052,7 +988,6 @@ fn choices(key: &'static str, names: [&'static str; 3], chosen: usize, p: &Palet
     }))
 }
 
-/// A selection or a mark names its block by the keys on the way to it.
 pub fn block_in(path: &str) -> Option<(usize, usize)> {
     path.rsplit('/').find_map(parse_key)
 }

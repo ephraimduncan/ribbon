@@ -1,5 +1,3 @@
-//! A book as the reader sees it, whatever format the file is in.
-
 pub mod epub;
 pub mod fb2;
 pub mod html;
@@ -46,16 +44,10 @@ pub struct Book {
     pub meta: Meta,
     pub chapters: Vec<Chapter>,
     pub toc: Vec<TocEntry>,
-    /// The cover as the file stores it: JPEG, PNG, GIF or WebP bytes.
     pub cover: Option<Vec<u8>>,
-    /// The publisher's own typefaces, as TrueType or OpenType files.
     pub fonts: Vec<Vec<u8>>,
-    /// The file the book was read from, which keeps its pictures.
     pub file: PathBuf,
-    /// Indexed access to the book's pictures so reading one never re-reads the whole file.
     pub images: Arc<ImageStore>,
-    /// The book indents the first line of its paragraphs. One that does not sets them apart
-    /// with space.
     pub indented: bool,
 }
 
@@ -152,8 +144,6 @@ impl ImageStore {
         }
     }
 
-    /// Reads only the picture's header bytes to find `(width, height)`, avoiding full decompression
-    /// and allocation for large images during pagination.
     pub fn read_dimensions(&self, fallback_file: &Path, name: &str) -> Option<(f32, f32)> {
         let mut guard = self.inner.lock().ok()?;
         match &mut *guard {
@@ -214,7 +204,6 @@ impl ImageStore {
     }
 }
 
-/// Fast header-only dimension parser for PNG, GIF, and JPEG without decoder table setup.
 fn fast_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
         let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
@@ -315,8 +304,6 @@ fn dimensions_from_reader<R: Read>(reader: &mut R, hint: usize) -> Option<(f32, 
     dimensions_from_bytes(&buf)
 }
 
-/// The line of a heading that numbers its part of the book, and the name under it:
-/// "Chapter 12" and "Biographical". A heading whose lines are all its name has no such line.
 pub fn label_of(heading: &str) -> (&str, &str) {
     match heading.split_once('\n') {
         Some((first, name)) if numbers_a_part(first) => (first, name),
@@ -324,13 +311,10 @@ pub fn label_of(heading: &str) -> (&str, &str) {
     }
 }
 
-/// "Chapter 12", "Part One", "IV" or "Prologue": a line that says which part of the book
-/// starts, and not what the part is called.
 pub fn numbers_a_part(line: &str) -> bool {
     const PARTS: [&str; 10] = ["chapter", "part", "book", "volume", "section", "act", "scene", "canto", "letter", "appendix"];
     const ALONE: [&str; 7] = ["prologue", "epilogue", "introduction", "preface", "foreword", "afterword", "interlude"];
     const SPELLED: [&str; 20] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
-    // "— One —" and "Chapter 1." have marks around them.
     let line = line.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     let number = |word: &str| word.parse::<u32>().is_ok() || roman(word).is_some() || SPELLED.contains(&word);
     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -380,8 +364,6 @@ pub fn open(path: &Path) -> Result<Book, String> {
     Ok(book)
 }
 
-/// A picture's bytes, read from the book's file when the page needs them. `name` is a
-/// picture block's `image`.
 pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
     match format_of(file)? {
         "epub" => epub::image(file, name),
@@ -391,8 +373,6 @@ pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
 }
 
 impl Book {
-    /// Fills what a file left out, so every book has a title, chapters with names and a
-    /// table of contents.
     fn finish(&mut self, path: &Path) {
         self.chapters.retain(|c| !c.blocks.is_empty());
         if self.meta.title.trim().is_empty() {
@@ -436,7 +416,6 @@ impl Book {
     }
 }
 
-/// Counts whitespace-separated words like `str::split_whitespace().count()`, scanning ASCII bytes directly.
 #[inline]
 pub fn count_words(text: &str) -> usize {
     let bytes = text.as_bytes();

@@ -1,5 +1,3 @@
-//! What the library's buttons and menus do.
-
 use crate::book::{self, Meta};
 use crate::fetch::Fetch;
 use crate::hash::FastMap;
@@ -46,11 +44,8 @@ fn rows(s: &App, ids: &[BookId]) -> Vec<BookRow> {
     ids.iter().filter_map(|id| s.book(*id).cloned()).collect()
 }
 
-/// The menu on a book: what a right-click offers, for that book or for all the ticked ones.
 pub fn book_menu(s: &mut App, ids: Vec<BookId>, press: PointerPress, tx: &mut Tx) {
     let one = ids.len() == 1;
-    // The menu opens with its first item below the pointer, where a slow click picks it. So
-    // the first item changes nothing: for many books it only says how many.
     let first = if one { PopupItem::new("open", "Open") } else { PopupItem::new("count", format!("{} books", ids.len())).enabled(false) };
     let mut shelves = PopupMenu::new().item(PopupItem::new("shelf:", "No shelf"));
     for shelf in &s.data.shelves {
@@ -128,7 +123,6 @@ pub fn column_menu(s: &mut App, press: PointerPress, tx: &mut Tx) {
     });
 }
 
-/// Shows an error, if there is one, and reads the library again.
 fn report(s: &mut App, result: Result<(), String>) {
     if let Err(e) = result {
         s.notice = Some(e);
@@ -158,7 +152,6 @@ pub fn ask_backup(s: &mut App) {
 }
 
 pub fn ask_restore(s: &mut App, books_only: bool) {
-    // Nobody can guess the link to another reader's backup, so the field starts empty.
     let name = if books_only { "" } else { "ribbon-library" };
     s.sheet = Some(Sheet::Name(Naming::Restore { books_only }, TextEdit::new(name)));
 }
@@ -167,7 +160,6 @@ pub fn name_search(s: &mut App) {
     s.sheet = Some(Sheet::Name(Naming::Search, TextEdit::new("")));
 }
 
-/// Makes what the naming sheet asked for.
 pub fn confirm_name(s: &mut App) {
     let Some(Sheet::Name(naming, edit)) = s.sheet.take() else { return };
     let name = edit.text.trim().to_string();
@@ -220,7 +212,6 @@ pub fn remove(s: &mut App) {
 pub fn edit(s: &mut App, ids: Vec<BookId>) {
     let books = rows(s, &ids);
     let Some(first) = books.first() else { return };
-    // With several books, a field starts empty and an empty field changes nothing.
     let one = books.len() == 1;
     let start = |value: String| TextEdit::new(if one { value } else { String::new() });
     let number = if first.series_index > 0.0 { first.series_index.to_string() } else { String::new() };
@@ -274,7 +265,6 @@ pub fn save_edit(s: &mut App) {
     report(s, result);
 }
 
-/// Opens the dialog to find public-domain books and download them.
 pub fn find_books(s: &mut App) {
     crate::find::open(s);
 }
@@ -287,7 +277,6 @@ pub fn fetch(s: &mut App, ids: Vec<BookId>) {
     s.fetch = Some(Fetch::start(books, s.waker.clone(), s.demo));
 }
 
-/// Writes every highlight and note to a Markdown file, book by book.
 pub fn export_highlights(s: &mut App, tx: &mut Tx) {
     let mut by_book: FastMap<BookId, Vec<&Highlight>> = FastMap::default();
     for h in &s.data.highlights {

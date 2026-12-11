@@ -1,6 +1,3 @@
-//! FictionBook 2: one XML file with the metadata, the text in nested sections, and images in
-//! base64 at the end.
-
 use super::html::{self, Token};
 use super::{Book, Chapter, ImageStore, Meta};
 use crate::hash::FastMap;
@@ -9,14 +6,13 @@ use std::borrow::Cow;
 
 pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let encoding = encoding_of(bytes);
-    // `<binary>` elements hold base64 images at the end of the file; never decode them into UTF-8.
-    let bin_start = if encoding.is_ascii_compatible() { html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len()) } else { bytes.len() };
-    let source = decode_with(encoding, &bytes[..bin_start]);
+    let binaries_at = if encoding.is_ascii_compatible() { html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len()) } else { bytes.len() };
+    let source = decode_with(encoding, &bytes[..binaries_at]);
     if !source.contains("<FictionBook") {
         return Err("Not a FictionBook file.".into());
     }
     let (meta, cover_id) = metadata(&source);
-    let binaries = binary_offsets_from(bytes, encoding, if encoding.is_ascii_compatible() { bin_start } else { 0 });
+    let binaries = binary_offsets_from(bytes, encoding, if encoding.is_ascii_compatible() { binaries_at } else { 0 });
     let secs = sections(&source);
     let parse_section = |section: &&str| {
         html::blocks_with(section, &html::Styles::default(), |name| match name {
@@ -56,7 +52,6 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     Ok(book)
 }
 
-/// A picture by the id a block names it with, as `#id`.
 pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     let id = name.strip_prefix('#')?;
     let bytes = std::fs::read(file).ok()?;
@@ -70,7 +65,6 @@ fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(&packed).ok()
 }
 
-/// Byte offsets `(start, len)` of each `<binary id="...">` payload in the raw file.
 fn binary_offsets(bytes: &[u8]) -> FastMap<String, (u64, usize)> {
     binary_offsets_from(bytes, encoding_of(bytes), 0)
 }
@@ -101,7 +95,6 @@ fn binary_offsets_from(bytes: &[u8], encoding: &'static encoding_rs::Encoding, m
     out
 }
 
-/// FictionBook files from Russian libraries are often in windows-1251; the XML declaration says.
 fn encoding_of(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).to_ascii_lowercase();
     let label = head.split_once("encoding=").and_then(|(_, rest)| rest.trim_start_matches(['"', '\'']).split(['"', '\'']).next().map(str::to_string));
@@ -182,7 +175,6 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
     (meta, cover)
 }
 
-/// The top-level sections of the main body, or the whole body when it has none.
 fn sections(source: &str) -> Vec<&str> {
     let bytes = source.as_bytes();
     let len = bytes.len();

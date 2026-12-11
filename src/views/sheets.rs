@@ -1,5 +1,3 @@
-//! The sheets that ask before the library changes: a name, a book's details, or leave to remove.
-
 use super::plural;
 use crate::actions;
 use crate::library::db::Status;
@@ -40,7 +38,6 @@ fn backup_failed(s: &App, why: &str) -> El {
         .child(title("The backup failed"))
         .child(text(why).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
         .child(text("Your library is not changed. Ribbon tries again in ten minutes when the library has a repository on GitHub.").font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
-    // With no repository yet, the next try asks for its name again.
     let again = ui::primary("backup-again", "Try again").on_press(|s: &mut App| {
         s.sheet = None;
         if !s.back_up_soon() {

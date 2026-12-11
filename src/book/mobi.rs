@@ -24,17 +24,14 @@ fn be32(data: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
-/// The file as its records, and what the header in the first of them says.
 struct File<'a> {
     data: &'a [u8],
-    /// Where each record starts.
     starts: Vec<usize>,
     compression: usize,
     text_records: usize,
     utf8: bool,
     first_image: usize,
     huff: (usize, usize),
-    /// Which kinds of extra bytes trail each text record.
     trailers: usize,
     name: String,
     exth: Vec<(u32, &'a [u8])>,
@@ -89,7 +86,6 @@ impl<'a> File<'a> {
         self.exth.iter().filter(move |(k, _)| *k == kind).map(|(_, value)| String::from_utf8_lossy(value).into_owned())
     }
 
-    /// The book's markup: every text record without its trailing bytes, decompressed.
     fn text(&self) -> Result<Vec<u8>, String> {
         let mut huff = (self.compression == 17480).then(|| Huff::load(self)).transpose()?;
         let mut out = Vec::with_capacity(self.text_records.saturating_mul(4096));
@@ -181,9 +177,7 @@ fn unpack(record: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Huffman compression with a dictionary of phrases, which may themselves be compressed.
 struct Huff {
-    /// By a code's first byte: its length, whether that is final, and the largest such code.
     quick: Vec<(usize, bool, u64)>,
     least: [u64; 33],
     most: [u64; 33],
@@ -309,7 +303,6 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     // An old file has no style sheet and indents its paragraphs, as Mobipocket did.
     let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), images, indented: !kf8 || usual.indented, ..Book::default() };
 
-    // Where each block starts in the text, with its chapter.
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for (from, mut parsed) in read {
         parsed.settle(&usual);
@@ -365,7 +358,6 @@ fn decode_bytes(bytes: &[u8], utf8: bool) -> Cow<'_, str> {
     }
 }
 
-/// Extra UTF-8 bytes a Windows-1252 byte 0x80..=0xFF adds beyond 1.
 fn win1252_extra(byte: u8) -> usize {
     if byte < 0x80 {
         return 0;
@@ -379,7 +371,6 @@ fn win1252_extra(byte: u8) -> usize {
     if byte < 0xA0 { LOW[(byte - 0x80) as usize] as usize } else { 1 }
 }
 
-/// Where byte positions in stored markup land once decoded to UTF-8.
 fn decoded_offsets(stored: &[u8], utf8: bool, wanted: impl Iterator<Item = usize>) -> BTreeMap<usize, usize> {
     if utf8 && std::str::from_utf8(stored).is_ok() {
         return BTreeMap::new();
@@ -447,7 +438,6 @@ fn record(src: &str) -> Option<String> {
     Some(format!("recindex:{number}"))
 }
 
-/// A picture by its record number in the file.
 pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
     let number: usize = name.strip_prefix("recindex:")?.parse().ok()?;
     let bytes = std::fs::read(file).ok()?;
@@ -476,6 +466,8 @@ fn parts(text: &str, kf8: bool) -> Vec<(usize, usize)> {
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
+/// A Mobipocket table of contents is a page of links, each to a byte position in the text.
+/// The guide says where that page is.
 fn toc_filepos(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let needle = b"<reference";
@@ -499,8 +491,6 @@ fn toc_filepos(text: &str) -> Option<usize> {
     None
 }
 
-/// A Mobipocket table of contents is a page of links, each to a byte position in the text.
-/// The guide says where that page is.
 #[cfg(test)]
 fn toc_links(text: &str) -> Vec<(String, usize)> {
     toc_filepos(text).map_or_else(Vec::new, |at| toc_links_at(text, at))
@@ -540,7 +530,6 @@ fn toc_links_at(text: &str, mut toc_at: usize) -> Vec<(String, usize)> {
 mod tests {
     use super::*;
 
-    /// A Mobipocket file with its text stored as it is: a header record, then the text records.
     fn mobi(records: &[&[u8]], trailers: u16, codepage: u32) -> Vec<u8> {
         let mut head = vec![0u8; 16 + 232];
         head[0..2].copy_from_slice(&1u16.to_be_bytes());

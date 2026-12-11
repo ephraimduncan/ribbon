@@ -1,5 +1,3 @@
-//! Reading a book: where the reader is, how the page looks, and what has been marked.
-
 pub mod flow;
 pub mod lines;
 pub mod view;
@@ -32,7 +30,6 @@ pub enum Font {
     Literata,
     Newsreader,
     Inter,
-    /// The typeface the book's publisher put in the file.
     Publisher,
 }
 
@@ -50,12 +47,10 @@ pub enum Layout {
     AutoScroll,
 }
 
-/// How the reader has set the page.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Look {
     pub paper: Paper,
     pub font: Font,
-    /// Type size in points, 12 to 26.
     pub size: f32,
     pub spacing: Step,
     pub margins: Step,
@@ -81,7 +76,6 @@ impl Look {
         }
     }
 
-    /// Line height in whole points: 29 for 18-point type at normal spacing.
     pub fn line(&self) -> f32 {
         let ratio = match self.spacing {
             Step::Less => 1.42,
@@ -91,7 +85,6 @@ impl Look {
         (self.size * ratio).round()
     }
 
-    /// The share of the window's width that each side margin takes.
     fn margin(&self) -> f32 {
         match (self.pages(), self.margins) {
             (true, Step::Less) => 0.04,
@@ -116,19 +109,16 @@ pub enum Panel {
     Search,
 }
 
-/// The toolbar shows when the pointer nears the top edge and hides two seconds after it leaves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bar {
     Hidden,
     Shown,
-    /// Still shown; hides at this time on the frame clock.
     Leaving(f64),
 }
 
 pub const BAR_HEIGHT: f32 = 52.0;
 const BAR_LINGER: f64 = 2.0;
 
-/// The text the reader has just selected.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picked {
     pub start: Place,
@@ -147,15 +137,12 @@ pub struct Found {
     pub snippet: String,
 }
 
-/// The shape of the paged layout in a window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spread {
-    /// Pages side by side: two, or one in a narrow window.
     pub pages: usize,
     pub margin: f32,
     pub gap: f32,
     pub column: f32,
-    /// Height of the text on a page: a whole number of lines.
     pub height: f32,
 }
 
@@ -164,10 +151,10 @@ pub const BODY_TOP: f32 = 40.0;
 pub const FOOT: f32 = 90.0;
 pub const PAGE_GAP: f32 = 96.0;
 pub const SIDE: f32 = 320.0;
-/// The least width that the panels leave to the book.
 const BOOK_LEAST: f32 = 360.0;
-/// Where the scroll layout's first line sits under the toolbar's band.
+const READABLE_COLUMN: f32 = 380.0;
 pub const SCROLL_TOP: f32 = 60.0;
+pub const WORDS_A_MINUTE: u32 = 250;
 
 pub struct Reader {
     pub row: BookRow,
@@ -180,63 +167,45 @@ pub struct Reader {
     pub appearance: bool,
     pub bible: Bible,
     pub highlights: Vec<Highlight>,
-    /// The colour and the stroke of the next highlight: those of the last one made.
     pub pen: Pen,
     pub bookmarks: Vec<Bookmark>,
     pub picked: Option<Picked>,
     pub note: Option<NoteDraft>,
-    /// The highlight that was pressed, whose menu shows.
     pub marked: Option<i64>,
-    /// The last of the book is on screen in the scroll layout, where no more can scroll up.
     pub ended: bool,
-    /// The picture opened to fill the window, by its name in the book's file.
     pub zoomed: Option<String>,
-    /// Only the text shows. The window goes to full screen when this starts, and back when it stops.
     pub zen: bool,
-    /// Highlights made in this sitting, newest last, for ⌘Z.
     pub undo: Vec<i64>,
     pub find: TextEdit,
     pub found: Vec<Found>,
     pub auto: bool,
-    /// How far a swipe has dragged the page sideways.
     pub swipe: f32,
-    /// The window's size as the view last saw it.
     pub window: Cell<(f32, f32)>,
     pub scroll: Rc<Cell<f32>>,
-    /// A place the scroll layout must move to once it is on screen.
     pub jump: Option<Place>,
-    /// The first row of each chapter in the scroll layout, which lists every block of the book.
     pub starts: Vec<usize>,
     total_rows: usize,
-    /// Prefix sums of text bytes by chapter (`len = chapters.len() + 1`).
     chapter_byte_prefix: Vec<usize>,
-    /// Prefix sums of text bytes within each chapter (`len = blocks.len() + 1`).
     block_byte_prefix: Vec<Vec<usize>>,
-    /// Words from each block to the end of its chapter (`len = blocks.len() + 1`).
     chapter_words_after: Vec<Vec<usize>>,
-    /// Pre-parsed `(number, name)` for every TOC entry, plus formatted labels.
     pub toc_parsed: Vec<(Option<u32>, String)>,
     pub toc_has_numbers: bool,
     toc_labels: Vec<String>,
     toc_sorted: bool,
     publisher: Option<&'static str>,
-    /// The words in the book, counted once.
     words: usize,
-    /// When the reader last moved through the book, and how far through it was then.
     moved: Cell<(i64, f64)>,
     last_tick: f64,
     pictures: RefCell<Pictures>,
     waker: Option<Waker>,
 }
 
-/// The book's pictures: how large each one is, and the few most lately shown as pixels.
 #[derive(Default)]
 struct Pictures {
     sizes: FastMap<String, Option<(f32, f32)>>,
     shown: Vec<(String, Pixels)>,
 }
 
-/// Decoded pictures kept at once. A page shows a few; an atlas has hundreds.
 const PICTURES_KEPT: usize = 16;
 
 fn picture_worker() -> &'static Sender<Box<dyn FnOnce() + Send>> {
@@ -259,7 +228,6 @@ fn picture_worker() -> &'static Sender<Box<dyn FnOnce() + Send>> {
     })
 }
 
-/// Registers a publisher font once by content hash so re-opening a book never bumps `font_epoch`.
 fn register_publisher_font(bytes: &[u8]) -> Option<&'static str> {
     thread_local! {
         static REGISTERED: RefCell<FastMap<(usize, u64), Option<&'static str>>> = RefCell::new(FastMap::default());
@@ -316,7 +284,6 @@ impl Reader {
                 b_bytes.push(c_bytes);
                 b_words.push(count_words(&b.text));
             }
-            // Convert block word counts into suffix sums so words remaining from block `i` is O(1).
             b_words.push(0);
             for i in (0..chapter.blocks.len()).rev() {
                 b_words[i] += b_words[i + 1];
@@ -418,12 +385,10 @@ impl Reader {
         }
     }
 
-    /// The width of the window less the side panel.
     fn room(&self) -> f32 {
         self.window.get().0 - if self.panel.is_some() { SIDE } else { 0.0 }
     }
 
-    /// The width that the Bible takes from the book: nothing while it is shut.
     pub fn bible_width(&self) -> f32 {
         if !self.bible.open {
             return 0.0;
@@ -435,8 +400,6 @@ impl Reader {
         (room * self.look.margin()).round().max(32.0)
     }
 
-    /// The margin of the page with no Bible beside it. The line over the scroll layout keeps
-    /// this margin, so that it stays in place when the Bible opens.
     pub fn still_margin(&self) -> f32 {
         self.margin_in(self.room())
     }
@@ -449,7 +412,6 @@ impl Reader {
         type_for(&self.look, self.publisher, self.window.get(), self.panel.is_some(), self.bible_width())
     }
 
-    /// Lays the book out again when the type or the column has changed.
     pub fn retype(&mut self) {
         let ty = self.ty();
         self.flow.borrow_mut().retype(ty, &self.book);
@@ -459,7 +421,6 @@ impl Reader {
         self.flow.borrow_mut().column(&self.book, chapter, &mut |name| self.picture_size(name))
     }
 
-    /// A picture's width and height in pixels, read from the head of its file.
     pub fn picture_size(&self, name: &str) -> Option<(f32, f32)> {
         if let Some(known) = self.pictures.borrow().sizes.get(name) {
             return *known;
@@ -469,10 +430,7 @@ impl Reader {
         size
     }
 
-    /// A picture to draw `width` points wide. It is empty at first and fills in when a worker
-    /// thread has read and decoded it, so a page of pictures never holds up the text.
     pub fn picture(&self, name: &str, width: f32) -> Pixels {
-        // Twice the drawn width is enough for a sharp picture on a dense display.
         let limit = (width * 2.0) as u32;
         let kept_as = format!("{name}@{limit}");
         let mut pictures = self.pictures.borrow_mut();
@@ -496,7 +454,6 @@ impl Reader {
                 waker();
             }
         };
-        // With no window to wake, as in a snapshot, the picture has to be there at once.
         if self.waker.is_some() {
             let _ = picture_worker().send(Box::new(load));
         } else {
@@ -505,25 +462,22 @@ impl Reader {
         pixels
     }
 
-    /// Allocation-free key matching what `standing()` formats, for change detection during scroll.
     pub fn standing_key(&self) -> (usize, bool, u32, usize) {
         let through = self.through();
         if through >= 1.0 {
             return (self.place.chapter, true, 100, 0);
         }
         let words = self.chapter_words_after.get(self.place.chapter).and_then(|w| w.get(self.place.block)).copied().unwrap_or(0);
-        (self.place.chapter, false, (through * 100.0).round() as u32, words / 250)
+        (self.place.chapter, false, (through * 100.0).round() as u32, words / WORDS_A_MINUTE as usize)
     }
 
-    /// What the foot of the scroll layout says: how far through the book the reader is, and how
-    /// long the rest of the chapter takes at 250 words a minute.
     pub fn standing(&self) -> (String, String) {
         let through = self.through();
         if through >= 1.0 {
             return ("100% of the book".into(), "the end of the book".into());
         }
         let words = self.chapter_words_after.get(self.place.chapter).and_then(|w| w.get(self.place.block)).copied().unwrap_or(0);
-        let left = match words / 250 {
+        let left = match words / WORDS_A_MINUTE as usize {
             0 => "less than a minute left in the chapter".to_string(),
             1 => "about 1 minute left in the chapter".to_string(),
             minutes => format!("about {minutes} minutes left in the chapter"),
@@ -531,13 +485,10 @@ impl Reader {
         (format!("{:.0}% of the book", through * 100.0), left)
     }
 
-    /// How far through the book the reader is, from 0 to 1. A scroll counts from the top of
-    /// the window, so the end of the book is where its last block shows.
     pub fn through(&self) -> f64 {
         if self.ended && !self.look.pages() { 1.0 } else { self.progress(self.place) }
     }
 
-    /// Lays out chapters not seen yet, for a few milliseconds. Returns `(has_more, visible_changed)`.
     fn lay_more(&mut self) -> (bool, bool) {
         let began = std::time::Instant::now();
         let watch_toc = self.panel == Some(Panel::Contents);
@@ -558,28 +509,23 @@ impl Reader {
         (true, visible_changed)
     }
 
-    /// The pages before a chapter, and the pages in the whole book.
     pub fn page_counts(&self, chapter: usize) -> (usize, usize) {
         let spread = self.spread();
         self.flow.borrow_mut().page_counts(chapter, spread.column, spread.height, self.look.size)
     }
 
-    /// The page of the current chapter that holds a place, counted from 0. In a spread of two
-    /// it is the left one.
     pub fn local_page(&self, place: Place) -> usize {
         let spread = self.spread();
         let page = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
         page - page % spread.pages
     }
 
-    /// The page number of a place, counted from 1 through the whole book.
     pub fn page_number(&self, place: Place) -> usize {
         let spread = self.spread();
         let local = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
         self.page_counts(place.chapter).0 + local + 1
     }
 
-    /// Turns the page forward or back. Past a chapter's end is the next chapter's start.
     pub fn turn(&mut self, forward: bool) {
         if self.book.chapters.is_empty() {
             return;
@@ -629,8 +575,6 @@ impl Reader {
         self.marked = None;
     }
 
-    /// How far under the top of the scroll a block of the open chapter is, as near as the
-    /// layout tells: the first block on screen can be part of the way off it.
     pub fn depth_of(&self, place: Place) -> f32 {
         let height = self.window.get().1 - BAR_HEIGHT;
         if place.chapter != self.place.chapter {
@@ -641,7 +585,6 @@ impl Reader {
         under.clamp(SCROLL_TOP, (height * 0.6).round())
     }
 
-    /// The row of the scroll layout that holds a block.
     pub fn row_of(&self, chapter: usize, block: usize) -> usize {
         self.starts.get(chapter).copied().unwrap_or(0) + block
     }
@@ -655,14 +598,12 @@ impl Reader {
         self.total_rows
     }
 
-    /// The highlights belonging to `chapter`, in place order.
     pub fn chapter_highlights(&self, chapter: usize) -> &[Highlight] {
         let start = self.highlights.partition_point(|h| h.start.chapter < chapter);
         let len = self.highlights[start..].partition_point(|h| h.start.chapter == chapter);
         &self.highlights[start..start + len]
     }
 
-    /// The contents entry the place falls under.
     pub fn toc_at(&self, place: Place) -> Option<usize> {
         let target = (place.chapter, place.block);
         if self.toc_sorted {
@@ -672,12 +613,10 @@ impl Reader {
         }
     }
 
-    /// "Chapter 1, Loomings": where a place is, as the library and the highlights say it.
     pub fn label_at(&self, place: Place) -> String {
         self.toc_at(place).and_then(|i| self.toc_labels.get(i)).cloned().unwrap_or_default()
     }
 
-    /// How far through the book a place is, from 0 to 1, by its text.
     fn progress(&self, place: Place) -> f64 {
         let total = *self.chapter_byte_prefix.last().unwrap_or(&0);
         if total == 0 {
@@ -688,7 +627,6 @@ impl Reader {
         ((before + inside) as f64 / total as f64).min(1.0)
     }
 
-    /// What the library shows for the book: the chapter, the page, the time left and a line of the text.
     pub fn reading(&self) -> (f64, Reading) {
         let progress = self.through();
         let spread = self.spread();
@@ -709,8 +647,7 @@ impl Reader {
             Some(if from > 0 { format!("…{line}") } else { line })
         });
         let words = (self.words as f64 * (1.0 - progress)) as u32;
-        let reading = Reading { label: self.label_at(self.place), excerpt: excerpt.unwrap_or_default(), page: (before + raw_page + 1) as u32, pages: pages as u32, minutes_left: words / 250 };
-        // The last page of the last chapter is the end of the book.
+        let reading = Reading { label: self.label_at(self.place), excerpt: excerpt.unwrap_or_default(), page: (before + raw_page + 1) as u32, pages: pages as u32, minutes_left: words / WORDS_A_MINUTE };
         let last = self.place.chapter + 1 == self.book.chapters.len() && local + spread.pages >= col.pages(spread.height);
         (if last && self.look.pages() { 1.0 } else { progress }, reading)
     }
@@ -731,8 +668,6 @@ impl Reader {
         }
     }
 
-    /// Adds the time since the reader last moved through the book, and the words passed in
-    /// it, to the day's reading. A long pause is not reading, and a jump is not words read.
     pub fn log(&self, lib: &Library, progress: f64, now: i64) {
         self.log_into(&lib.db, progress, now);
     }
@@ -754,7 +689,6 @@ impl Reader {
         }
     }
 
-    /// Reads a selection off the page as places in the book.
     pub fn pick(&self, selection: &TextSelection) -> Option<Picked> {
         let ends = selection.texts().iter().filter(|t| t.is_selected()).filter_map(|t| {
             let (chapter, block) = view::block_in(t.path())?;
@@ -770,7 +704,6 @@ impl Reader {
         (start.chapter == end.chapter && !text.trim().is_empty()).then_some(Picked { start, end, text })
     }
 
-    /// The book's own words between two places in one chapter.
     pub fn text_between(&self, start: Place, end: Place) -> String {
         let Some(chapter) = self.book.chapters.get(start.chapter) else { return String::new() };
         let blocks = &chapter.blocks;
@@ -789,7 +722,6 @@ impl Reader {
         out.join("\n")
     }
 
-    /// Marks the selected text. Nothing is asked; ⌘Z takes it back.
     pub fn highlight(&mut self, lib: &Library, now: i64) -> Option<i64> {
         let picked = self.picked.take()?;
         let (tint, stroke) = self.pen;
@@ -801,13 +733,11 @@ impl Reader {
         Some(id)
     }
 
-    /// Chooses the colour and the stroke of the highlights to come, and remembers them.
     pub fn set_pen(&mut self, lib: &Library, pen: Pen) {
         self.pen = pen;
         let _ = lib.db.set_setting("pen", &format!("{},{}", pen.0 as u8, pen.1 as u8));
     }
 
-    /// Gives a highlight that is there another colour and stroke.
     pub fn repen(&mut self, lib: &Library, id: i64, pen: Pen) {
         if lib.db.set_pen(id, pen).is_ok()
             && let Some(mark) = self.highlights.iter_mut().find(|h| h.id == id)
@@ -840,7 +770,6 @@ impl Reader {
         }
     }
 
-    /// Puts a bookmark on the page, or takes off the one that is there.
     pub fn toggle_bookmark(&mut self, lib: &Library, now: i64) {
         if let Some(id) = self.bookmark_here() {
             if lib.db.delete_bookmark(id).is_ok() {
@@ -856,13 +785,11 @@ impl Reader {
         }
     }
 
-    /// The bookmark on the pages in view, if there is one.
     pub fn bookmark_here(&self) -> Option<i64> {
         let here = self.local_page(self.place);
         self.bookmarks.iter().find(|b| b.place.chapter == self.place.chapter && self.local_page(b.place) == here).map(|b| b.id)
     }
 
-    /// Finds the words in the search field through the whole book.
     pub fn search(&mut self) {
         let needle = self.find.text.trim().to_lowercase();
         self.found.clear();
@@ -930,7 +857,6 @@ impl Reader {
                         }
                     }
                     let lower = b.text.to_lowercase();
-                    // A lowered text can differ in length, so only offsets that are still boundaries are used.
                     for (offset, _) in lower.match_indices(&needle).take(3) {
                         if push_hit(offset) {
                             break 'chapters;
@@ -942,7 +868,6 @@ impl Reader {
         self.found = found;
     }
 
-    /// Any key, click or scroll pauses auto-scroll; Space starts it again.
     pub fn pause(&mut self) {
         self.auto = false;
     }
@@ -951,7 +876,6 @@ impl Reader {
         self.bar = Bar::Shown;
     }
 
-    /// The pointer has left the top edge: the toolbar stays two more seconds.
     pub fn leave_bar(&mut self, clock: f64, tx: &mut Tx) {
         if self.bar == Bar::Shown && !self.bar_held() {
             self.bar = Bar::Leaving(clock + BAR_LINGER);
@@ -959,7 +883,6 @@ impl Reader {
         }
     }
 
-    /// The toolbar stays while one of its panels is open.
     fn bar_held(&self) -> bool {
         self.panel.is_some() || self.appearance
     }
@@ -968,7 +891,6 @@ impl Reader {
         self.bar != Bar::Hidden || self.bar_held()
     }
 
-    /// Runs the reader's timers. True when something on screen changed.
     pub fn tick(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let step = (clock - self.last_tick).clamp(0.0, 0.1);
         self.last_tick = clock;
@@ -1000,7 +922,6 @@ impl Reader {
     }
 }
 
-/// Points a second: a line of 18-point type every two seconds.
 const AUTO_SPEED: f32 = 14.0;
 
 fn spread_for(look: &Look, (width, height): (f32, f32), has_panel: bool, bible_width: f32) -> Spread {
@@ -1008,8 +929,7 @@ fn spread_for(look: &Look, (width, height): (f32, f32), has_panel: bool, bible_w
     let line = look.line();
     let lines = ((height - HEAD - BODY_TOP - FOOT) / line).floor().max(4.0);
     let margin = (room * look.margin()).round().max(32.0);
-    // Two pages side by side need room for two columns a person can read.
-    let two = look.pages() && (room - 2.0 * margin - PAGE_GAP) / 2.0 >= 380.0;
+    let two = look.pages() && (room - 2.0 * margin - PAGE_GAP) / 2.0 >= READABLE_COLUMN;
     let (pages, gap) = if two { (2, PAGE_GAP) } else { (1, 0.0) };
     let column = ((room - 2.0 * margin - gap) / pages as f32).floor().max(200.0);
     Spread { pages, margin, gap, column, height: lines * line }
@@ -1023,7 +943,7 @@ fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), ha
         Font::Inter => "Inter",
         Font::Publisher => publisher.unwrap_or("Literata"),
     };
-    let (page, tallest) = if look.pages() { (spread.height, spread.height) } else { (0.0, (window.1 - BAR_HEIGHT - 2.0 * look.line()).max(200.0)) };
+    let (page, tallest) = if look.pages() { (Some(spread.height), spread.height) } else { (None, (window.1 - BAR_HEIGHT - 2.0 * look.line()).max(200.0)) };
     Type { family, size: look.size, line: look.line(), column: spread.column, justify: look.justify, page, tallest }
 }
 
@@ -1032,7 +952,6 @@ pub fn parse_key(key: &str) -> Option<(usize, usize)> {
     Some((chapter.parse().ok()?, block.parse().ok()?))
 }
 
-/// Splits "Chapter 12: Biographical" or "XII. Biographical" into the number and the name.
 pub fn numbered(title: &str) -> (Option<u32>, String) {
     let lower = title.to_lowercase();
     let rest = lower.strip_prefix("chapter ").map_or(title, |_| &title[8..]);
@@ -1106,14 +1025,12 @@ mod tests {
         lib.db.add_book("empty.epub", "epub", &crate::book::Meta::default(), (10, 0), None, 1000).unwrap();
         let row = lib.db.books().unwrap().remove(0);
 
-        // Empty book and empty chapter do not panic, and clamped look.size stays inside SIZES.
         let mut empty = Reader::new(&lib, row.clone(), Book { chapters: vec![crate::book::Chapter::default()], ..Book::default() }, Place::default(), None);
         assert!(empty.look.size >= SIZES.0);
         assert_eq!(empty.reading().0, 0.0);
         assert_eq!(empty.text_between(Place::default(), Place::default()), "");
         empty.turn(true);
 
-        // Unindented paragraph ending at page bottom advances past its trailing space.
         let book = Book {
             chapters: vec![
                 crate::book::Chapter {
@@ -1156,7 +1073,6 @@ mod tests {
         r.turn(true);
         assert!(r.local_page(r.place) > 0, "unindented paragraph deadlocked turn(true)");
 
-        // Multi-page small caption advances cleanly.
         r.window.set((500.0, 480.0));
         r.retype();
         r.go(Place { chapter: 1, block: 0, offset: 0 });

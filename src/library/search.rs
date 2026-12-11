@@ -1,17 +1,8 @@
-//! The search field's language: bare words, `field:value` terms, quotes, `-` or `not` to
-//! exclude, and `or` between alternatives.
-//!
-//! `author:eliot tag:sea` wants both. `rating:>=4` compares. `title:=Walden` wants the whole
-//! field, not a part of it. `is:unread`, `is:reading`, `is:want` and `is:finished` ask where a
-//! book stands, `added:month` (or `today`, `week`, `year`, `30d`) asks when it came in, and
-//! a custom column answers to its own name.
-
 use super::db::{BookRow, Status};
 use crate::book::html::{find_ascii_ci, find_byte, find_byte2};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
-    /// Alternatives; a book matches when every term of one of them does.
     any: Vec<Vec<Term>>,
 }
 
@@ -55,16 +46,13 @@ struct Term {
     ascii: bool,
     has_i: bool,
     has_k: bool,
-    /// First ASCII byte in a non-ASCII needle other than `'i'`/`'k'`, used to skip non-matching haystacks.
     probe: Option<u8>,
     exact: bool,
     negate: bool,
 }
 
 pub struct Context<'a> {
-    /// Custom column names, lower case, with their ids.
     pub columns: &'a [(i64, String)],
-    /// Seconds since 1970.
     pub now: i64,
 }
 
@@ -129,7 +117,6 @@ impl Query {
             negate = false;
         }
         any.retain(|terms| !terms.is_empty());
-        // Evaluate cheap numeric/status checks before string scans in each AND clause.
         for terms in &mut any {
             if terms.len() > 1 {
                 terms.sort_by_key(Term::cost);
@@ -244,7 +231,6 @@ pub(crate) fn has_special_ascii_lower(hay: &[u8], has_i: bool, has_k: bool) -> b
     false
 }
 
-/// Zero-allocation check whether `tail` lowered char-by-char starts with `needle` (already lowercase).
 #[inline]
 fn starts_with_ci_unicode(tail: &str, needle: &str) -> bool {
     let tb = tail.as_bytes();
@@ -313,7 +299,6 @@ fn contains_ci_prepared(haystack: &str, needle: &str, needle_ascii: bool, has_i:
         return false;
     }
     if first >= 0x80 {
-        // Non-ASCII first char can only match a non-ASCII char in `haystack`.
         for (pos, ch) in haystack.char_indices() {
             if !ch.is_ascii() && starts_with_ci_unicode(&haystack[pos..], needle) {
                 return true;
@@ -324,9 +309,6 @@ fn contains_ci_prepared(haystack: &str, needle: &str, needle_ascii: bool, has_i:
     haystack.to_lowercase().contains(needle)
 }
 
-/// Case-insensitive substring check where `needle` is already lowercased.
-/// Zero allocations for ASCII needles on any UTF-8 text (including smart quotes and dashes)
-/// unless `İ`/`K` appears, and fast-rejects non-matching Unicode haystacks too.
 pub fn contains_ci(haystack: &str, needle: &str, needle_ascii: bool) -> bool {
     if needle.is_empty() {
         return true;
@@ -342,7 +324,6 @@ pub fn contains_ci(haystack: &str, needle: &str, needle_ascii: bool) -> bool {
     }
 }
 
-/// Splits on spaces, keeping a quoted run (with any `field:` before it) as one word.
 fn words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
@@ -474,7 +455,6 @@ mod tests {
         assert!(contains_ci("Kelvin", "k", true));
         assert!(contains_ci("ΟΔΥΣΣΕΥΣ", "οδυσσευς", false));
         assert!(contains_ci("“Call me Ishmael”—he said.", "ishmael", true));
-        // Exercise 8-byte SWAR boundary offsets for short and long needles.
         for pad in 0..20 {
             let hay = format!("{}AbCdEfGh{}", "x".repeat(pad), "y".repeat(20 - pad));
             assert!(contains_ci(&hay, "abcdefgh", true), "pad={pad}");

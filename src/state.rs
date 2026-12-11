@@ -1,5 +1,3 @@
-//! What the app knows while it runs, and the actions that change it.
-
 use crate::book::{self, html::find_byte};
 use crate::fetch::Fetch;
 use crate::find::Find;
@@ -23,11 +21,9 @@ pub enum Screen {
     FirstRun,
     Library,
     Reader,
-    /// The sheet of control states, which only a scene opens.
     States,
 }
 
-/// The row of the sidebar that is open.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Nav {
     All,
@@ -36,7 +32,6 @@ pub enum Nav {
     Finished,
     Highlights,
     Stats,
-    /// A shelf by the name of its folder. The empty name is the books on no shelf.
     Shelf(String),
     Series(String),
     Search(i64),
@@ -62,15 +57,11 @@ pub struct Sort {
     pub down: bool,
 }
 
-/// A question the window asks before it goes on.
 pub enum Sheet {
     Remove(Vec<BookId>),
-    /// The reading statistics of one book.
     Stats(BookId),
-    /// Why the backup failed, with a way to try it again.
     BackupFailed(String),
     Edit(Box<EditForm>),
-    /// Asks for a name: of a new shelf (with the books to put on it), a saved search or a column.
     Name(Naming, TextEdit),
 }
 
@@ -79,17 +70,13 @@ pub enum Naming {
     Shelf(Vec<BookId>),
     Search,
     Column,
-    /// The repository on GitHub to make for the backup.
     Backup,
-    /// The repository on GitHub to fetch a library from: all of it, or only its books.
     Restore { books_only: bool },
 }
 
-/// Where the backup of the library stands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Backup {
     Off,
-    /// GitHub has every change, since this time where the app saw it go.
     Saved(Option<i64>),
     Saving,
     Failed(String),
@@ -102,13 +89,11 @@ pub struct EditForm {
     pub series: TextEdit,
     pub number: TextEdit,
     pub tags: TextEdit,
-    /// None leaves each book's rating as it is.
     pub rating: Option<u8>,
     pub status: Option<Status>,
     pub columns: Vec<(i64, String, TextEdit)>,
 }
 
-/// Everything read from the library, kept until something changes it.
 #[derive(Default)]
 pub struct Data {
     pub books: Vec<BookRow>,
@@ -116,11 +101,9 @@ pub struct Data {
     pub searches: Vec<Named>,
     pub columns: Vec<Named>,
     pub highlights: Vec<Highlight>,
-    /// The time and the words read, by book and day.
     pub reading: Vec<Read>,
 }
 
-/// Precomputed sidebar counts and lookup tables, rebuilt only when `data` changes.
 #[derive(Default)]
 pub struct Index {
     pub book_pos: FastMap<BookId, usize>,
@@ -136,7 +119,6 @@ pub struct Index {
     pub pace: crate::views::Pace,
 }
 
-/// Decoded covers kept in memory, capped so large libraries stay light on RAM.
 #[derive(Default)]
 struct CoverCache {
     map: FastMap<BookId, Pixels>,
@@ -172,7 +154,6 @@ struct ShownCache {
     query: String,
     sort: Option<Sort>,
     indices: Rc<Vec<usize>>,
-    /// Position in `indices` and index in `data.books` of the "Continue reading" hero book.
     hero: Option<(usize, usize)>,
     rev: u64,
 }
@@ -180,7 +161,6 @@ struct ShownCache {
 pub struct HighlightsView {
     pub total_highlights: usize,
     pub total_notes: usize,
-    /// `(book_index, highlight_indices)` sorted newest highlight first.
     pub groups: Rc<Vec<(usize, Vec<usize>)>>,
     pub rev: u64,
 }
@@ -202,6 +182,14 @@ pub struct BookStat {
     pub words: i64,
     pub days: usize,
     pub last_day: Option<i32>,
+}
+
+#[derive(Default)]
+struct BookSum {
+    seconds: i64,
+    words: i64,
+    days: usize,
+    last_day: i32,
 }
 
 pub struct StatsView {
@@ -237,56 +225,42 @@ pub struct App {
     pub now: i64,
     pub screen: Screen,
     pub home: PathBuf,
-    /// Where the first-run screen offers to make the library.
     pub location: PathBuf,
     pub lib: Option<Library>,
     pub data: Data,
     pub data_rev: u64,
     pub index: Index,
     pub nav: Nav,
-    /// The size of everything in the window, as a browser's page zoom: 1 is the design's size.
     pub zoom: f32,
     pub table: bool,
     pub grid_sort: Sort,
-    /// The column that the table is sorted by, once one is chosen.
     pub table_sort: Option<Sort>,
     pub search: TextEdit,
     pub highlight_search: TextEdit,
-    /// The shelf the books on screen are narrowed to, with the empty name for the books on none.
     pub shelf: Option<String>,
     pub selected: BTreeSet<BookId>,
-    /// The book last ticked, where a Shift-click's range starts.
     pub anchor: Option<BookId>,
-    /// The day under the pointer in a chart of reading, which the chart then spells out.
     pub pointed: Option<i32>,
-    /// The sections of the sidebar that are folded away, by their titles.
     pub folded: BTreeSet<String>,
     covers: RefCell<CoverCache>,
     shown_cache: RefCell<ShownCache>,
     highlights_cache: RefCell<HighlightsCache>,
     stats_cache: RefCell<StatsCache>,
-    /// Width of the covers grid container, updated on layout so virtual rows match flex-wrap.
     pub covers_width: Cell<f32>,
     pub hover: Option<&'static str>,
     pub sheet: Option<Sheet>,
     pub reader: Option<Reader>,
     pub fetch: Option<Fetch>,
     pub find: Option<Find>,
-    /// Books waiting to be copied in, and how many there were when the copying began.
     pub incoming: VecDeque<PathBuf>,
     pub incoming_total: usize,
     pub notice: Option<String>,
     backup: Arc<Mutex<Backup>>,
-    /// The thread that keeps the backup is running.
     keeping: Arc<AtomicBool>,
-    /// Wakes that thread before its half minute is over.
     ask_backup: Option<std::sync::mpsc::Sender<()>>,
-    /// The state of the backup that the window last drew.
     backup_seen: Backup,
-    /// A library on its way from GitHub: its folder, or why it did not come.
     restoring: Option<Receiver<Result<PathBuf, String>>>,
     pub waker: Option<Waker>,
-    /// A scene for a snapshot: nothing is written outside the scratch folder and nothing is fetched.
     pub demo: bool,
 }
 
@@ -344,7 +318,6 @@ impl App {
         }
     }
 
-    /// The app as it starts: in the library the last run used, or at the first-run screen.
     pub fn launch() -> App {
         let home = rune::dirs::home().unwrap_or_else(|| PathBuf::from("."));
         let mut app = App::blank(home);
@@ -357,7 +330,6 @@ impl App {
     }
 
     pub fn open_library(&mut self, root: &Path) {
-        // A folder that came from a backup has the records but no database yet.
         let from_backup = !root.join(crate::library::DB_NAME).exists() && root.join(backup::RECORDS).exists();
         match Library::open(root) {
             Ok(lib) => {
@@ -386,7 +358,6 @@ impl App {
         }
     }
 
-    /// Makes the library folder the first-run screen names, and remembers it for next time.
     pub fn create_library(&mut self) {
         let root = self.location.clone();
         self.open_library(&root);
@@ -406,19 +377,13 @@ impl App {
         self.backup.lock().map_or(Backup::Off, |state| state.clone())
     }
 
-    /// Starts to keep the backup of a library that has one. The app wakes for the news of
-    /// it, so this waits for the waker that the window gives.
     pub fn resume_backup(&mut self) {
         if self.waker.is_some() && self.lib.as_ref().is_some_and(|lib| backup::is_on(&lib.root)) {
             self.keep_backup(None);
         }
     }
 
-    /// Keeps the backup from one thread: it saves the library when a day went by since the
-    /// last backup, and when it is asked to. With `create`, it first makes the repository of
-    /// that name on GitHub and sends the library there.
     pub fn keep_backup(&mut self, create: Option<String>) {
-        /// How often the thread looks whether a day went by.
         const LOOK: std::time::Duration = std::time::Duration::from_secs(600);
         const DAY: i64 = 86_400;
         let Some(root) = self.lib.as_ref().map(|lib| lib.root.clone()) else { return };
@@ -441,7 +406,6 @@ impl App {
             if create.is_none() {
                 tell(Backup::Saved(backup::last(&root)));
             }
-            // The first look is at once, for a library that was not open for a day or more.
             let mut waits = false;
             loop {
                 let asked_for = match (create.is_some(), waits) {
@@ -470,7 +434,6 @@ impl App {
                     Ok(()) => tell(Backup::Saved(Some(now()))),
                     Err(why) => {
                         tell(Backup::Failed(why));
-                        // With no repository on GitHub there is nothing to try again by itself.
                         if !backup::is_on(&root) {
                             keeping.store(false, Ordering::Relaxed);
                             return;
@@ -481,8 +444,6 @@ impl App {
         });
     }
 
-    /// Asks the thread for a backup now. False when the library has no repository on GitHub
-    /// to send it to.
     pub fn back_up_soon(&mut self) -> bool {
         if let Some(ask) = &self.ask_backup {
             let _ = ask.send(());
@@ -491,7 +452,6 @@ impl App {
         self.lib.as_ref().is_some_and(|lib| backup::is_on(&lib.root))
     }
 
-    /// Whether the backup stands otherwise than when this was last asked.
     pub fn backup_news(&mut self) -> bool {
         let now = self.backup();
         let news = now != self.backup_seen;
@@ -499,8 +459,6 @@ impl App {
         news
     }
 
-    /// Fetches a backup from GitHub into the place where the library goes, on a thread. With
-    /// `books_only`, what its reader did with the books stays behind.
     pub fn restore(&mut self, repository: String, books_only: bool) {
         let (send, done) = std::sync::mpsc::channel();
         let (into, waker) = (self.location.clone(), self.waker.clone());
@@ -514,7 +472,6 @@ impl App {
         });
     }
 
-    /// Opens the library that a restore fetched, once it is here. True when there was news.
     pub fn finish_restore(&mut self) -> bool {
         let Some(fetched) = self.restoring.as_ref().and_then(|done| done.try_recv().ok()) else { return false };
         self.restoring = None;
@@ -529,7 +486,6 @@ impl App {
         true
     }
 
-    /// Reads the library again after a change.
     pub fn refresh(&mut self) {
         let Some(lib) = &self.lib else { return };
         let db = &lib.db;
@@ -600,13 +556,10 @@ impl App {
         };
     }
 
-    /// Drops a book's decoded cover from memory (after removal or metadata update).
     pub fn drop_cover(&self, id: BookId) {
         self.covers.borrow_mut().remove(id);
     }
 
-    /// A book's cover pixels, decoded lazily on demand (on background workers in a window,
-    /// or synchronously in headless snapshots).
     pub fn cover(&self, book: &BookRow) -> Option<Pixels> {
         if !book.has_cover {
             return None;
@@ -633,12 +586,10 @@ impl App {
         self.data.books.get(i)
     }
 
-    /// The time in seconds since 1970. A scene's clock stands still.
     pub fn time(&self) -> i64 {
         if self.demo { self.now } else { now() }
     }
 
-    /// The count shown beside a sidebar row, in O(1).
     pub fn nav_count(&self, nav: &Nav) -> usize {
         match nav {
             Nav::All | Nav::Stats => self.data.books.len(),
@@ -652,9 +603,6 @@ impl App {
         }
     }
 
-    /// The order of the books on screen. The table keeps the order of its page until a press
-    /// on the name of a column: the book read last is first in "Reading now", and the book
-    /// added last is first in the other pages.
     fn sort(&self) -> Sort {
         if !self.table {
             return self.grid_sort;
@@ -663,14 +611,11 @@ impl App {
         self.table_sort.unwrap_or(Sort { by, down: true })
     }
 
-    /// Cached sorted indices of the books on screen, plus a version number that bumps whenever
-    /// the list changes.
     pub fn shown_indices(&self) -> (Rc<Vec<usize>>, u64) {
         let (indices, rev, _) = self.shown_with_hero();
         (indices, rev)
     }
 
-    /// Cached sorted indices, version number, and "Continue reading" hero `(pos_in_shown, book_idx)`.
     pub fn shown_with_hero(&self) -> (Rc<Vec<usize>>, u64, Option<(usize, usize)>) {
         let sort = self.sort();
         {
@@ -718,7 +663,7 @@ impl App {
         let hero = if self.search.text.trim().is_empty() && matches!(self.nav, Nav::All | Nav::Reading) {
             indices.iter().copied().enumerate().find(|&(_, i)| {
                 let b = &books[i];
-                b.status == Status::Reading && b.opened > 0
+                b.status == Status::Reading && b.opened.is_some()
             })
         } else {
             None
@@ -736,7 +681,6 @@ impl App {
         (cache.indices.clone(), cache.rev, cache.hero)
     }
 
-    /// Filtered and grouped highlights for the Highlights screen, cached until the search or library changes.
     pub fn highlights_view(&self) -> HighlightsView {
         {
             let cache = self.highlights_cache.borrow();
@@ -787,7 +731,6 @@ impl App {
         HighlightsView { total_highlights, total_notes, groups, rev: cache.rev }
     }
 
-    /// Precomputed statistics for the Statistics page, cached until the library or calendar day changes.
     pub fn stats_view(&self, today: i32) -> StatsView {
         {
             let cache = self.stats_cache.borrow();
@@ -814,8 +757,7 @@ impl App {
         let is_ordered = self.data.reading.windows(2).all(|w| w[0].day <= w[1].day);
         let (total_days, streak, mut books) = if is_ordered {
             let mut all_days: Vec<i32> = Vec::new();
-            // (seconds, words, distinct_days, last_day)
-            let mut per_book: FastMap<BookId, (i64, i64, usize, i32)> = FastMap::default();
+            let mut per_book: FastMap<BookId, BookSum> = FastMap::default();
             for read in &self.data.reading {
                 total_seconds += read.seconds;
                 total_words += read.words;
@@ -835,18 +777,18 @@ impl App {
                         *slot += read.seconds;
                     }
                 }
-                let entry = per_book.entry(read.book).or_insert((0, 0, 0, i32::MIN));
-                entry.0 += read.seconds;
-                entry.1 += read.words;
-                if read.seconds > 0 && (entry.2 == 0 || read.day != entry.3) {
-                    entry.2 += 1;
-                    entry.3 = read.day;
+                let sum = per_book.entry(read.book).or_default();
+                sum.seconds += read.seconds;
+                sum.words += read.words;
+                if read.seconds > 0 && (sum.days == 0 || read.day != sum.last_day) {
+                    sum.days += 1;
+                    sum.last_day = read.day;
                 }
             }
             let streak = streak_sorted(&all_days, today);
             let books: Vec<BookStat> = per_book
                 .into_iter()
-                .filter_map(|(id, (seconds, words, days, last_day))| {
+                .filter_map(|(id, BookSum { seconds, words, days, last_day })| {
                     if seconds <= 0 {
                         return None;
                     }
@@ -923,7 +865,6 @@ impl App {
         self.index.total_size
     }
 
-    /// A path as a person writes it: `~/Books/Ribbon`.
     pub fn tilde(&self, path: &Path) -> String {
         match path.strip_prefix(&self.home) {
             Ok(rest) => format!("~/{}", rest.display()),
@@ -931,7 +872,6 @@ impl App {
         }
     }
 
-    /// Lines books up to be copied in. A folder gives the books inside it.
     pub fn take_in(&mut self, paths: &[PathBuf]) {
         let mut files = Vec::new();
         for path in paths {
@@ -952,7 +892,6 @@ impl App {
         self.incoming.extend(known);
     }
 
-    /// Copies one waiting book in. True when there was one.
     pub fn take_in_next(&mut self) -> bool {
         let Some(path) = self.incoming.pop_front() else { return false };
         let shelf = match &self.nav {
@@ -978,8 +917,6 @@ impl App {
         }
     }
 
-    /// Sets the zoom in steps of 10%, from 80% to 130%, and remembers it. More zoom clips the
-    /// columns of the library in a window of the default size.
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = ((zoom * 10.0).round() / 10.0).clamp(0.8, 1.3);
         if let Some(lib) = &self.lib {
@@ -987,7 +924,6 @@ impl App {
         }
     }
 
-    /// A press on the name of a column sorts the table by it, and a second press turns the order.
     pub fn sort_table(&mut self, by: SortBy) {
         let down = self.table_sort.is_some_and(|sort| sort.by == by && !sort.down);
         self.table_sort = Some(Sort { by, down });
@@ -1002,7 +938,6 @@ impl App {
         self.anchor = None;
     }
 
-    /// Folds a section of the sidebar away, or opens it again, and remembers which are folded.
     pub fn fold(&mut self, section: &str) {
         if !self.folded.remove(section) {
             self.folded.insert(section.to_string());
@@ -1012,7 +947,6 @@ impl App {
         }
     }
 
-    /// Ticks every book on screen, or takes every tick off.
     pub fn tick_all(&mut self, on: bool) {
         self.selected = if on {
             let (indices, _) = self.shown_indices();
@@ -1023,15 +957,12 @@ impl App {
         self.anchor = None;
     }
 
-    /// Narrows the books on screen to one shelf, or to all of them for `None`.
     pub fn narrow(&mut self, shelf: Option<String>) {
         self.shelf = shelf;
         self.selected.clear();
         self.anchor = None;
     }
 
-    /// Ticks a book or takes its tick off. With `range`, as a Shift-click asks, every book
-    /// from the last one ticked to this one is ticked.
     pub fn tick(&mut self, id: BookId, range: bool) {
         if range && let Some(anchor) = self.anchor {
             let (indices, _) = self.shown_indices();
@@ -1098,7 +1029,6 @@ fn streak_sorted(days: &[i32], today: i32) -> usize {
     streak
 }
 
-/// Zero-allocation case-insensitive comparison across ASCII and Unicode strings.
 pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     if ab == bb {
@@ -1151,7 +1081,6 @@ fn compare(a: &BookRow, b: &BookRow, by: SortBy) -> std::cmp::Ordering {
     }
 }
 
-/// A stored cover as pixels the window can draw.
 pub fn decode(bytes: &[u8]) -> Option<Pixels> {
     let image = image::load_from_memory(bytes).ok()?.to_rgba8();
     let pixels = Pixels::new();

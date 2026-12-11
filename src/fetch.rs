@@ -1,7 +1,3 @@
-//! Fetch metadata: look the chosen books up at Apple Books, Goodreads, Open Library and
-//! Library Genesis, show what was found beside what the library has, and write in the parts
-//! the reader ticks.
-
 use crate::book::Meta;
 use crate::book::html::{self, Token};
 use crate::library::db::BookRow;
@@ -18,12 +14,10 @@ pub const APPLE_BOOKS: &str = "Apple Books";
 pub const GOODREADS: &str = "Goodreads";
 pub const OPEN_LIBRARY: &str = "Open Library";
 pub const LIBGEN: &str = "Library Genesis";
-/// The mirror of Library Genesis that answers a search. Its mirrors come and go.
+/// Library Genesis mirrors come and go.
 const LIBGEN_SITE: &str = "https://libgen.li";
-/// How Ribbon names itself to the sites it asks.
 const AGENT: &str = "Ribbon/0.1 (ebook reader)";
 
-/// What a source says about a book. An empty field is one it does not have.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Match {
     pub source: &'static str,
@@ -43,18 +37,14 @@ pub enum Search {
     Failed(String),
 }
 
-/// The parts of a match that can go into the library, in the order the screen lists them.
 pub const FIELDS: [&str; 7] = ["Title", "Author", "Translator", "Published", "Tags", "Series", "Description"];
 
 pub struct Job {
     pub book: BookRow,
     pub search: Search,
-    /// Which match is on screen.
     pub pick: usize,
-    /// Which fields to take, by their place in `FIELDS`.
     pub take: [bool; 7],
     pub take_cover: bool,
-    /// The covers of the matches, decoded once they arrive.
     covers: Vec<Option<Pixels>>,
 }
 
@@ -121,7 +111,6 @@ impl Job {
         }
     }
 
-    /// The book's details with the ticked parts of the match on screen written in.
     fn merged(&self) -> Option<(Meta, Option<&[u8]>)> {
         let found = self.shown()?;
         let pick = |i: usize| if self.take[i] && !found.field(i).is_empty() { found.field(i) } else { held(&self.book, i) };
@@ -142,7 +131,6 @@ impl Job {
 }
 
 impl Fetch {
-    /// Starts a search for each book on a thread of its own. A scene searches for nothing.
     pub fn start(books: Vec<BookRow>, waker: Option<Waker>, demo: bool) -> Fetch {
         let (send, answers) = channel();
         for book in books.iter().filter(|_| !demo) {
@@ -162,7 +150,6 @@ impl Fetch {
     }
 }
 
-/// Takes in the searches that have come back. True when one did.
 pub fn poll(s: &mut App) -> bool {
     let Some(fetch) = &mut s.fetch else { return false };
     let mut changed = false;
@@ -200,7 +187,6 @@ fn step_match(s: &mut App, by: isize) {
     }
 }
 
-/// Writes one job's ticked fields into the library.
 fn write(db: &crate::library::db::Db, job: &Job) -> rusqlite::Result<()> {
     let Some((meta, cover)) = job.merged() else { return Ok(()) };
     db.set_meta(job.book.id, &meta)?;
@@ -210,7 +196,6 @@ fn write(db: &crate::library::db::Db, job: &Job) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Drops the job on screen and moves to the next; with none left, closes the dialog.
 fn next(s: &mut App) {
     let mut removed = None;
     let mut empty = false;
@@ -250,7 +235,6 @@ fn apply(s: &mut App, all: bool) {
     }
 }
 
-/// The dialog over the library: the books being looked up, and what was found for one of them.
 pub fn view(s: &App) -> Option<El> {
     let p = Palette::day();
     let fetch = s.fetch.as_ref()?;
@@ -297,8 +281,6 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
         };
         found_here = found_here.child(text(words).font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
     }
-    // Beside the list of books the buttons keep to the foot of the dialog. A dialog for one
-    // book is as tall as what was found.
     let found_here = found_here.scroll(ScrollSpec::default()).shrink().min_h(0.0);
     let found_here = if many { found_here.grow(1.0) } else { found_here };
     let place = if job.count() > 0 { format!("Match {} of {}", job.pick + 1, job.count()) } else { String::new() };
@@ -318,7 +300,6 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
         .child(row().h(32.0).center_y().justify_between().child(counter).child(buttons))
 }
 
-/// The two covers to choose between: the one found, and the one the library has.
 fn covers(s: &App, job: &Job, found: &Match, p: &Palette) -> El {
     let chosen = |on: bool, frame: El| if on { frame.box_shadow(theme::ring(2.0, p.wall)).box_shadow(theme::ring(4.0, p.ink)) } else { frame };
     let tile = |key: &'static str, picture: El, caption: &str, on: bool, take: bool| {
@@ -374,8 +355,6 @@ fn fields(job: &Job, found: &Match, p: &Palette) -> El {
     col().key("fields").child(head).children(rows)
 }
 
-/// Asks each source about a book, all at the same time. A source that fails does not lose the
-/// answers of the others.
 fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).build().into();
     let get = |url: &str| -> Result<Vec<u8>, String> {
@@ -409,8 +388,6 @@ fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
             m
         }).collect::<Vec<_>>())
     };
-    // Library Genesis answers with a page for people. The page lists the files it has of a
-    // book. Only what the list says about the book is read: no file is fetched.
     let libgen = || {
         let url = format!("{LIBGEN_SITE}/index.php?req={words}&columns%5B%5D=t&columns%5B%5D=a&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&filesuns=all");
         let mut answer = agent.get(&url).header("User-Agent", AGENT).header("Cookie", "covers=on").call().map_err(|e| e.to_string())?;
@@ -435,14 +412,11 @@ fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
     Ok(answers.into_iter().flatten().flatten().collect())
 }
 
-/// The two matches nearest to the book that was asked for, nearest first. A source answers a
-/// search with other books too: those of the same author, or with one word of the title.
 fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, T)> {
     let words = |text: &str| -> BTreeSet<String> { text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
     let (asked, by) = (words(title), words(author));
     let mut near: Vec<(usize, (Match, T))> = found.into_iter().filter_map(|(m, rest)| {
         let (got, written) = (words(&m.title), words(&m.author));
-        // A subtitle makes one title longer than the other.
         let titles = !got.is_empty() && (asked.is_subset(&got) || got.is_subset(&asked));
         let authors = by.is_empty() || written.is_empty() || !by.is_disjoint(&written);
         (titles && authors).then(|| (asked.symmetric_difference(&got).count(), (m, rest)))
@@ -451,7 +425,6 @@ fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, 
     near.into_iter().take(2).map(|(_, found)| found).collect()
 }
 
-/// Words for a query string: letters and digits, joined by `+`.
 pub(crate) fn query(words: &str) -> String {
     let plain: String = words.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     plain.split_whitespace().map(|w| w.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("+")
@@ -461,12 +434,10 @@ fn strings(value: &Value) -> Vec<String> {
     value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
 }
 
-/// Plain text from a description that can have markup in it.
 fn plain(words: &str) -> String {
     html::blocks(words).blocks.iter().map(|b| b.text.replace('\n', " ")).collect::<Vec<_>>().join(" ")
 }
 
-/// The matches in an Apple Books search answer, each with the address of its cover.
 fn apple_books(found: &Value) -> Vec<(Match, Option<String>)> {
     found["results"].as_array().into_iter().flatten().map(|book| {
         let mut tags = strings(&book["genres"]);
@@ -485,8 +456,6 @@ fn apple_books(found: &Value) -> Vec<(Match, Option<String>)> {
     }).collect()
 }
 
-/// The matches in a Goodreads search answer, each with the path of its page and the address
-/// of its cover.
 fn goodreads(found: &Value) -> Vec<(Match, (String, Option<String>))> {
     found.as_array().into_iter().flatten().map(|book| {
         let (full, bare) = (book["title"].as_str().unwrap_or_default(), book["bookTitleBare"].as_str().unwrap_or_default());
@@ -508,7 +477,6 @@ fn goodreads(found: &Value) -> Vec<(Match, (String, Option<String>))> {
     }).collect()
 }
 
-/// The description and the year in the data that a Goodreads book page carries.
 fn goodreads_page(page: &str) -> (String, String) {
     // The page describes its author too. The description of the book follows the full title.
     let book = page.split_once("\"titleComplete\":").map_or("", |(_, after)| after);
@@ -518,8 +486,6 @@ fn goodreads_page(page: &str) -> (String, String) {
     (plain(&description.unwrap_or_default()), year.unwrap_or_default())
 }
 
-/// The books in a Library Genesis search page, each with the path of its cover on the site.
-///
 /// A row of the list has a cell for the cover when the site shows covers, then the title, the
 /// authors, the publisher, the year and the language, and then cells about the file.
 fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
@@ -563,7 +529,6 @@ fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
     out
 }
 
-/// The matches in an Open Library search answer, each with its work's path and cover number.
 fn open_library(found: &Value) -> Vec<(Match, (String, Option<u64>))> {
     found["docs"].as_array().into_iter().flatten().map(|doc| {
         let mut tags = strings(&doc["subject"]);

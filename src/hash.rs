@@ -1,5 +1,3 @@
-//! Fast non-cryptographic hashing for internal lookup tables.
-
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 

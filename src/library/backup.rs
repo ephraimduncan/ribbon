@@ -1,10 +1,3 @@
-//! A copy of the library that git keeps and GitHub holds: the records as text in
-//! `library.json`, each cover as a file, and the book files as they are. The database stays
-//! out of the repository, because one page turn changes the whole file.
-//!
-//! A library cloned onto another machine has its books taken in from their files, and then
-//! the records are read back over them.
-
 use super::{DB_NAME, Library};
 use crate::hash::{FastMap, FastSet};
 use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
@@ -19,10 +12,7 @@ use std::process::Command;
 
 pub const RECORDS: &str = "library.json";
 const COVERS: &str = ".ribbon/covers";
-/// The parts of the records that say what the books are. The other parts say what their
-/// reader did with them.
 const ABOUT_BOOKS: [&str; 4] = ["books", "columns", "tags", "cells"];
-/// The same for the fields of one book.
 const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_index", "description", "published", "translator"];
 /// GitHub takes no file larger than 100 MB.
 const LARGEST: u64 = 95_000_000;
@@ -31,7 +21,6 @@ fn fail(e: impl ToString) -> String {
     e.to_string()
 }
 
-/// Table rows stored flat in one vector, with column names already sorted for JSON output.
 struct Table {
     cols: Vec<String>,
     vals: Vec<Sql>,
@@ -117,7 +106,6 @@ impl Table {
     }
 }
 
-/// Reads a query into sorted column names and one contiguous cell vector, dropping excluded columns.
 fn read_table(lib: &Library, sql: &str, drop_cols: &[&str], resolve_refs: bool) -> Result<Table, String> {
     let mut statement = lib.db.conn.prepare_cached(sql).map_err(fail)?;
     let mut kept: Vec<(String, usize)> = statement
@@ -256,9 +244,6 @@ fn escape_exclude(path: &str) -> String {
     out
 }
 
-/// Writes the records and the covers into the library folder. A book is named by its path
-/// in the folder and a custom column by its name, because the numbers that the database
-/// gives them are different on each machine.
 pub fn export(lib: &Library) -> Result<(), String> {
     let mut paths: FastMap<i64, String> = FastMap::default();
     {
@@ -285,7 +270,6 @@ pub fn export(lib: &Library) -> Result<(), String> {
 
     let read_child = |table: &str| -> Result<Table, String> {
         let mut t = read_table(lib, &format!("SELECT * FROM {table}"), &["id"], true)?;
-        // The same order each time, so that git sees only what changed.
         t.sort_by_resolved(&paths, &column_names);
         Ok(t)
     };
@@ -340,8 +324,6 @@ pub fn export(lib: &Library) -> Result<(), String> {
     Ok(())
 }
 
-/// Interns known schema column names to static slices so JSON import avoids allocating
-/// hundreds of thousands of duplicate key `String`s.
 fn intern_col(name: &str) -> Cow<'static, str> {
     match name {
         "id" => Cow::Borrowed("id"),
@@ -535,8 +517,6 @@ fn sql_ref(v: &Sql) -> ToSqlOutput<'_> {
     })
 }
 
-/// Reads the records back over a library whose books are taken in from their files. A
-/// record of a book that has no file is left out.
 pub fn import(lib: &Library) -> Result<(), String> {
     let text = fs::read_to_string(lib.root.join(RECORDS)).map_err(fail)?;
     let records: ImportRecords = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
@@ -667,7 +647,6 @@ pub fn import(lib: &Library) -> Result<(), String> {
         let mut last_sql = String::new();
         for (table, list) in child_tables {
             let fields = known(table)?;
-            // What the files said of a book gives way to what the records say.
             if all_books_replaced {
                 conn.execute(&format!("DELETE FROM {table}"), [])?;
             } else {
@@ -747,7 +726,6 @@ pub fn import(lib: &Library) -> Result<(), String> {
     }
 }
 
-/// Runs a command in the library folder and gives what it printed, or what it said went wrong.
 fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
     let done = Command::new(program).args(args).current_dir(root).output().map_err(|e| format!("Could not run {program}: {e}"))?;
     if done.status.success() {
@@ -757,16 +735,13 @@ fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
     Err(format!("{program} {}: {}", args[0], said.lines().last().unwrap_or("it failed").trim()))
 }
 
-/// Whether the library folder is a repository with somewhere to send its commits.
 pub fn is_on(root: &Path) -> bool {
     root.join(".git").exists() && run(root, "git", &["remote", "get-url", "origin"]).is_ok()
 }
 
-/// Commits what changed in the folder since the last commit. False when nothing did.
 fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
     export(lib)?;
-    // A book too large for GitHub stays on this machine only.
     let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
     write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
     run(root, "git", &["add", "-A"])?;
@@ -784,21 +759,16 @@ fn commit(lib: &Library) -> Result<bool, String> {
 /// is not itself a change to back up.
 const LAST: &str = ".git/ribbon-backup";
 
-/// When the library last went to GitHub, in seconds since 1970.
 pub fn last(root: &Path) -> Option<i64> {
     fs::read_to_string(root.join(LAST)).ok()?.trim().parse().ok()
 }
 
-/// Commits what changed and sends it to GitHub.
 pub fn save(lib: &Library, now: i64) -> Result<(), String> {
     commit(lib)?;
-    // The commits of a run without a network go with this one.
     run(&lib.root, "git", &["push", "-q", "origin", "HEAD"])?;
     write_if_changed(&lib.root.join(LAST), now.to_string().as_bytes())
 }
 
-/// Makes the library folder a repository, and makes a private repository of that name on
-/// the GitHub account that the `gh` tool is signed in to. Then it sends the library there.
 pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     let root = &lib.root;
     run(root, "gh", &["auth", "status"]).map_err(|e| if e.starts_with("Could not run") { "Ribbon uses the GitHub tool, gh, for the backup. Install it from cli.github.com.".to_string() } else { "Sign in to GitHub first: run gh auth login in a terminal.".to_string() })?;
@@ -812,7 +782,6 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     }
     let made = run(root, "gh", &["repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"]);
     match made {
-        // An earlier try made the repository and did not come to the end. This one goes on from there.
         Err(why) if why.contains("already exists") => {
             let address = run(root, "gh", &["repo", "view", name, "--json", "sshUrl", "--jq", ".sshUrl"])?;
             run(root, "git", &["remote", "add", "origin", address.trim()])?;
@@ -826,26 +795,19 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     write_if_changed(&root.join(LAST), now.to_string().as_bytes())
 }
 
-/// Fetches a backup from GitHub into a folder that is not there yet. With `books_only`, the
-/// library is for a reader other than the one who made the backup.
 pub fn restore(repository: &str, into: &Path, books_only: bool) -> Result<(), String> {
     let parent = into.parent().ok_or("The library needs a folder to go in.")?;
     fs::create_dir_all(parent).map_err(fail)?;
     run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy()])?;
     if books_only {
-        // A folder that kept the marks would open as a full restore on the next try.
         only_books(into).inspect_err(|_| drop(fs::remove_dir_all(into)))?;
     }
     Ok(())
 }
 
-/// Takes from a fetched backup all that its reader did with the books: the highlights, the
-/// notes, the bookmarks, the places, the ratings and the statistics. The folder also stops
-/// being a repository, so that the new library does not go to that reader's GitHub.
 fn only_books(root: &Path) -> Result<(), String> {
     fs::remove_dir_all(root.join(".git")).map_err(fail)?;
     let file = root.join(RECORDS);
-    // A repository of book files with no records has nothing of a reader in it.
     let Ok(text) = fs::read_to_string(&file) else { return Ok(()) };
     let mut records: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
     records.retain(|part, _| ABOUT_BOOKS.contains(&part.as_str()));
@@ -884,7 +846,6 @@ mod tests {
         let column = lib.db.add_column("Source").unwrap();
         lib.db.set_cell(id, column, "Gutenberg").unwrap();
 
-        // The commits go to a repository on this machine, which stands in for GitHub.
         run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
@@ -929,7 +890,6 @@ mod tests {
         let covers: Vec<_> = fs::read_dir(scratch.join(COVERS)).unwrap().flatten().collect();
         assert_eq!(covers.len(), 2);
 
-        // Missing custom column row is skipped and `"id"` in books JSON is ignored.
         let mut records: Value = serde_json::from_str(&fs::read_to_string(scratch.join(RECORDS)).unwrap()).unwrap();
         records["books"][0]["id"] = json!(999);
         records["cells"] = json!([{"book": "A/B.fb2", "col": "Missing", "value": "x"}]);

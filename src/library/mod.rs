@@ -1,5 +1,3 @@
-//! The library: a folder of book files with `library.db` beside them. A shelf is a subfolder.
-
 pub mod backup;
 pub mod db;
 pub mod search;
@@ -14,8 +12,6 @@ use std::path::{Path, PathBuf};
 
 pub const DB_NAME: &str = "library.db";
 
-/// The revision of the rules that find a cover in a book file. A library that older rules read
-/// has its books without a cover read again.
 const COVER_RULES: &str = "2";
 
 pub struct Library {
@@ -24,14 +20,12 @@ pub struct Library {
 }
 
 impl Library {
-    /// Opens the library in `root`, making the folder and its database when they are not there.
     pub fn open(root: &Path) -> Result<Library, String> {
         fs::create_dir_all(root).map_err(|e| format!("Could not make {}: {e}", root.display()))?;
         let db = Db::open(&root.join(DB_NAME)).map_err(|e| format!("Could not open {DB_NAME}: {e}"))?;
         Ok(Library { root: root.to_path_buf(), db })
     }
 
-    /// Copies a book into the library and records it. The original is left where it was.
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
         let format = book::format_of(source).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
         let parsed = book::open(source)?;
@@ -57,7 +51,6 @@ impl Library {
         book.path.split('/').fold(self.root.clone(), |path, part| path.join(part))
     }
 
-    /// The shelves: the folders inside the library folder, in the order they were made.
     pub fn shelves(&self) -> Vec<String> {
         let mut shelves: Vec<_> = fs::read_dir(&self.root)
             .into_iter()
@@ -75,7 +68,6 @@ impl Library {
         fs::create_dir_all(self.root.join(clean(name)))
     }
 
-    /// Moves a book's file to a shelf, or to the library folder itself for `""`.
     pub fn shelve(&self, book: &BookRow, shelf: &str) -> Result<(), String> {
         let from = self.path_of(book);
         let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
@@ -89,7 +81,6 @@ impl Library {
         self.db.set_path(book.id, &self.relative(&to)).map_err(|e| e.to_string()).inspect_err(|_| drop(fs::rename(&to, &from)))
     }
 
-    /// Puts a book's file in the system Trash and forgets the book, its highlights included.
     pub fn remove(&self, book: &BookRow) -> Result<(), String> {
         let file = self.path_of(book);
         if file.exists() {
@@ -98,8 +89,6 @@ impl Library {
         self.db.delete_book(book.id).map_err(|e| e.to_string())
     }
 
-    /// Makes the database agree with the folder after changes made outside the app: a file
-    /// moved between shelves keeps its row, and a book file dropped in is taken in where it lies.
     pub fn sync(&self, now: i64) -> Result<(), String> {
         let books = self.db.book_paths().map_err(|e| e.to_string())?;
         let disk_files = self.files();
@@ -170,8 +159,6 @@ impl Library {
         rel.split('/').fold(self.root.clone(), |path, part| path.join(part))
     }
 
-    /// Counts the words of the books that came in before Ribbon kept the count. A book
-    /// whose file does not open keeps 0, and the count is not tried again.
     fn count_words(&self, on_disk: &FastSet<String>) -> Result<(), String> {
         if self.db.setting("words-counted").is_some() {
             return Ok(());
@@ -195,8 +182,6 @@ impl Library {
             .map_err(|e| e.to_string())
     }
 
-    /// Looks again in the files of the books that have no cover, once for each revision of the
-    /// rules that find one.
     fn find_covers(&self, on_disk: &FastSet<String>) -> Result<(), String> {
         if self.db.setting("cover-rules").as_deref() == Some(COVER_RULES) {
             return Ok(());
@@ -223,7 +208,6 @@ impl Library {
             .map_err(|e| e.to_string())
     }
 
-    /// Book files in the library folder and one level down.
     pub(crate) fn files(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut dirs = Vec::new();
@@ -273,7 +257,6 @@ fn open_many(files: &[(PathBuf, &'static str)]) -> Vec<(PathBuf, &'static str, b
     })
 }
 
-/// "Moby-Dick, Herman Melville": how a book's file is named inside the library.
 fn file_stem(meta: &Meta) -> String {
     let stem = if meta.author.is_empty() { meta.title.clone() } else { format!("{}, {}", meta.title, meta.author) };
     clean(&stem)
@@ -288,7 +271,6 @@ fn clean(name: &str) -> String {
     if cleaned.is_empty() { "Untitled".into() } else { cleaned.to_string() }
 }
 
-/// A path in `folder` that no file has yet.
 fn free_path(folder: &Path, stem: &str, ext: &str) -> PathBuf {
     (1..)
         .map(|n| folder.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") }))
@@ -298,18 +280,8 @@ fn free_path(folder: &Path, stem: &str, ext: &str) -> PathBuf {
 
 const COVER_HEIGHT: u32 = 720;
 
-/// A cover small enough to keep in the database, as JPEG.
 pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
-    // Keep already-compact JPEGs within cover bounds without lossy decode + re-encode.
-    if bytes.len() <= 256 * 1024
-        && let Ok(reader) = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format()
-        && reader.format() == Some(image::ImageFormat::Jpeg)
-        && let Ok((w, h)) = reader.into_dimensions()
-        && w > 0
-        && h > 0
-        && h <= COVER_HEIGHT
-        && w <= COVER_HEIGHT * 2
-    {
+    if is_thumbnail(bytes) {
         return Some(bytes.to_vec());
     }
     let image = image::load_from_memory(bytes).ok()?;
@@ -321,6 +293,13 @@ pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = io::Cursor::new(Vec::new());
     small.to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
     Some(out.into_inner())
+}
+
+fn is_thumbnail(bytes: &[u8]) -> bool {
+    bytes.len() <= 256 * 1024
+        && image::ImageReader::new(io::Cursor::new(bytes))
+            .with_guessed_format()
+            .is_ok_and(|reader| reader.format() == Some(image::ImageFormat::Jpeg) && reader.into_dimensions().is_ok_and(|(w, h)| w > 0 && h > 0 && h <= COVER_HEIGHT && w <= COVER_HEIGHT * 2))
 }
 
 #[cfg(test)]
@@ -403,7 +382,6 @@ mod tests {
         assert!(!lib.root.parent().unwrap().join("escaped").exists());
         assert_eq!(lib.db.books().unwrap()[0].shelf(), "escaped");
 
-        // Moved book with uncounted words gets counted in the same sync.
         let dir2 = scratch("sync-words");
         let lib2 = Library::open(&dir2).unwrap();
         let id2 = lib2.db.add_book("book.fb2", "fb2", &Meta { title: "T".into(), ..Meta::default() }, (100, 0), None, 100).unwrap();
@@ -412,7 +390,7 @@ mod tests {
         lib2.sync(200).unwrap();
         let moved = lib2.db.books().unwrap().into_iter().find(|b| b.id == id2).unwrap();
         assert_eq!(moved.path, "Shelf/book.fb2");
-        assert!(moved.words > 0);
+        assert!(moved.words.is_some());
     }
 
     #[test]

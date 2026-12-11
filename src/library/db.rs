@@ -1,5 +1,3 @@
-//! `library.db`: everything Ribbon knows about the books that the files themselves do not hold.
-
 use crate::book::Meta;
 use crate::hash::FastMap;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -24,7 +22,6 @@ impl Status {
     }
 }
 
-/// A point in a book that stays put when the font or the window changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Place {
     pub chapter: usize,
@@ -35,7 +32,6 @@ pub struct Place {
 #[derive(Clone, Debug, Default)]
 pub struct BookRow {
     pub id: BookId,
-    /// Relative to the library folder; its parent folder, if any, is the shelf.
     pub path: String,
     pub title: String,
     pub author: String,
@@ -48,16 +44,13 @@ pub struct BookRow {
     pub published: String,
     pub translator: String,
     pub added: i64,
-    /// Seconds since 1970 of the last time the book was read; 0 when never.
-    pub opened: i64,
+    pub opened: Option<i64>,
     pub status: Status,
     pub progress: f64,
     pub place: Place,
-    /// What the reader last showed, kept so the library can say it without opening the file.
     pub reading: Reading,
     pub size: u64,
-    /// The words in the book, counted when it came in. 0 where they are not counted yet.
-    pub words: u64,
+    pub words: Option<u64>,
     pub has_cover: bool,
     pub custom: BTreeMap<i64, String>,
 }
@@ -77,7 +70,6 @@ impl BookRow {
     }
 }
 
-/// The colour of a highlight.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Tint {
     #[default]
@@ -97,10 +89,8 @@ impl Tint {
     }
 }
 
-/// How a highlight marks its text.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Stroke {
-    /// A band of colour behind the text, as a highlighter pen leaves.
     #[default]
     Marker,
     Underline,
@@ -115,24 +105,20 @@ impl Stroke {
     }
 }
 
-/// The colour and the stroke that the next highlight gets.
 pub type Pen = (Tint, Stroke);
 
 fn pen_from_db(tint: i64, stroke: i64) -> Pen {
     (Tint::ALL.get(tint as usize).copied().unwrap_or_default(), Stroke::ALL.get(stroke as usize).copied().unwrap_or_default())
 }
 
-/// The reading of one book on one day.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Read {
     pub book: BookId,
-    /// The day by the reader's own clock, counted from the start of the calendar.
     pub day: i32,
     pub seconds: i64,
     pub words: i64,
 }
 
-/// The day that a time falls on by the reader's own clock, as `Read::day` counts days.
 pub fn day_of(seconds: i64) -> i32 {
     use chrono::Datelike;
     chrono::DateTime::from_timestamp(seconds, 0).map_or(0, |time| time.with_timezone(&chrono::Local).date_naive().num_days_from_ce())
@@ -143,7 +129,6 @@ pub struct Highlight {
     pub id: i64,
     pub book: BookId,
     pub start: Place,
-    /// In the same chapter as `start`.
     pub end: Place,
     pub text: String,
     pub note: String,
@@ -168,7 +153,6 @@ pub struct Bookmark {
 pub struct Named {
     pub id: i64,
     pub name: String,
-    /// A saved search's query; empty for a column.
     pub query: String,
 }
 
@@ -236,7 +220,6 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < 1 {
-            // A library made before these columns were there gets them.
             for (table, column) in [("highlights", "tint"), ("highlights", "stroke"), ("books", "words")] {
                 let known: i64 = conn.query_row(&format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| r.get(0))?;
                 if known == 0 {
@@ -248,7 +231,6 @@ impl Db {
         Ok(Db { conn })
     }
 
-    /// Runs `f` inside one transaction so a batch of writes commits once.
     pub fn transaction<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
         self.conn.prepare_cached("SAVEPOINT batch")?.execute([])?;
         match f(self) {
@@ -357,7 +339,6 @@ impl Db {
         self.conn.prepare_cached("DELETE FROM books WHERE id = ?1")?.execute([id]).map(drop)
     }
 
-    /// Records where the reader is. A book that has been opened is being read until it ends.
     pub fn save_place(&self, id: BookId, place: Place, progress: f64, reading: &Reading, now: i64) -> Result<()> {
         let status = if progress >= 0.999 { Status::Finished } else { Status::Reading };
         self.conn
@@ -402,7 +383,6 @@ impl Db {
         self.conn.prepare_cached("UPDATE highlights SET tint = ?2, stroke = ?3 WHERE id = ?1")?.execute(params![id, tint as i64, stroke as i64]).map(drop)
     }
 
-    /// Adds time and words to what was read of a book on a day.
     pub fn add_reading(&self, read: Read) -> Result<()> {
         self.conn
             .prepare_cached("INSERT INTO reading (book, day, seconds, words) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(book, day) DO UPDATE SET seconds = seconds + ?3, words = words + ?4")?
@@ -499,14 +479,14 @@ fn book_row(r: &Row) -> Result<BookRow> {
         published: r.get(9)?,
         translator: r.get(10)?,
         added: r.get(11)?,
-        opened: r.get(12)?,
+        opened: Some(r.get(12)?).filter(|&opened| opened > 0),
         status: Status::from_db(r.get(13)?),
         progress: r.get(14)?,
         place: Place { chapter: r.get::<_, i64>(15)? as usize, block: r.get::<_, i64>(16)? as usize, offset: r.get::<_, i64>(17)? as usize },
         reading: Reading { label: r.get(18)?, excerpt: r.get(19)?, page: r.get(20)?, pages: r.get(21)?, minutes_left: r.get(22)? },
         size: r.get::<_, i64>(23)? as u64,
         has_cover: r.get(24)?,
-        words: r.get::<_, i64>(25)? as u64,
+        words: Some(r.get::<_, i64>(25)? as u64).filter(|&words| words > 0),
         tags: Vec::new(),
         custom: BTreeMap::new(),
     })
