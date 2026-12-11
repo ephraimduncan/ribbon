@@ -37,8 +37,8 @@ fn zoom(s: &mut App, event: &KeyEvent) -> bool {
 fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let chosen: Vec<i64> = s.selected.iter().copied().collect();
     match &event.key {
-        Key::Command('f') => tx.focus("search-input", false),
-        Key::Command('a') if !matches!(s.nav, Nav::Highlights | Nav::Stats) => s.tick_all(true),
+        Key::Command('f') => tx.focus(if s.nav == Nav::Text { "text-input" } else { "search-input" }, false),
+        Key::Command('a') if !matches!(s.nav, Nav::Highlights | Nav::Text | Nav::Stats) => s.tick_all(true),
         Key::Escape if !s.selected.is_empty() => s.tick_all(false),
         Key::Enter if chosen.len() == 1 => actions::open(s, chosen[0]),
         Key::Backspace | Key::Delete if !chosen.is_empty() => actions::ask_remove(s, chosen),

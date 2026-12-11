@@ -52,6 +52,68 @@ pub fn survey(folder: &Path, dump: Option<&str>) {
     }
 }
 
+/// Builds the full-text index of a library in the temporary folder, or in RIBBON_INDEX, then prints what it finds for the words.
+/// It reads the library and never writes to it.
+pub fn search(folder: &Path, words: &str, book: Option<i64>) {
+    use crate::library::text::{Listed, TextIndex, update};
+    let db = crate::library::db::Db::open_read_only(&folder.join(crate::library::DB_NAME)).expect("a library");
+    let rows: Vec<(i64, String, i64, String, String)> = db
+        .prepare("SELECT id, path, size, title, author FROM books")
+        .and_then(|mut stmt| stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect())
+        .expect("the books");
+    let listed: Vec<Listed> = rows.iter().map(|(id, path, size, ..)| Listed { id: *id, path: path.clone(), size: *size as u64 }).collect();
+    let title = |id: i64| rows.iter().find(|row| row.0 == id).map_or(String::new(), |row| format!("{} — {}", row.3, row.4));
+    let file = std::env::var_os("RIBBON_INDEX").map_or_else(|| std::env::temp_dir().join("ribbon-search.db"), PathBuf::from);
+    let index = TextIndex::open(&file).expect("an index");
+    let started = std::time::Instant::now();
+    update(&index, folder, &listed, &|p| eprint!("\rindexed {} of {} books", p.done, p.total)).expect("the index");
+    eprintln!("\rindex is level with {} books in {:.1?}: {}", listed.len(), started.elapsed(), file.display());
+    if words.is_empty() {
+        return;
+    }
+    let show = |hit: &crate::library::text::Hit| {
+        let mut text = hit.text.clone();
+        for mark in hit.marks.iter().rev() {
+            text.insert(mark.end, ']');
+            text.insert(mark.start, '[');
+        }
+        println!("    {} · {:.0}% · {}:{}:{}\n      {text}", hit.head, hit.through * 100.0, hit.place.chapter, hit.place.block, hit.place.offset);
+    };
+    if let Some(passage) = crate::bible::reference::find(words) {
+        let started = std::time::Instant::now();
+        let cites = index.citing(&passage).expect("the citations");
+        println!("{} cited {} times ({:.1?})", passage.label(), cites.len(), started.elapsed());
+        for cite in cites.iter().take(12) {
+            println!("  {} — {}", cite.passage.label(), title(cite.hit.book));
+            show(&cite.hit);
+        }
+    }
+    if let Some(book) = book {
+        let hits = index.hits_in(book, words).expect("the places");
+        println!("{} places in {}", hits.len(), title(book));
+        hits.iter().for_each(show);
+        return;
+    }
+    let started = std::time::Instant::now();
+    let found = index.search(words, 3).expect("the search");
+    println!("\n{} books answer {words:?} ({:.1?})", found.len(), started.elapsed());
+    for book in found.iter().take(8) {
+        println!("  {} ({} places)", title(book.book), book.count);
+        book.hits.iter().for_each(show);
+    }
+}
+
+/// Opens the library in RIBBON_LIBRARY on the page that searches the text. The search starts when setup gives the app its waker.
+/// The index goes in the cache folder of HOME, so run the scene with HOME set to a scratch folder.
+pub fn text(s: &mut App) {
+    let waker = s.waker.take();
+    *s = App::blank(std::env::temp_dir());
+    s.waker = waker;
+    let Some(root) = std::env::var_os("RIBBON_LIBRARY") else { return };
+    s.open_library(Path::new(&root));
+    s.go(Nav::Text);
+}
+
 const DAY: i64 = 86_400;
 const NOW: i64 = 1_773_489_600;
 

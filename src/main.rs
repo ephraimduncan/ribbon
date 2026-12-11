@@ -10,6 +10,7 @@ mod keys;
 mod library;
 mod reader;
 mod state;
+mod text_search;
 mod theme;
 mod ui;
 mod views;
@@ -23,6 +24,9 @@ fn main() {
         let after = |flag: &str| std::env::args().skip_while(|arg| arg != flag).nth(1);
         if let Some(folder) = after("--survey") {
             return demo::survey(std::path::Path::new(&folder), after("--dump").as_deref());
+        }
+        if let Some(folder) = after("--search") {
+            return demo::search(std::path::Path::new(&folder), &after("--for").unwrap_or_default(), after("--book").and_then(|id| id.parse().ok()));
         }
     }
     let spec = AppSpec::<App> {
@@ -39,6 +43,7 @@ fn main() {
             ("reader-scroll", demo::reader_scroll),
             ("reader-night", demo::reader_night),
             ("reader-bible", demo::reader_bible),
+            ("text", demo::text),
             ("fetch", demo::fetch),
             ("stats", demo::stats),
             ("book-stats", demo::book_stats),
@@ -56,6 +61,7 @@ fn main() {
         setup: Some(|s: &mut App, waker| {
             s.waker = Some(waker);
             s.resume_backup();
+            s.keep_text_index();
         }),
         poll: Some(|s: &mut App, clock, tx| {
             let copied = s.take_in_next();
@@ -66,7 +72,8 @@ fn main() {
             let fetched = fetch::poll(s);
             let found = find::poll(s);
             let restored = s.finish_restore();
-            copied || read || fetched || found || restored || s.backup_news()
+            let searched = text_search::poll(s);
+            copied || read || fetched || found || restored || searched || s.backup_news()
         }),
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)

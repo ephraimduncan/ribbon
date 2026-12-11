@@ -1,6 +1,7 @@
 pub mod backup;
 pub mod db;
 pub mod search;
+pub mod text;
 
 use crate::book::{self, Meta};
 use crate::hash::{FastMap, FastSet};

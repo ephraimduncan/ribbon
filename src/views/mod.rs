@@ -2,6 +2,7 @@ mod first_run;
 mod library;
 mod sheets;
 mod states;
+mod passages;
 mod stats;
 
 pub use stats::Pace;

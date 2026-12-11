@@ -1,0 +1,605 @@
+use super::db::{BookId, Place};
+use super::par_map;
+use crate::bible::books::Passage;
+use crate::bible::reference;
+use crate::book::{self, Block, Book, Kind, count_words};
+use crate::hash::FastMap;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Sender, channel};
+
+/// Raise this when the index keeps other text or other tokens. Each library then builds its index again.
+const VERSION: i64 = 1;
+
+/// The rowid of a block holds the id of its book in the high bits, so that the blocks of one book are one range of rowids.
+const BOOK_BITS: u32 = 24;
+
+const SCHEMA: &str = "
+CREATE TABLE books (id INTEGER PRIMARY KEY, size INTEGER NOT NULL);
+CREATE TABLE heads (book INTEGER NOT NULL, chapter INTEGER NOT NULL, block INTEGER NOT NULL, title TEXT NOT NULL);
+CREATE INDEX heads_at ON heads(book, chapter, block);
+CREATE VIRTUAL TABLE blocks USING fts5(text, chapter UNINDEXED, block UNINDEXED, through UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2');
+CREATE TABLE verses (row INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, bible INTEGER NOT NULL, chapter INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL);
+CREATE INDEX verses_of ON verses(bible, chapter);
+CREATE INDEX verses_row ON verses(row);
+";
+
+/// A quotation of more verses than this counts for its first verses only, so that "Psalm 119:1-176" does not fill the list.
+const MOST_VERSES: u16 = 40;
+
+/// Books parsed at the same time while the index is built.
+const AT_ONCE: usize = 4;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub id: BookId,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub book: BookId,
+    pub place: Place,
+    pub head: String,
+    pub through: f32,
+    pub text: String,
+    pub marks: Vec<Range<usize>>,
+    /// The found words as bytes of the whole block, where `marks` are bytes of `text`.
+    pub found: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BookHits {
+    pub book: BookId,
+    pub count: usize,
+    pub hits: Vec<Hit>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cite {
+    pub passage: Passage,
+    pub hit: Hit,
+}
+
+pub struct TextIndex {
+    conn: Connection,
+}
+
+impl TextIndex {
+    pub fn open(file: &Path) -> rusqlite::Result<TextIndex> {
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let conn = Connection::open(file)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; BEGIN IMMEDIATE;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != VERSION {
+            conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS books; DROP TABLE IF EXISTS heads; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS verses; {SCHEMA} PRAGMA user_version = {VERSION};"
+            ))?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(TextIndex { conn })
+    }
+
+    pub fn sizes(&self) -> rusqlite::Result<FastMap<BookId, u64>> {
+        self.conn.prepare_cached("SELECT id, size FROM books")?.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?.collect()
+    }
+
+    pub fn add(&self, listed: &Listed, book: &Book) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.forget(listed.id)?;
+        let mut put = self.conn.prepare_cached("INSERT INTO blocks (rowid, text, chapter, block, through) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        let mut cite = self.conn.prepare_cached("INSERT INTO verses (row, start, end, bible, chapter, first, last) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+        let total = book.words().max(1);
+        let mut words = 0;
+        let mut row = listed.id << BOOK_BITS;
+        for (chapter, c) in book.chapters.iter().enumerate() {
+            for (block, b) in c.blocks.iter().enumerate() {
+                let through = words * 1000 / total;
+                words += count_words(&b.text);
+                if matches!(b.kind, Kind::Image | Kind::Break) || b.text.trim().is_empty() || is_contents_entry(b, (chapter, block)) {
+                    continue;
+                }
+                put.execute(params![row, b.text, chapter as i64, block as i64, through as i64])?;
+                for (at, passage) in reference::all(&b.text).filter(|(at, passage)| cites_verses(&b.text[at.start..], passage)) {
+                    let (first, last) = (passage.verses.iter().min(), passage.verses.iter().max());
+                    cite.execute(params![row, at.start as i64, at.end as i64, passage.book as i64, passage.chapter, first, last])?;
+                }
+                row += 1;
+            }
+        }
+        let mut head = self.conn.prepare_cached("INSERT INTO heads (book, chapter, block, title) VALUES (?1, ?2, ?3, ?4)")?;
+        for entry in &book.toc {
+            let block = heading_above(book, entry.chapter, entry.block);
+            head.execute(params![listed.id, entry.chapter as i64, block as i64, crate::reader::label(&crate::reader::numbered(&entry.title))])?;
+        }
+        self.conn.prepare_cached("INSERT INTO books (id, size) VALUES (?1, ?2)")?.execute(params![listed.id, listed.size as i64])?;
+        tx.commit()
+    }
+
+    pub fn forget(&self, id: BookId) -> rusqlite::Result<()> {
+        let rows = rows_of(id);
+        self.conn.prepare_cached("DELETE FROM blocks WHERE rowid >= ?1 AND rowid < ?2")?.execute([rows.start, rows.end])?;
+        self.conn.prepare_cached("DELETE FROM verses WHERE row >= ?1 AND row < ?2")?.execute([rows.start, rows.end])?;
+        self.conn.prepare_cached("DELETE FROM heads WHERE book = ?1")?.execute([id])?;
+        self.conn.prepare_cached("DELETE FROM books WHERE id = ?1")?.execute([id]).map(drop)
+    }
+
+    /// The books that answer the words, with the most answers first, and the best `per_book` answers in each.
+    pub fn search(&self, words: &str, per_book: usize) -> rusqlite::Result<Vec<BookHits>> {
+        let Some(asked) = expression(words) else { return Ok(Vec::new()) };
+        let mut best = self.conn.prepare_cached(&format!(
+            "SELECT id, count FROM (
+                SELECT id, row_number() OVER books AS n, count(*) OVER books AS count, min(score) OVER books AS top FROM (
+                    SELECT rowid AS id, bm25(blocks) AS score FROM blocks WHERE blocks MATCH ?1
+                ) WINDOW books AS (PARTITION BY id >> {BOOK_BITS} ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+            ) WHERE n <= ?2 ORDER BY count DESC, top, id >> {BOOK_BITS}, n"
+        ))?;
+        let rows: Vec<(i64, i64)> = best.query_map(params![asked, per_book as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut found: Vec<BookHits> = Vec::new();
+        for (row, count) in rows {
+            let hit = self.hit(&asked, row)?;
+            match found.last_mut() {
+                Some(last) if last.book == hit.book => last.hits.push(hit),
+                _ => found.push(BookHits { book: hit.book, count: count as usize, hits: vec![hit] }),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Each answer in one book, in the order of the book.
+    pub fn hits_in(&self, book: BookId, words: &str) -> rusqlite::Result<Vec<Hit>> {
+        let Some(asked) = expression(words) else { return Ok(Vec::new()) };
+        let rows = rows_of(book);
+        let mut find = self.conn.prepare_cached("SELECT rowid, chapter, block, through, highlight(blocks, 0, char(1), char(2)) FROM blocks WHERE blocks MATCH ?1 AND rowid >= ?2 AND rowid < ?3 ORDER BY rowid")?;
+        let found: Vec<(i64, i64, i64, i64, String)> = find.query_map(params![asked, rows.start, rows.end], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+        found.into_iter().map(|(row, chapter, block, through, marked)| self.marked_hit(row, chapter, block, through, &marked)).collect()
+    }
+
+    /// The places in the books that cite the passage, or any verse of its chapter when the passage has no verse.
+    pub fn citing(&self, passage: &Passage) -> rusqlite::Result<Vec<Cite>> {
+        let low = passage.verses.iter().min().copied().unwrap_or(0);
+        let high = passage.verses.iter().max().copied().unwrap_or(u16::MAX);
+        let mut find = self.conn.prepare_cached(
+            "SELECT v.row, v.start, v.end, v.first, v.last, b.chapter, b.block, b.through, b.text FROM verses v JOIN blocks b ON b.rowid = v.row
+             WHERE v.bible = ?1 AND v.chapter = ?2 AND v.last >= ?3 AND v.first <= ?4 ORDER BY v.row, v.start",
+        )?;
+        type Row = (i64, usize, usize, u16, u16, i64, i64, i64, String);
+        let rows: Vec<Row> = find
+            .query_map(params![passage.book as i64, passage.chapter, low, high], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut cites = Vec::with_capacity(rows.len());
+        for (row, start, end, first, last, chapter, block, through, text) in rows {
+            let book = row >> BOOK_BITS;
+            let place = Place { chapter: chapter as usize, block: block as usize, offset: start };
+            let quote = if quotes_alone(&text, start..end) { self.before(row)? } else { None };
+            let found: Vec<Range<usize>> = std::iter::once(start..end).collect();
+            let (text, marks) = match quote {
+                Some(quote) => clip(&quote, &[]),
+                None => clip(&text, &found),
+            };
+            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found };
+            cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses: (first..=last).collect() }, hit });
+        }
+        Ok(cites)
+    }
+
+    /// Each verse of a chapter that the books quote, with the number of books that quote it.
+    pub fn quoted(&self, bible: usize, chapter: u16) -> rusqlite::Result<Vec<(u16, usize)>> {
+        let mut books: std::collections::BTreeMap<u16, crate::hash::FastSet<BookId>> = std::collections::BTreeMap::new();
+        let mut find = self.conn.prepare_cached(&format!("SELECT DISTINCT row >> {BOOK_BITS}, first, last FROM verses WHERE bible = ?1 AND chapter = ?2"))?;
+        for row in find.query_map(params![bible as i64, chapter], |r| Ok((r.get::<_, BookId>(0)?, r.get::<_, u16>(1)?, r.get::<_, u16>(2)?)))? {
+            let (book, first, last) = row?;
+            for verse in first..=last.min(first.saturating_add(MOST_VERSES)) {
+                books.entry(verse).or_default().insert(book);
+            }
+        }
+        Ok(books.into_iter().map(|(verse, books)| (verse, books.len())).collect())
+    }
+
+    pub fn optimize(&self) -> rusqlite::Result<()> {
+        self.conn.execute("INSERT INTO blocks (blocks) VALUES ('optimize')", []).map(drop)
+    }
+
+    fn hit(&self, asked: &str, row: i64) -> rusqlite::Result<Hit> {
+        let (chapter, block, through, marked): (i64, i64, i64, String) = self
+            .conn
+            .prepare_cached("SELECT chapter, block, through, highlight(blocks, 0, char(1), char(2)) FROM blocks WHERE blocks MATCH ?1 AND rowid = ?2")?
+            .query_row(params![asked, row], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        self.marked_hit(row, chapter, block, through, &marked)
+    }
+
+    fn marked_hit(&self, row: i64, chapter: i64, block: i64, through: i64, marked: &str) -> rusqlite::Result<Hit> {
+        let (whole, found) = unmark(marked);
+        let book = row >> BOOK_BITS;
+        let place = Place { chapter: chapter as usize, block: block as usize, offset: found.first().map_or(0, |m| m.start) };
+        let (text, marks) = clip(&whole, &found);
+        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found })
+    }
+
+    fn head(&self, book: BookId, place: Place) -> rusqlite::Result<String> {
+        let title = self
+            .conn
+            .prepare_cached("SELECT title FROM heads WHERE book = ?1 AND (chapter < ?2 OR (chapter = ?2 AND block <= ?3)) ORDER BY chapter DESC, block DESC LIMIT 1")?
+            .query_row(params![book, place.chapter as i64, place.block as i64], |r| r.get(0))
+            .optional()?;
+        Ok(title.unwrap_or_default())
+    }
+
+    fn before(&self, row: i64) -> rusqlite::Result<Option<String>> {
+        if row & ((1 << BOOK_BITS) - 1) == 0 {
+            return Ok(None);
+        }
+        self.conn.prepare_cached("SELECT text FROM blocks WHERE rowid = ?1")?.query_row([row - 1], |r| r.get(0)).optional()
+    }
+}
+
+/// Brings the index level with the books of the library: it reads the new and changed books, and forgets the books that went.
+pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Progress)) -> rusqlite::Result<()> {
+    let known = index.sizes()?;
+    let listed: FastMap<BookId, u64> = books.iter().map(|b| (b.id, b.size)).collect();
+    let gone: Vec<BookId> = known.keys().filter(|id| !listed.contains_key(id)).copied().collect();
+    if !gone.is_empty() {
+        let tx = index.conn.unchecked_transaction()?;
+        for id in gone {
+            index.forget(id)?;
+        }
+        tx.commit()?;
+    }
+    let todo: Vec<&Listed> = books.iter().filter(|b| known.get(&b.id) != Some(&b.size)).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let mut progress = Progress { done: 0, total: todo.len() };
+    tell(progress);
+    for some in todo.chunks(AT_ONCE) {
+        let parsed = par_map(some, |listed| {
+            let file = listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+            Some((*listed, book::open(&file).unwrap_or_default()))
+        });
+        for (listed, book) in &parsed {
+            index.add(listed, book)?;
+        }
+        progress.done += some.len();
+        tell(progress);
+    }
+    if todo.len() >= 10 {
+        index.optimize()?;
+    }
+    Ok(())
+}
+
+/// Keeps the index of one library level with it on a thread of its own.
+pub struct Indexer {
+    ask: Sender<Vec<Listed>>,
+    sent: Vec<Listed>,
+}
+
+impl Indexer {
+    pub fn start(file: PathBuf, root: PathBuf, tell: impl Fn(Progress) + Send + 'static) -> Indexer {
+        let (ask, asked) = channel::<Vec<Listed>>();
+        std::thread::spawn(move || {
+            let Ok(index) = TextIndex::open(&file) else { return };
+            while let Ok(mut books) = asked.recv() {
+                while let Ok(newer) = asked.try_recv() {
+                    books = newer;
+                }
+                let _ = update(&index, &root, &books, &tell);
+            }
+        });
+        Indexer { ask, sent: Vec::new() }
+    }
+
+    pub fn keep(&mut self, books: Vec<Listed>) {
+        if books != self.sent {
+            let _ = self.ask.send(books.clone());
+            self.sent = books;
+        }
+    }
+}
+
+/// An entry of the book's own contents page is one link to a later place. A heading can be one link too, but back to the contents.
+fn is_contents_entry(block: &Block, at: (usize, usize)) -> bool {
+    match block.links.as_slice() {
+        [link] => link.range.len() >= block.text.trim().len() && link.to.is_some_and(|to| to > at),
+        _ => false,
+    }
+}
+
+/// A contents entry can point past the heading lines of its part. Those lines belong to the entry too.
+fn heading_above(book: &Book, chapter: usize, mut block: usize) -> usize {
+    let blocks = book.chapters.get(chapter).map_or(&[][..], |c| &c.blocks[..block.min(c.blocks.len())]);
+    while block > 0 && blocks.get(block - 1).is_some_and(|b| matches!(b.kind, Kind::Heading(_))) {
+        block -= 1;
+    }
+    block
+}
+
+fn rows_of(book: BookId) -> Range<i64> {
+    book << BOOK_BITS..(book + 1) << BOOK_BITS
+}
+
+/// A reference counts as a citation when it names a verse and starts like a name: "John 3:16" and "1 Cor. 13:4" do, "acts 2" does not.
+fn cites_verses(text: &str, passage: &Passage) -> bool {
+    !passage.verses.is_empty() && text.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit())
+}
+
+/// A block that holds little more than its reference follows the quotation it names.
+fn quotes_alone(text: &str, reference: Range<usize>) -> bool {
+    text.len() - reference.len() < 24
+}
+
+/// Turns the words into a query of the full-text index. Words must all be in one block. "Words in quotes" are a phrase,
+/// a word with `-` before it must not be there, `OR` gives a second choice, and `pray*` is a word that starts with "pray".
+fn expression(words: &str) -> Option<String> {
+    let mut groups: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
+    for word in split(words) {
+        if word == "OR" {
+            groups.push((Vec::new(), Vec::new()));
+            continue;
+        }
+        let (without, word) = match word.strip_prefix('-') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            _ => (false, word.as_str()),
+        };
+        let Some(phrase) = phrase(word) else { continue };
+        if let Some((with, not)) = groups.last_mut() {
+            if without { not.push(phrase) } else { with.push(phrase) }
+        }
+    }
+    let groups: Vec<String> = groups
+        .into_iter()
+        .filter(|(with, _)| !with.is_empty())
+        .map(|(with, not)| not.iter().fold(format!("({})", with.join(" AND ")), |group, word| format!("{group} NOT {word}")))
+        .collect();
+    (!groups.is_empty()).then(|| groups.iter().map(|group| format!("({group})")).collect::<Vec<_>>().join(" OR "))
+}
+
+fn phrase(word: &str) -> Option<String> {
+    let prefix = word.ends_with('*');
+    let inner = word.trim_end_matches('*').trim_matches('"');
+    inner.chars().any(char::is_alphanumeric).then(|| format!("\"{}\"{}", inner.replace('"', "\"\""), if prefix { "*" } else { "" }))
+}
+
+fn split(words: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in words.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.push(c);
+            }
+            c if c.is_whitespace() && !quoted => out.extend((!word.is_empty()).then(|| std::mem::take(&mut word))),
+            c => word.push(c),
+        }
+    }
+    out.extend((!word.is_empty()).then_some(word));
+    out
+}
+
+fn unmark(marked: &str) -> (String, Vec<Range<usize>>) {
+    let mut text = String::with_capacity(marked.len());
+    let mut marks = Vec::new();
+    let mut start = None;
+    for c in marked.chars() {
+        match c {
+            '\u{1}' => start = Some(text.len()),
+            '\u{2}' => marks.extend(start.take().map(|from| from..text.len())),
+            c => text.push(c),
+        }
+    }
+    (text, marks)
+}
+
+const BEFORE: usize = 80;
+const LENGTH: usize = 260;
+
+/// A part of the text around the first mark, at most about `LENGTH` bytes, cut at spaces. The marks move with it.
+fn clip(text: &str, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    let first = marks.first().map_or(0, |m| m.start);
+    let (mut from, mut to) = (0, text.len());
+    if text.len() > LENGTH {
+        from = floor(text, first.saturating_sub(BEFORE));
+        if from > 0 {
+            from += text[from..first].find(char::is_whitespace).map_or(0, |at| at + 1);
+        }
+        to = floor(text, (from + LENGTH).min(text.len()));
+        if to < text.len() {
+            let end = marks.first().map_or(from, |m| m.end);
+            to = text[..to].rfind(char::is_whitespace).filter(|&at| at >= end).unwrap_or(to);
+        }
+    }
+    let lead = if from > 0 { "…" } else { "" };
+    let tail = if to < text.len() { "…" } else { "" };
+    let clipped = format!("{lead}{}{tail}", text[from..to].replace('\n', " "));
+    let marks = marks.iter().filter(|m| m.start >= from && m.end <= to).map(|m| m.start - from + lead.len()..m.end - from + lead.len()).collect();
+    (clipped, marks)
+}
+
+fn floor(text: &str, mut at: usize) -> usize {
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{Block, Chapter, TocEntry};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ribbon-text-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn index(name: &str) -> TextIndex {
+        TextIndex::open(&scratch(name).join("search.db")).unwrap()
+    }
+
+    fn book(chapters: &[(&str, &[&str])]) -> Book {
+        let chapters: Vec<Chapter> = chapters
+            .iter()
+            .map(|(title, texts)| Chapter { title: title.to_string(), blocks: texts.iter().map(|text| Block { kind: Kind::Para, text: text.to_string(), ..Block::default() }).collect() })
+            .collect();
+        let toc = chapters.iter().enumerate().map(|(chapter, c)| TocEntry { title: c.title.clone(), chapter, block: 0, depth: 0 }).collect();
+        Book { chapters, toc, ..Book::default() }
+    }
+
+    fn listed(id: BookId) -> Listed {
+        Listed { id, path: format!("{id}.fb2"), size: 1 }
+    }
+
+    fn marked(hit: &Hit) -> Vec<&str> {
+        hit.marks.iter().map(|m| &hit.text[m.clone()]).collect()
+    }
+
+    #[test]
+    fn a_word_finds_its_other_forms_and_the_place_they_are_at() {
+        let index = index("forms");
+        let text = "A man who prays will see answers. Praying men are rare.";
+        index.add(&listed(1), &book(&[("Chapter 1: The Call", &["Nothing here."]), ("Chapter 2: Prayer", &["Still nothing.", text])])).unwrap();
+        let found = index.search("pray", 3).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].count, 1);
+        let hit = &found[0].hits[0];
+        assert_eq!(hit.place, Place { chapter: 1, block: 1, offset: text.find("prays").unwrap() });
+        assert_eq!(marked(hit), ["prays", "Praying"]);
+        assert_eq!(hit.found.iter().map(|m| &text[m.clone()]).collect::<Vec<_>>(), ["prays", "Praying"]);
+        assert_eq!(hit.head, "Chapter 2, Prayer");
+        assert!(hit.through > 0.0 && hit.through < 1.0);
+    }
+
+    #[test]
+    fn phrases_exclusions_and_second_choices() {
+        let index = index("phrases");
+        let blocks = ["Enter by the narrow gate.", "The gate is wide and the way is narrow.", "Love is patient.", "Mercy triumphs over judgment."];
+        index.add(&listed(1), &book(&[("One", &blocks)])).unwrap();
+        let blocks_of = |words: &str| -> Vec<usize> { index.hits_in(1, words).unwrap().iter().map(|hit| hit.place.block).collect() };
+        assert_eq!(blocks_of("narrow gate"), [0, 1]);
+        assert_eq!(blocks_of("\"narrow gate\""), [0]);
+        assert_eq!(blocks_of("gate -wide"), [0]);
+        assert_eq!(blocks_of("love OR mercy"), [2, 3]);
+        assert_eq!(blocks_of("pati*"), [2]);
+        assert_eq!(blocks_of("triumphs judgement"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn odd_words_never_break_the_query() {
+        let index = index("odd");
+        index.add(&listed(1), &book(&[("One", &["Don't fear: \"only believe\" (Mark 5:36)."])])).unwrap();
+        for words in ["", "\"", "*", "-", "OR", "OR OR", "-fear", "a\"b", "NEAR(fear", "fear AND", "(believe", "don't", "\"only believe", "- -"] {
+            assert!(index.search(words, 3).is_ok(), "{words:?}");
+        }
+        assert_eq!(index.search("don't", 3).unwrap().len(), 1);
+        assert_eq!(index.search("\"only believe", 3).unwrap().len(), 1);
+        assert!(index.search("-fear", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn books_with_more_answers_come_first_with_their_best_answers() {
+        let index = index("rank");
+        index.add(&listed(1), &book(&[("One", &["Faith comes by hearing.", "Nothing."])])).unwrap();
+        index.add(&listed(2), &book(&[("One", &["Faith.", "Faith and works.", "Faith, faith, faith.", "Works."])])).unwrap();
+        let found = index.search("faith", 2).unwrap();
+        assert_eq!(found.iter().map(|b| (b.book, b.count, b.hits.len())).collect::<Vec<_>>(), [(2, 3, 2), (1, 1, 1)]);
+        assert_eq!(index.hits_in(2, "faith").unwrap().iter().map(|hit| hit.place.block).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_contents_page_is_not_an_answer_but_a_heading_is() {
+        use crate::book::html::Link;
+        let index = index("contents");
+        let mut book = book(&[("Contents", &["Chapter 2: Seeing Visions"]), ("Chapter 2: Seeing Visions", &["Chapter 2: Seeing Visions", "Visions come at night."])]);
+        let link = |text: &str, to| vec![Link { range: 0..text.len(), href: "#".into(), to: Some(to) }];
+        book.chapters[0].blocks[0].links = link("Chapter 2: Seeing Visions", (1, 0));
+        book.chapters[1].blocks[0].links = link("Chapter 2: Seeing Visions", (0, 0));
+        index.add(&listed(1), &book).unwrap();
+        assert_eq!(index.hits_in(1, "visions").unwrap().iter().map(|hit| (hit.place.chapter, hit.place.block)).collect::<Vec<_>>(), [(1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn a_heading_belongs_to_the_part_it_opens() {
+        let index = index("heads");
+        let mut book = book(&[("Chapter 8: Christ", &["Loyal to the end."]), ("Chapter 9: The Father", &["Chapter 9", "The Father", "A loyal father."])]);
+        book.chapters[1].blocks[0].kind = Kind::Heading(2);
+        book.chapters[1].blocks[1].kind = Kind::Heading(3);
+        book.toc[1].block = 2;
+        index.add(&listed(1), &book).unwrap();
+        let heads: Vec<String> = index.hits_in(1, "loyal OR father").unwrap().into_iter().map(|hit| hit.head).collect();
+        assert_eq!(heads, ["Chapter 8, Christ", "Chapter 9, The Father", "Chapter 9, The Father"]);
+    }
+
+    #[test]
+    fn a_long_block_is_cut_around_its_first_answer() {
+        let index = index("clip");
+        let text = format!("{} The anointing makes the difference. {}", "word ".repeat(60), "after ".repeat(60));
+        index.add(&listed(1), &book(&[("One", &[&text])])).unwrap();
+        let hit = &index.search("anointing", 1).unwrap()[0].hits[0];
+        assert!(hit.text.starts_with("…word") && hit.text.ends_with("after…"), "{}", hit.text);
+        assert!(hit.text.len() < 300);
+        assert_eq!(marked(hit), ["anointing"]);
+        assert_eq!(&text[hit.place.offset..hit.place.offset + 9], "anointing");
+    }
+
+    #[test]
+    fn the_index_follows_books_that_come_change_and_go() {
+        const FB2: &str = "<FictionBook><description><title-info><book-title>T</book-title></title-info></description><body><section><p>WORDS</p></section></body></FictionBook>";
+        let root = scratch("follow");
+        let index = TextIndex::open(&root.join("search.db")).unwrap();
+        let write = |name: &str, words: &str| -> Listed {
+            std::fs::write(root.join(name), FB2.replace("WORDS", words)).unwrap();
+            Listed { id: name.len() as BookId, path: name.into(), size: std::fs::metadata(root.join(name)).unwrap().len() }
+        };
+        let (a, b) = (write("a.fb2", "The shepherd leads."), write("bb.fb2", "The shepherd feeds."));
+        let mut told = std::cell::RefCell::new(Vec::new());
+        update(&index, &root, &[a.clone(), b.clone()], &|p| told.borrow_mut().push(p)).unwrap();
+        assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2 }));
+        assert_eq!(index.search("shepherd", 1).unwrap().len(), 2);
+
+        let a = write("a.fb2", "The sheep follow the voice they know.");
+        update(&index, &root, &[a.clone(), b.clone()], &|_| {}).unwrap();
+        assert_eq!(index.search("shepherd", 1).unwrap().iter().map(|found| found.book).collect::<Vec<_>>(), [b.id]);
+        assert_eq!(index.search("sheep", 1).unwrap().iter().map(|found| found.book).collect::<Vec<_>>(), [a.id]);
+
+        update(&index, &root, &[a.clone()], &|_| {}).unwrap();
+        assert!(index.search("shepherd", 1).unwrap().is_empty());
+        assert_eq!(index.sizes().unwrap().len(), 1);
+        told.get_mut().clear();
+        update(&index, &root, &[a], &|p| told.borrow_mut().push(p)).unwrap();
+        assert!(told.get_mut().is_empty());
+    }
+
+    #[test]
+    fn a_verse_is_cited_with_the_quotation_before_it() {
+        let index = index("verses");
+        let quotation = "Verily, verily, I say unto you, He that believeth on me, the works that I do shall he do also.";
+        let blocks = [quotation, "John 14:12", "As Jesus said in John 14:13, ask in my name.", "acts 2:4 is not a citation, nor is Acts 2 alone."];
+        index.add(&listed(7), &book(&[("Chapter 3: Greater Works", &blocks)])).unwrap();
+        let john = reference::find("John 14").unwrap();
+        let cites = index.citing(&john).unwrap();
+        assert_eq!(cites.iter().map(|c| (c.passage.label(), c.hit.place.block, c.hit.text.as_str())).collect::<Vec<_>>(), [
+            ("John 14:12".to_string(), 1, quotation),
+            ("John 14:13".to_string(), 2, blocks[2]),
+        ]);
+        assert_eq!(marked(&cites[1].hit), ["John 14:13"]);
+        assert_eq!(cites[0].hit.head, "Chapter 3, Greater Works");
+        assert_eq!(index.citing(&reference::find("John 14:13").unwrap()).unwrap().len(), 1);
+        assert!(index.citing(&reference::find("Acts 2").unwrap()).unwrap().is_empty());
+        index.add(&listed(8), &book(&[("One", &["See John 14:12-14."])])).unwrap();
+        assert_eq!(index.quoted(john.book, 14).unwrap(), [(12, 2), (13, 2), (14, 1)]);
+    }
+}

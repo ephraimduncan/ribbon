@@ -129,6 +129,8 @@ pub struct Bible {
     pub browsed: usize,
     pub picked: Option<Picked>,
     pub marks: BTreeMap<(usize, u16, u16), Pen>,
+    /// Each verse of the open chapter that the books of the library quote, with the number of books.
+    pub quoted: Vec<(u16, usize)>,
     text: Option<Text>,
 }
 
@@ -151,6 +153,7 @@ impl Bible {
             browsed: 0,
             picked: None,
             marks: marks.into_iter().filter_map(|(code, chapter, verse, tint, stroke)| Some(((book(&code)?, chapter, verse), (*Tint::ALL.get(tint)?, *Stroke::ALL.get(stroke)?)))).collect(),
+            quoted: Vec::new(),
             text: None,
         }
     }

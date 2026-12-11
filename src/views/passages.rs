@@ -1,0 +1,161 @@
+use super::{cover, plural};
+use crate::library::db::{BookId, BookRow};
+use crate::library::text::{Hit, Progress};
+use crate::state::App;
+use crate::text_search::{self, Found, TextSearch};
+use crate::theme::{Palette, RADIUS_CONTROL, face, italic, tabular, tracked};
+use crate::ui;
+use rune::{El, PopupMenu, ScrollSpec, Span, TextHighlight, Tx, col, el, rich, row, text};
+
+const EXAMPLES: [(&str, &str, &str); 7] = [
+    ("loyalty father", "loyalty father", "all of the words in one paragraph"),
+    ("“touch not mine anointed”", "\"touch not mine anointed\"", "these words in this order"),
+    ("anoint*", "anoint*", "words that start with anoint"),
+    ("faith -works", "faith -works", "faith, but not works"),
+    ("prayer OR fasting", "prayer OR fasting", "one word or the other"),
+    ("John 14:12", "John 14:12", "the books that quote this verse"),
+    ("Psalm 23", "Psalm 23", "the books that quote this chapter"),
+];
+
+const BEST: usize = 3;
+
+pub(super) fn page(s: &App, p: &Palette) -> El {
+    let Some(t) = &s.text else {
+        return super::library::main("text", 28.0).child(words("Ribbon reads the text of the books when the library opens.", p));
+    };
+    let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of);
+    let toolbar = row().key("toolbar").h(32.0).center_y().gap(12.0).window_drag().child(field).child(shelf_choice(t, p));
+    let body = match &t.found {
+        _ if t.words.text.trim().is_empty() => welcome(s, t, p),
+        None => el(),
+        Some(found) => results(s, t, found, p),
+    };
+    super::library::main("text", 28.0).child(toolbar).child(col().key("text-results").w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
+}
+
+fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
+    let books = s.data.books.len();
+    let lead = "Ribbon finds each paragraph that has all of your words, in their other forms too: pray also finds prayed and praying. Select a place to open the book there.";
+    let italics = ["pray ", "prayed", "praying"].iter().filter_map(|w| lead.find(w).map(|at| Span::new(at, at + w.trim().len()).italic())).collect();
+    let examples = col().pt(20.0).children(EXAMPLES.iter().map(|&(shown, ask, what)| {
+        ui::pressable(row().key(format!("example-{ask}")).role("button").label(format!("{shown}: {what}")).h(40.0).px(10.0).ml(-10.0).mr(-10.0).gap(12.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
+            .child(text(shown).font(face(15.0, 400.0, 20.0)).color(p.ink))
+            .child(ui::leader(p))
+            .child(text(what).font(italic(13.0, 16.0)).color(p.label))
+            .on_press(move |s: &mut App| text_search::set_words(s, ask)))
+    }));
+    let words_read: u64 = s.data.books.iter().filter_map(|b| b.words).sum();
+    let state = match t.reading() {
+        Progress { done, total } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
+        _ => format!("Ribbon has read all {}, {:.1} million words.", plural(books, "book", "books"), words_read as f64 / 1e6),
+    };
+    col().key("text-welcome").max_w(620.0).pt(36.0).gap(12.0)
+        .child(text(format!("Search the words of all {}.", plural(books, "book", "books"))).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
+        .child(rich(lead, italics).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap())
+        .child(examples)
+        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
+}
+
+fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
+    let shelved = |book: BookId| s.book(book).filter(|row| t.shelf.as_deref().is_none_or(|shelf| row.shelf() == shelf));
+    let (head, groups): (El, Vec<El>) = match found {
+        Found::Places(books) => {
+            let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
+            let places: usize = books.iter().map(|(_, b)| b.count).sum();
+            if books.is_empty() {
+                return nothing("No paragraph has all of these words.", "Try fewer words. Put words in quotation marks only when they must be in that order.", p);
+            }
+            let head = text(format!("{} in {}", plural(places, "place", "places"), plural(books.len(), "book", "books")));
+            let groups = books.iter().map(|(row, b)| {
+                let hits: Vec<(&Hit, Option<String>)> = match t.all.get(&b.book) {
+                    Some(all) => all.iter().map(|h| (h, None)).collect(),
+                    None => b.hits.iter().map(|h| (h, None)).collect(),
+                };
+                group(s, t, row, hits, (b.count, "place", "places"), p)
+            });
+            (head, groups.collect())
+        }
+        Found::Quotes(passage, books) => {
+            let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
+            let label = passage.label();
+            if books.is_empty() {
+                return nothing(&format!("No book quotes {label}."), "Ribbon looks for a reference with a chapter and a verse, such as John 14:12, in the text of each book.", p);
+            }
+            let quotes: usize = books.iter().map(|(_, b)| b.cites.len()).sum();
+            let line = format!("{label} is quoted {} in {}", plural(quotes, "time", "times"), plural(books.len(), "book", "books"));
+            let head = rich(line, vec![Span::new(0, label.len()).color(p.ink)]);
+            let groups = books.iter().map(|(row, b)| {
+                let shown = if t.open.contains(&b.book) { b.cites.len() } else { BEST };
+                let hits = b.cites.iter().take(shown).map(|c| (&c.hit, Some(c.passage.label()))).collect();
+                group(s, t, row, hits, (b.cites.len(), "quote", "quotes"), p)
+            });
+            (head, groups.collect())
+        }
+    };
+    let head = row().key("text-count").h(40.0).pb(20.0).center_y().child(head.font(tabular(face(13.0, 400.0, 20.0))).color(p.label));
+    col().w_full().pb(56.0).child(head).children(groups)
+}
+
+fn group(s: &App, t: &TextSearch, book: &BookRow, hits: Vec<(&Hit, Option<String>)>, (count, one, many): (usize, &str, &str), p: &Palette) -> El {
+    let about = row().w(296.0).gap(16.0)
+        .child(cover(s, book, 56.0, 84.0, false))
+        .child(col().max_w(224.0).gap(2.0).pt(2.0)
+            .child(text(&book.title).font(face(15.0, 500.0, 20.0)).color(p.ink).max_w(224.0).truncate())
+            .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label).max_w(224.0).truncate())
+            .child(text(plural(count, one, many)).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
+    let id = book.id;
+    let open = t.open.contains(&id);
+    let more = (count > BEST).then(|| {
+        let title = if open { format!("The first {BEST}") } else { format!("All {}, in order", plural(count, one, many)) };
+        ui::pressable(row().key(format!("text-more-{id}")).role("button").label(&title).h(28.0).px(10.0).ml(-10.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(ui::label(title, p)))
+            .on_press(move |s: &mut App| text_search::open_book(s, id))
+    });
+    let passages = col().w(600.0).gap(16.0).children(hits.into_iter().map(|(hit, cite)| passage(hit, cite, p))).children(more);
+    row().key(format!("text-{id}")).gap(40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(passages)
+}
+
+fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
+    let bands = hit.marks.iter().map(|m| TextHighlight::new(m.clone(), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
+    let words = rich(&hit.text, Vec::new()).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().text_highlights(bands);
+    let mut meta: Vec<String> = cite.iter().cloned().collect();
+    meta.extend([hit.head.clone(), format!("{:.0}%", hit.through * 100.0)].into_iter().filter(|part| !part.is_empty()));
+    let line = meta.join(" · ");
+    let italic_cite = cite.map(|c| Span::new(0, c.len()).italic()).into_iter().collect();
+    let label = format!("{} ({line})", hit.text);
+    let hit = hit.clone();
+    ui::pressable(col().key(format!("text-place-{}-{}-{}", hit.book, hit.place.chapter, hit.place.block)).role("link").label(label).gap(8.0).px(10.0).py(8.0).ml(-10.0).mr(-10.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+        .child(words)
+        .child(rich(line, italic_cite).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| text_search::open_place(s, &hit, tx)))
+}
+
+fn nothing(title: &str, more: &str, p: &Palette) -> El {
+    col().key("text-nothing").max_w(560.0).pt(8.0).gap(8.0)
+        .child(text(title).font(face(20.0, 400.0, 28.0)).color(p.ink))
+        .child(words(more, p))
+}
+
+fn words(s: &str, p: &Palette) -> El {
+    text(s).font(face(15.0, 400.0, 24.0)).color(p.label).w_full().wrap()
+}
+
+const NO_SHELF: &str = "Not on a shelf";
+
+fn shelf_choice(t: &TextSearch, p: &Palette) -> El {
+    let name = match t.shelf.as_deref() {
+        None => "All books",
+        Some("") => NO_SHELF,
+        Some(shelf) => shelf,
+    };
+    ui::word("text-shelf", name, false, p).gap(6.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        let Some(t) = &s.text else { return };
+        let shelves = s.data.shelves.iter().map(|shelf| (format!("shelf:{shelf}"), shelf.clone()));
+        let options: Vec<(String, String)> = [("all".into(), "All books".into()), ("shelf:".into(), NO_SHELF.into())].into_iter().chain(shelves).collect();
+        let chosen = t.shelf.as_ref().map_or("all".into(), |shelf| format!("shelf:{shelf}"));
+        tx.popup_menu(PopupMenu::picker(options, &chosen), "text-shelf", |s: &mut App, picked, _| {
+            if let (Some(t), Some(picked)) = (&mut s.text, picked) {
+                t.shelf = picked.strip_prefix("shelf:").map(str::to_string);
+            }
+        });
+    })
+}

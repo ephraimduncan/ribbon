@@ -38,6 +38,24 @@ The search field accepts words and `field:value` terms.
 
 **Save search** keeps the query in the sidebar.
 
+## Search the text
+
+**Search the text** in the sidebar finds words in the text of all of the books. Ribbon shows each paragraph that has all of the words. It also finds other forms of a word: `pray` also finds `prayed` and `praying`. A gray band marks the words that Ribbon found.
+
+| Words | Result |
+| --- | --- |
+| `loyalty father` | Each paragraph that has the two words |
+| `"touch not mine anointed"` | The words in this sequence |
+| `anoint*` | Words that start with `anoint` |
+| `faith -works` | Paragraphs with `faith` that do not have `works` |
+| `prayer OR fasting` | Paragraphs with one of the two words |
+| `John 14:12`, `Psalm 23` | The places where a book quotes the verse or the chapter |
+
+The books with the most places come first, with the three best places of each book. **All 15 places, in order** shows each place of that book. The menu beside the field keeps the search on one shelf. Select a place to open the book there. The search panel of the reader then shows the other places in that book.
+
+A place that quotes a verse also opens the Bible at that verse. At the end of the chapter, the Bible shows each verse of the chapter that your books quote, with the number of books. Select a verse to see the places that quote it.
+
+Ribbon reads the text of each book one time and keeps an index in its cache folder, not in the library. When you add or change a book, Ribbon reads that book again. While Ribbon reads, the sidebar shows the number of books that it read.
 ## Keys in the reader
 
 | Key | Action |
@@ -123,6 +141,15 @@ cargo run -- --survey ~/Books/Ribbon --dump "Moby"
 ```
 
 The first command prints one line of counts for each book: the headings, the quotations, the pictures and the joined words. The second command also prints each block of the books that have `Moby` in their file names.
+
+To see what the search of the text finds in a library, use a debug build:
+
+```sh
+cargo run -- --search ~/Books/Ribbon --for "loyalty father"
+cargo run -- --search ~/Books/Ribbon --for "John 14:12"
+```
+
+The command reads the library and does not change it. It makes the index in the temporary folder, or in the file that `RIBBON_INDEX` names. Then it prints the books that have all of the words, with the best three places in each book. For a Bible reference, it also prints the places that quote the verse. Add `--book ID` to print each place in one book.
 
 ## Logo
 

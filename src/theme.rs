@@ -16,6 +16,8 @@ pub struct Palette {
     pub panel: Color,
     pub track: Color,
     pub segment: Color,
+    /// The grey band behind the words that a search found.
+    pub band: Color,
     pub dark: bool,
 }
 
@@ -60,17 +62,18 @@ impl Palette {
             panel: oklch(1.0, 0.0, 0.0),
             track: oklch(0.962, 0.003, 80.0),
             segment: oklch(1.0, 0.0, 0.0),
+            band: oklch(0.915, 0.012, 80.0),
             dark: false,
         }
     }
 
     pub fn paper() -> Palette {
         let ink = rgb(0x2B2620);
-        Palette { wall: rgb(0xF3EDE0), ink, label: rgb(0x6B6257), plinth: rgb(0xE9E2D3), hairline: rgb(0xDDD5C4), leader: rgb(0xC4BBA8), panel: rgb(0xFBF7EE), track: rgb(0xE9E2D3), segment: rgb(0xFBF7EE), dark: false }
+        Palette { wall: rgb(0xF3EDE0), ink, label: rgb(0x6B6257), plinth: rgb(0xE9E2D3), hairline: rgb(0xDDD5C4), leader: rgb(0xC4BBA8), panel: rgb(0xFBF7EE), track: rgb(0xE9E2D3), segment: rgb(0xFBF7EE), band: rgb(0xDDD5C4), dark: false }
     }
 
     pub fn dusk() -> Palette {
-        Palette { wall: rgb(0x2A2D33), ink: rgb(0xD5D7DB), label: rgb(0x9DA1A8), plinth: rgb(0x363A41), hairline: rgb(0x3D4149), leader: rgb(0x555A63), panel: rgb(0x22252A), track: rgb(0x1C1E22), segment: rgb(0x42464E), dark: true }
+        Palette { wall: rgb(0x2A2D33), ink: rgb(0xD5D7DB), label: rgb(0x9DA1A8), plinth: rgb(0x363A41), hairline: rgb(0x3D4149), leader: rgb(0x555A63), panel: rgb(0x22252A), track: rgb(0x1C1E22), segment: rgb(0x42464E), band: rgb(0x474B54), dark: true }
     }
 
     pub fn night() -> Palette {
@@ -84,6 +87,7 @@ impl Palette {
             panel: rgb(0x0F0F0F),
             track: rgb(0x161616),
             segment: rgb(0x333333),
+            band: rgb(0x383838),
             dark: true,
         }
     }

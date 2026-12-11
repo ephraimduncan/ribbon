@@ -12,6 +12,7 @@ pub fn view(s: &App) -> El {
     let p = Palette::day();
     let content = match (&s.nav, s.data.books.is_empty()) {
         (Nav::Highlights, _) => highlights(s, &p),
+        (Nav::Text, _) => super::passages::page(s, &p),
         (Nav::Stats, _) => super::stats::page(s, &p),
         (_, true) => empty(s, &p),
         (_, false) if s.table => table(s, &p),
@@ -34,7 +35,8 @@ fn sidebar(s: &App, p: &Palette) -> El {
         Backup::Failed(why) => (4, 0, why.clone()),
     };
     let root_path = s.lib.as_ref().map(|l| l.root.as_path());
-    memo("sidebar", (s.data_rev, &s.nav, &s.folded, &backup_key, root_path), || {
+    let reading = s.text.as_ref().map(|t| t.reading()).filter(|r| r.done < r.total).map(|r| (r.done, r.total));
+    memo("sidebar", (s.data_rev, &s.nav, &s.folded, &backup_key, root_path, reading), || {
         let entry = |key: String, name: &str, nav: Nav| {
             let count = match nav {
                 Nav::Stats => super::stats::hours_from_seconds(s.index.total_read_seconds),
@@ -49,6 +51,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .child(entry("nav-want".into(), "Want to read", Nav::Want))
             .child(entry("nav-finished".into(), "Finished", Nav::Finished))
             .child(entry("nav-highlights".into(), "Highlights", Nav::Highlights))
+            .child(text_entry(s, reading, p))
             .child(entry("nav-stats".into(), "Statistics", Nav::Stats));
         let section = |title: &'static str, count: usize, build_rows: &dyn Fn() -> Vec<El>| {
             let folded = s.folded.contains(title);
@@ -132,6 +135,14 @@ fn sidebar(s: &App, p: &Palette) -> El {
                 }
             });
         })
+    })
+}
+
+fn text_entry(s: &App, reading: Option<(usize, usize)>, p: &Palette) -> El {
+    let count = reading.map_or(String::new(), |(done, total)| format!("{done} of {total}"));
+    ui::nav_row("nav-text".into(), "Search the text", count, s.nav == Nav::Text, p).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        s.go(Nav::Text);
+        tx.focus("text-input", false);
     })
 }
 

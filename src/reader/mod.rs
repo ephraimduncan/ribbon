@@ -14,6 +14,7 @@ use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
 
@@ -135,6 +136,13 @@ pub struct Found {
     pub place: Place,
     pub label: String,
     pub snippet: String,
+    pub marks: Vec<Range<usize>>,
+}
+
+/// The words that a search of the library found in the block where the book opened.
+pub struct Sought {
+    pub place: Place,
+    pub words: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +186,7 @@ pub struct Reader {
     pub undo: Vec<i64>,
     pub find: TextEdit,
     pub found: Vec<Found>,
+    pub sought: Option<Sought>,
     pub auto: bool,
     pub swipe: f32,
     pub window: Cell<(f32, f32)>,
@@ -297,14 +306,7 @@ impl Reader {
         }
         let toc_parsed: Vec<(Option<u32>, String)> = book.toc.iter().map(|entry| numbered(&entry.title)).collect();
         let toc_has_numbers = toc_parsed.iter().any(|(n, _)| n.is_some());
-        let toc_labels: Vec<String> = toc_parsed
-            .iter()
-            .map(|(n, rest)| match n {
-                Some(n) if rest.is_empty() => format!("Chapter {n}"),
-                Some(n) => format!("Chapter {n}, {rest}"),
-                None => rest.clone(),
-            })
-            .collect();
+        let toc_labels: Vec<String> = toc_parsed.iter().map(label).collect();
         let toc_sorted = book.toc.windows(2).all(|w| (w[0].chapter, w[0].block) <= (w[1].chapter, w[1].block));
         let pen = lib.db.setting("pen").and_then(|pen| {
             let (tint, stroke) = pen.split_once(',')?;
@@ -337,6 +339,7 @@ impl Reader {
             zen: false,
             undo: Vec::new(),
             find: TextEdit::new(""),
+            sought: None,
             found: Vec::new(),
             auto: false,
             swipe: 0.0,
@@ -830,7 +833,9 @@ impl Reader {
                         slice.to_string()
                     };
                     let place = Place { chapter, block, offset };
-                    found.push(Found { place, label: self.label_at(place), snippet });
+                    let at = offset - from;
+                    let marks = (at + nlen <= snippet.len() && snippet.is_char_boundary(at) && snippet.is_char_boundary(at + nlen)).then_some(at..at + nlen).into_iter().collect();
+                    found.push(Found { place, label: self.label_at(place), snippet, marks });
                     found.len() >= 300
                 };
                 if ascii && !has_special_ascii_lower(hay, has_i, has_k) {
@@ -950,6 +955,14 @@ fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), ha
 pub fn parse_key(key: &str) -> Option<(usize, usize)> {
     let (chapter, block) = key.rsplit_once('b')?.1.split_once('-')?;
     Some((chapter.parse().ok()?, block.parse().ok()?))
+}
+
+pub fn label((number, name): &(Option<u32>, String)) -> String {
+    match number {
+        Some(n) if name.is_empty() => format!("Chapter {n}"),
+        Some(n) => format!("Chapter {n}, {name}"),
+        None => name.clone(),
+    }
 }
 
 pub fn numbered(title: &str) -> (Option<u32>, String) {
