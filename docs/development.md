@@ -1,14 +1,14 @@
 # Development
 
-## Check the screens against the design
+## Tools of a debug build
 
-A debug build draws each screen without a window. `design/boards.json` holds the ten boards of the design file as Paper gives them: the rectangle, the text and the computed styles of each node.
+A debug build draws a screen without a window. This command writes a picture and an element tree of one scene:
 
 ```sh
-scripts/check_screens.sh
+cargo run -- --scene covers --size 1440x900 --snap covers.png --tree covers.json
 ```
 
-The script puts a PNG and an element tree for each scene in `target/screens`. Then `scripts/check_board.py` compares each tree with its board.
+The scenes are `first-run`, `empty`, `covers`, `table`, `highlights`, `reader`, `book`, `reader-scroll`, `reader-night`, `reader-bible`, `text`, `fetch`, `stats`, `book-stats` and `states`.
 
 To open your own file in a scene:
 
