@@ -45,4 +45,4 @@ The command reads the library and does not change it. It makes the index in the 
 - `assets/fonts`: Literata, Newsreader and Inter, with their SIL Open Font License texts.
 - `assets/bibles`: the text of each version of the Bible, as gzip of JSON. The World English Bible comes from bible.helloao.org. The other versions come from FlowCast, and most of them have a copyright.
 - `fixtures/moby-dick.html`: the first chapters of Moby-Dick from the Standard Ebooks edition (CC0).
-- `fixtures/covers`: cover thumbnails from Standard Ebooks (CC0).
+- `fixtures/covers`: the cover or the title page of the first edition of each book. `fixtures/covers/README.md` gives the source of each picture.
