@@ -42,6 +42,7 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 
 | Key | Action |
 | --- | --- |
+| Down, Up | Scroll one line down or up, or turn one page in paged layouts. Manual scrolling pauses auto-scroll. |
 | Right, Page Down, Space | Next page |
 | Left, Page Up, Shift-Space | Previous page |
 | Space (auto-scroll layout) | Start or stop the scroll |
