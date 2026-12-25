@@ -2,7 +2,7 @@ use super::db::{BookId, Place};
 use super::par_map;
 use crate::bible::books::Passage;
 use crate::bible::reference;
-use crate::book::{self, Block, Book, Kind, count_words};
+use crate::book::{self, Block, Book, Kind};
 use crate::hash::FastMap;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Range;
@@ -106,7 +106,7 @@ impl TextIndex {
         for (chapter, c) in book.chapters.iter().enumerate() {
             for (block, b) in c.blocks.iter().enumerate() {
                 let through = words * 1000 / total;
-                words += count_words(&b.text);
+                words += b.words();
                 if matches!(b.kind, Kind::Image | Kind::Break) || b.text.trim().is_empty() || is_contents_entry(b, (chapter, block)) {
                     continue;
                 }

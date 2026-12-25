@@ -3,7 +3,7 @@ pub mod lines;
 pub mod view;
 
 use crate::bible::{self, Bible};
-use crate::book::{Book, Kind, count_words, html::{find_ascii_ci, find_byte, find_byte2}, roman};
+use crate::book::{Book, Kind, html::{find_ascii_ci, find_byte, find_byte2}, roman};
 use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
@@ -345,7 +345,7 @@ impl Reader {
             for b in &chapter.blocks {
                 c_bytes += b.text.len();
                 b_bytes.push(c_bytes);
-                b_words.push(count_words(&b.text));
+                b_words.push(b.words());
             }
             b_words.push(0);
             for i in (0..chapter.blocks.len()).rev() {
