@@ -565,7 +565,30 @@ impl App {
         self.data_rev += 1;
         self.rebuild_index();
         self.selected.retain(|id| self.index.book_pos.contains_key(id));
+        self.leave_what_is_gone();
         self.keep_text_index();
+    }
+
+    /// A page or a filter with no row in the sidebar would hide books with no sign of it.
+    fn leave_what_is_gone(&mut self) {
+        let shelves = &self.data.shelves;
+        let gone = |shelf: &String| if shelf.is_empty() { shelves.is_empty() } else { !shelves.contains(shelf) };
+        if self.shelf.as_ref().is_some_and(gone) {
+            self.shelf = None;
+        }
+        if let Some(text) = &mut self.text
+            && text.shelf.as_ref().is_some_and(gone)
+        {
+            text.shelf = None;
+        }
+        let left = match &self.nav {
+            Nav::Shelf(shelf) => gone(shelf),
+            Nav::Series(_) => self.nav_count(&self.nav) == 0,
+            _ => false,
+        };
+        if left {
+            self.go(Nav::All);
+        }
     }
 
     pub fn keep_text_index(&mut self) {
@@ -1353,6 +1376,44 @@ mod tests {
             let (at, i) = hero.unwrap();
             assert_eq!((app.data.books[i].title.as_str(), shown[at]), ("Zorba", i));
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_page_or_a_filter_goes_with_its_shelf_or_series() {
+        let home = scratch("gone");
+        let mut app = app(&home);
+        app.create_library();
+        let folder = |name: &str| app.location.join(name);
+        let (sea, moor) = (folder("Sea"), folder("Moor"));
+        let whales = |series: &str| book::Meta { title: "A".into(), series: series.into(), ..book::Meta::default() };
+        let id = add(&app, "a.fb2", whales("Whalse"), 1);
+        for (shelf, last) in [("Sea", false), ("Moor", true)] {
+            std::fs::create_dir_all(&sea).unwrap();
+            std::fs::create_dir_all(&moor).unwrap();
+            app.refresh();
+            app.go(Nav::Shelf(shelf.into()));
+            app.narrow(Some(shelf.into()));
+            app.refresh();
+            assert!(app.nav == Nav::Shelf(shelf.into()) && app.shelf.as_deref() == Some(shelf));
+            std::fs::remove_dir(app.location.join(shelf)).unwrap();
+            app.refresh();
+            assert!(app.nav == Nav::All && app.shelf.is_none());
+            app.go(Nav::Shelf(String::new()));
+            app.narrow(Some(String::new()));
+            if last {
+                std::fs::remove_dir(&sea).unwrap();
+            }
+            app.refresh();
+            assert_eq!((app.nav == Nav::All, app.shelf.is_none()), (last, last), "the row of the loose books goes with the last shelf");
+        }
+
+        app.go(Nav::Series("Whalse".into()));
+        app.refresh();
+        assert!(app.nav == Nav::Series("Whalse".into()));
+        app.lib.as_ref().unwrap().db.set_meta(id, &whales("Whales")).unwrap();
+        app.refresh();
+        assert!(app.nav == Nav::All);
         let _ = std::fs::remove_dir_all(&home);
     }
 
