@@ -17,6 +17,15 @@ pub enum Found {
     Quotes(Passage, Vec<BookCites>),
 }
 
+impl Found {
+    pub fn books(&self) -> Vec<BookId> {
+        match self {
+            Found::Places(books) => books.iter().map(|b| b.book).collect(),
+            Found::Quotes(_, books) => books.iter().map(|b| b.book).collect(),
+        }
+    }
+}
+
 pub struct BookCites {
     pub book: BookId,
     pub cites: Vec<Cite>,
@@ -134,13 +143,22 @@ pub fn poll(s: &mut App) -> bool {
             changed = true;
         }
     }
+    let mut answered = false;
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
             t.found = found;
-            changed = true;
+            answered = true;
         }
     }
-    changed
+    if answered {
+        // The index can have other text now, so each open book gets its list again.
+        t.all.clear();
+        let books = t.found.as_ref().map_or(Vec::new(), Found::books);
+        for book in std::mem::take(&mut t.open).into_iter().filter(|book| books.contains(book)) {
+            open_book(s, book);
+        }
+    }
+    changed || answered
 }
 
 pub fn words_of(s: &mut App) -> &mut TextEdit {
@@ -243,6 +261,49 @@ mod tests {
         progress.lock().unwrap().runs = 1;
         assert!(poll(&mut app));
         assert_eq!(app.reader.as_ref().unwrap().bible.quoted, [(16, 1)]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_open_list_follows_the_index() {
+        let home = std::env::temp_dir().join(format!("ribbon-open-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let file = home.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let put = |text: &str| {
+            let block = Block { text: text.into(), ..Block::default() };
+            let book = Book { chapters: vec![Chapter { title: "One".into(), blocks: vec![block; 5] }], ..Book::default() };
+            index.add(&Listed { id: 1, path: "a.fb2".into(), size: 1 }, &book).unwrap();
+        };
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let mut app = App::blank(home.clone());
+        app.text = Some(TextSearch::start(&file, progress.clone(), None));
+        set_words(&mut app, "faith");
+        let end_of_run = |app: &mut App| {
+            app.text.as_mut().unwrap().found = None;
+            progress.lock().unwrap().runs += 1;
+            let start = std::time::Instant::now();
+            while app.text.as_ref().unwrap().found.is_none() {
+                assert!(start.elapsed().as_secs() < 10);
+                poll(app);
+                std::thread::yield_now();
+            }
+        };
+        let list = |app: &App| app.text.as_ref().unwrap().all.get(&1).map(|hits| hits.iter().map(|hit| hit.text.clone()).collect::<Vec<_>>());
+
+        put("Old faith.");
+        end_of_run(&mut app);
+        open_book(&mut app, 1);
+        assert_eq!(list(&app).unwrap(), ["Old faith."; 5]);
+        put("New faith.");
+        end_of_run(&mut app);
+        assert_eq!(list(&app).unwrap(), ["New faith."; 5]);
+
+        index.forget(1).unwrap();
+        end_of_run(&mut app);
+        put("Other faith.");
+        end_of_run(&mut app);
+        assert!(list(&app).is_none() && app.text.as_ref().unwrap().open.is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
