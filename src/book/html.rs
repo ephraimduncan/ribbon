@@ -1449,7 +1449,8 @@ struct Builder<'a, 's> {
 #[derive(Default)]
 struct List {
     number: u32,
-    items: Vec<usize>,
+    /// The first block of each item, and the length of the marker that it got.
+    items: Vec<(usize, usize)>,
 }
 
 #[inline]
@@ -2281,7 +2282,7 @@ impl<'a, 's> Builder<'a, 's> {
         if std::mem::take(&mut self.item)
             && let Some(list) = self.lists.last_mut()
         {
-            list.items.push(self.out.blocks.len());
+            list.items.push((self.out.blocks.len(), marked));
         }
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
         let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
@@ -2289,14 +2290,14 @@ impl<'a, 's> Builder<'a, 's> {
         self.place(Block { kind, text, marks, struck, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
     }
 
-    fn keep_own_markers(&mut self, items: &[usize]) {
-        let own = |block: &Block| own_marker(&block.text[block.marker..]);
-        if items.is_empty() || !items.iter().all(|&item| own(&self.out.blocks[item]).is_some()) {
+    fn keep_own_markers(&mut self, items: &[(usize, usize)]) {
+        let own = |block: &Block, cut: usize| own_marker(&block.text[cut..]);
+        if items.is_empty() || !items.iter().all(|&(item, cut)| own(&self.out.blocks[item], cut).is_some()) {
             return;
         }
-        for &item in items {
+        for &(item, cut) in items {
             let block = &mut self.out.blocks[item];
-            let (cut, kept) = (block.marker, own(block).unwrap_or(0));
+            let kept = own(block, cut).unwrap_or(0);
             block.text.drain(..cut);
             block.marker = kept;
             let back = |range: &mut Range<usize>| *range = range.start.saturating_sub(cut)..range.end.saturating_sub(cut);
@@ -2807,6 +2808,8 @@ mod tests {
         let own = blocks("<ol style='list-style: none'><li>i. <s>One</s></li><li>ii. Two</li></ol>").blocks;
         assert_eq!(own.iter().map(|b| (b.text.as_str(), b.marker)).collect::<Vec<_>>(), [("i. One", 3), ("ii. Two", 4)]);
         assert_eq!((own[0].struck.len(), &own[0].text[own[0].struck[0].clone()]), (1, "One"));
+        let hung = "li { list-style: none; margin-left: 2em; text-indent: -2em }";
+        assert_eq!(read(hung, "<ol><li>1. J. Smith</li><li>2. A. Jones</li></ol><ul><li>• a. One</li></ul>"), ["1. J. Smith", "2. A. Jones", "• a. One"]);
     }
 
     #[test]
