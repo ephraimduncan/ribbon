@@ -142,7 +142,7 @@ fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
     let italic_cite = cite.map(|c| Span::new(0, c.len()).italic()).into_iter().collect();
     let label = format!("{} ({line})", hit.text);
     let hit = hit.clone();
-    ui::pressable(col().key(format!("text-place-{}-{}-{}", hit.book, hit.place.chapter, hit.place.block)).role("link").label(label).gap(8.0).px(10.0).py(8.0).ml(-10.0).mr(-10.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+    ui::pressable(col().key(format!("text-place-{}-{}-{}-{}", hit.book, hit.place.chapter, hit.place.block, hit.place.offset)).role("link").label(label).gap(8.0).px(10.0).py(8.0).ml(-10.0).mr(-10.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
         .child(words)
         .child(rich(line, italic_cite).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| text_search::open_place(s, &hit, tx)))
