@@ -72,7 +72,7 @@ fn main() {
             let fetched = fetch::poll(s);
             let found = find::poll(s);
             let restored = s.finish_restore();
-            let searched = text_search::poll(s);
+            let searched = text_search::poll(s, tx);
             copied || read || fetched || found || restored || searched || s.backup_news()
         }),
         on_key: Some(keys::on_key),
