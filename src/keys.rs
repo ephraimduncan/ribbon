@@ -110,11 +110,15 @@ mod tests {
     use rune::{Env, GesturePhase, Mods, Runtime, TextEdit};
 
     fn reading(name: &str, layout: Layout) -> (std::path::PathBuf, Runtime<App>) {
+        let block = |i| Block { kind: Kind::Para, text: format!("Paragraph {i} says that a whale is a large fish with a horizontal tail."), paragraph: true, ..Block::default() };
+        let book = Book { chapters: [0..200, 200..203].map(|part| Chapter { title: String::new(), blocks: part.map(block).collect() }).into(), ..Book::default() };
+        opened(name, book, layout)
+    }
+
+    fn opened(name: &str, book: Book, layout: Layout) -> (std::path::PathBuf, Runtime<App>) {
         let dir = std::env::temp_dir().join(format!("ribbon-keys-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::open(&dir).unwrap();
-        let block = |i| Block { kind: Kind::Para, text: format!("Paragraph {i} says that a whale is a large fish with a horizontal tail."), paragraph: true, ..Block::default() };
-        let book = Book { chapters: [0..200, 200..203].map(|part| Chapter { title: String::new(), blocks: part.map(block).collect() }).into(), ..Book::default() };
         lib.db.add_book("a.epub", "epub", &book.meta, (1000, book.words()), None, 1000).unwrap();
         let mut reader = Reader::new(&lib, lib.db.books().unwrap().remove(0), book, Place { block: 80, ..Place::default() }, None);
         reader.look.layout = layout;
@@ -959,5 +963,32 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn the_toolbar_and_the_contents_follow_a_scroll() {
+        let block = |_| Block { kind: Kind::Para, text: "whale ".repeat(66).trim().into(), paragraph: true, ..Block::default() };
+        let toc = (0..6).map(|i| crate::book::TocEntry { title: format!("Section {i}"), chapter: 0, block: i * 10, depth: 0 }).collect();
+        let book = Book { chapters: [0..60, 0..2000].map(|part| Chapter { title: String::new(), blocks: part.map(block).collect() }).into(), toc, ..Book::default() };
+        let (dir, mut rt) = opened("follow", book, Layout::Scroll);
+        let App { lib, reader, .. } = &mut rt.state;
+        let r = reader.as_mut().unwrap();
+        r.go(Place { block: 8, ..Place::default() });
+        r.toggle_bookmark(lib.as_ref().unwrap(), 1).unwrap();
+        r.go(Place::default());
+        r.show_panel(Some(crate::reader::Panel::Contents));
+        rt.invalidate();
+        settle(&mut rt);
+        let shown = |rt: &Runtime<App>| rt.elements().into_iter().filter(|e| e.path.contains("/toolbar") || e.path.contains("/contents")).map(|e| format!("{} {:?} {:?} {:?}", e.path, e.text, e.fill, e.text_style)).collect::<Vec<_>>();
+        for step in 0..80 {
+            rt.wheel(900.0, 500.0, -90.0);
+            (0..4).for_each(|_| { rt.frame(0.2); });
+            let before = shown(&rt);
+            rt.invalidate();
+            rt.frame(0.2);
+            assert_eq!(before, shown(&rt), "after {step} steps at {:?}", open(&mut rt).place);
+        }
+        assert!(open(&mut rt).place.block > 30);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

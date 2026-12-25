@@ -757,7 +757,8 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
         .on_visible_rows(|s: &mut App, visible| {
             let now = s.time();
             let (Some(lib), Some(r)) = (&s.lib, &mut s.reader) else { return false };
-            let before = r.standing_key();
+            let shown = |r: &Reader| (r.standing_key(), r.toc_at(r.place), r.bookmark_here());
+            let before = shown(r);
             let ended = visible.end >= r.rows();
             let mut kept = Ok(());
             if ended != r.ended {
@@ -771,7 +772,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
                 kept = kept.and(r.keep_moving(lib, now));
             }
             let floats = r.picked.is_some() || r.marked.is_some() || r.note.is_some();
-            let changed = before != r.standing_key() || floats && r.bottom != visible.end;
+            let changed = before != shown(r) || floats && r.bottom != visible.end;
             r.bottom = visible.end;
             if let Err(e) = kept {
                 s.notice = Some(not_kept(&e));
