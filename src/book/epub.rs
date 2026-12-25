@@ -63,23 +63,25 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         }
     }
     let count = book.chapters.len();
-    let find = |href: &str| {
-        let (path, fragment) = href.split_once('#').unwrap_or((href, ""));
-        let (chapter, first, anchors) = placed.get(path)?;
-        (*chapter < count).then(|| (*chapter, anchors.get(fragment).copied().unwrap_or(*first)))
+    let find = |from: &str, href: &str| {
+        let (path, id) = href.split_once('#').unwrap_or((href, ""));
+        let path = if path.is_empty() { from.to_string() } else { join(from, path) };
+        let (chapter, first, anchors) = placed.get(&path)?;
+        (*chapter < count).then(|| (*chapter, anchors.get(id).or_else(|| anchors.get(percent_decode(id).as_ref())).copied().unwrap_or(*first)))
     };
     for (file, chapter, blocks) in files {
         for block in &mut book.chapters[chapter].blocks[blocks] {
-            for link in block.links.iter_mut().filter(|l| !l.href.contains(':')) {
-                link.to = find(&join(file, &link.href));
+            for link in block.links.iter_mut().filter(|l| !l.href.split('#').next().unwrap_or_default().contains(':')) {
+                link.to = find(file, &link.href);
             }
             block.image = block.image.take().map(|src| join(file, &src));
         }
     }
-    let targets = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))).map(|(path, source)| toc_links(&source, path));
-    for (title, href, depth) in targets.unwrap_or_default() {
-        if let Some((chapter, block)) = find(&href) {
-            book.toc.push(TocEntry { title, chapter, block, depth });
+    if let Some((path, source)) = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))) {
+        for (title, href, depth) in toc_links(&source, path) {
+            if let Some((chapter, block)) = find(path, &href) {
+                book.toc.push(TocEntry { title, chapter, block, depth });
+            }
         }
     }
     for entry in &book.toc {
@@ -287,7 +289,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
                 ("content", false) if ncx => {
                     if let (Some(title), Some(src)) = (label.take(), tag.attr("src")) {
-                        out.push((html::squash(&title), join(path, &src), depth.saturating_sub(1)));
+                        out.push((html::squash(&title), src, depth.saturating_sub(1)));
                     }
                 }
                 ("nav", false) => in_toc = tag.attr("epub:type").is_none_or(|t| t.contains("toc")),
@@ -300,7 +302,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
                 }
                 ("a", true) if !ncx => {
                     if let (Some(title), Some(target)) = (label.take(), href.take()) {
-                        out.push((html::squash(&title), join(path, &target), depth.saturating_sub(1)));
+                        out.push((html::squash(&title), target, depth.saturating_sub(1)));
                     }
                 }
                 _ => {}
@@ -316,12 +318,8 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
 }
 
 fn join(from: &str, href: &str) -> String {
-    let (href, fragment) = href.split_once('#').map_or((href, None), |(h, f)| (h, Some(f)));
-    if href.is_empty() {
-        return fragment.map_or_else(|| from.to_string(), |f| format!("{from}#{f}"));
-    }
     let href = percent_decode(href);
-    let path = if !href.contains('/') && href != "." && href != ".." {
+    if !href.contains('/') && href != "." && href != ".." {
         match from.rsplit_once('/') {
             Some((dir, _)) => format!("{dir}/{href}"),
             None => href.into_owned(),
@@ -339,10 +337,6 @@ fn join(from: &str, href: &str) -> String {
             }
         }
         parts.join("/")
-    };
-    match fragment {
-        None => path,
-        Some(f) => format!("{path}#{f}"),
     }
 }
 
@@ -533,6 +527,30 @@ mod tests {
         .unwrap();
         let looks: Vec<_> = book.chapters.iter().map(|c| (c.blocks.len(), !c.blocks[0].marks.is_empty(), c.blocks[0].align == html::Align::Center)).collect();
         assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, true, false)]);
+    }
+
+    #[test]
+    fn links_find_files_and_ids_with_unusual_names() {
+        let opf = r#"<package><manifest>
+            <item id="a" href="C%23.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+            </manifest><spine toc="ncx"><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
+        let links = ["C%23.xhtml#t", "C%23.xhtml", "#caf%C3%A9", "#café", "#x%20y", "#fn:1", "b.xhtml#fn:1", "https://example.com/a#b"];
+        let anchors: String = links.iter().map(|href| format!("<a href='{href}'>go</a> ")).collect();
+        let points: String = links.iter().map(|href| format!("<navPoint><navLabel><text>{href}</text></navLabel><content src='{href}'/></navPoint>")).collect();
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/toc.ncx", &format!("<ncx><navMap>{}</navMap></ncx>", points.replace("src='#", "src='b.xhtml#"))),
+            ("OEBPS/C#.xhtml", "<p>One <a href='#t'>down</a></p><p id='t'>Two</p>"),
+            ("OEBPS/b.xhtml", &format!("<p>{anchors}</p><p id='café'>1</p><p id='x%20y'>2</p><p id='fn:1'>3</p>")),
+        ]))
+        .unwrap();
+        let places = [Some((0, 1)), Some((0, 0)), Some((1, 1)), Some((1, 1)), Some((1, 2)), Some((1, 3)), Some((1, 3)), None];
+        assert_eq!(book.chapters[1].blocks[0].links.iter().map(|link| link.to).collect::<Vec<_>>(), places);
+        assert_eq!(book.toc.iter().map(|entry| Some((entry.chapter, entry.block))).collect::<Vec<_>>(), places[..7]);
+        assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
     }
 
     #[test]
