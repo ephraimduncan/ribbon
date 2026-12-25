@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Block, Book, Chapter, Kind, Meta, TocEntry, UNREAD, inline_picture, read_parts, sheets, unread, year};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry, UNREAD, inline_picture, place_of, read_parts, sheets, unread, year};
 use crate::hash::FastMap;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::borrow::Cow;
@@ -26,16 +26,17 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     }
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
-    let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
+    let mut placed: FastMap<String, (usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
     let paths: Vec<&String> = package.spine.iter().filter(|path| zip.index_for_name(path).is_some()).collect();
+    let base = html::Styles::default();
     let pages = read_parts(&paths, |path| {
         let source = text(&mut zip.clone(), path)?;
-        let linked = sheets::linked(&source, path, join);
+        let linked = sheets::linked(&source, path, join, &base);
         Some((source, linked))
     });
     let pages: Vec<(String, Vec<String>)> = pages.into_iter().map(|page| page.flatten().unwrap_or_else(|| (UNREAD.into(), Vec::new()))).collect();
-    let styles = sheets::styles(pages.iter().map(|(_, linked)| linked.as_slice()), join, |path| text(&mut zip, path));
+    let styles = sheets::styles(pages.iter().map(|(_, linked)| linked.as_slice()), join, &base, |path| text(&mut zip, path));
     let parsed = read_parts(&pages, |(source, linked)| html::read_with_embedded(source, &styles[linked.as_slice()]));
     let read: Vec<(&String, html::Parsed)> = paths.into_iter().zip(parsed.into_iter().map(|page| page.unwrap_or_else(unread))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
@@ -43,16 +44,21 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut notes = false;
     for (path, mut parsed) in read {
         parsed.settle(&usual);
-        if parsed.blocks.is_empty() {
-            continue;
-        }
+        let empty = parsed.blocks.is_empty();
         let note = is_note(&parsed.blocks);
         let (chapter, first) = match book.chapters.last() {
-            Some(last) if note && notes => (book.chapters.len() - 1, last.blocks.len()),
+            Some(last) if empty || (note && notes) => (book.chapters.len() - 1, last.blocks.len()),
             _ => (book.chapters.len(), 0),
         };
         parsed.anchors.values_mut().for_each(|block| *block += first);
-        placed.insert(path.clone(), (chapter, first, parsed.anchors));
+        // The empty id stands for the file itself.
+        if !empty {
+            parsed.anchors.insert(String::new(), first);
+        }
+        placed.insert(path.clone(), (chapter, parsed.anchors));
+        if empty {
+            continue;
+        }
         notes = note;
         files.push((path, chapter, first..first + parsed.blocks.len()));
         if first == 0 {
@@ -62,12 +68,13 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             book.chapters[chapter].blocks.append(&mut parsed.blocks);
         }
     }
-    let count = book.chapters.len();
+    let lengths: Vec<usize> = book.chapters.iter().map(|chapter| chapter.blocks.len()).collect();
     let find = |from: &str, href: &str| {
         let (path, id) = href.split_once('#').unwrap_or((href, ""));
         let path = if path.is_empty() { from.to_string() } else { join(from, path) };
-        let (chapter, first, anchors) = placed.get(&path)?;
-        (*chapter < count).then(|| (*chapter, anchors.get(id).or_else(|| anchors.get(percent_decode(id).as_ref())).copied().unwrap_or(*first)))
+        let (chapter, anchors) = placed.get(&path)?;
+        let block = anchors.get(id).or_else(|| anchors.get(percent_decode(id).as_ref())).or_else(|| anchors.get(""))?;
+        place_of(&lengths, *chapter, *block)
     };
     for (file, chapter, blocks) in files {
         for block in &mut book.chapters[chapter].blocks[blocks] {
@@ -77,20 +84,30 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             block.image = block.image.take().map(|src| if src.starts_with("data:") { src } else { join(file, &src) });
         }
     }
+    let mut titles = Vec::new();
     if let Some((path, source)) = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))) {
         // A name that leads nowhere takes the place of the first entry below it.
         let mut parts: Vec<(String, usize)> = Vec::new();
         for (title, href, depth) in toc_links(&source, path) {
             parts.retain(|(_, part)| *part < depth);
-            let Some((chapter, block)) = href.and_then(|href| find(path, &href)) else {
+            let place = href.as_deref().and_then(|href| find(path, href));
+            let Some((chapter, block)) = place else {
                 parts.push((title, depth));
                 continue;
             };
-            if let Some(chapter) = book.chapters.get_mut(chapter).filter(|c| c.title.is_empty() && block == 0) {
-                chapter.title = title.clone();
+            // An id at the end of the file before names the chapter only if no entry leads to its own file.
+            let own = href.as_deref().and_then(|href| find(path, href.split('#').next()?)) == place;
+            if block == 0 {
+                titles.push((!own, chapter, title.clone()));
             }
             parts.push((title, depth));
             book.toc.extend(parts.drain(..).map(|(title, depth)| TocEntry { title, chapter, block, depth }));
+        }
+    }
+    titles.sort_by_key(|(late, ..)| *late);
+    for (_, chapter, title) in titles {
+        if let Some(chapter) = book.chapters.get_mut(chapter).filter(|c| c.title.is_empty()) {
+            chapter.title = title;
         }
     }
     let opening = book.chapters.iter().take(3).find_map(|c| match c.blocks.as_slice() {
@@ -210,9 +227,9 @@ impl Package {
         for token in html::tokens(opf) {
             let tag = match token {
                 Token::Tag(tag) => tag,
-                Token::Text(raw) => {
+                Token::Text(raw) | Token::Literal(raw) => {
                     if let Some((_, _, text)) = &mut field {
-                        text.push_str(&html_escape::decode_html_entities(raw));
+                        text.push_str(&html::decoded(raw));
                     }
                     continue;
                 }
@@ -348,6 +365,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, Option<String>, usize)> {
     let mut out: Vec<(String, Option<String>, usize)> = Vec::new();
     let ncx = path.ends_with(".ncx") || source.contains("<navMap") || source.contains(":navMap");
     let (mut depth, mut in_toc, mut label, mut href) = (0usize, ncx, None::<String>, None::<String>);
+    let mut reading = false;
     // A name that is still open when a list starts below it has no link of its own.
     let part = |label: Option<String>, depth: usize| {
         let title = html::squash(&label?);
@@ -370,8 +388,13 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, Option<String>, usize)> {
                 }
                 ("nav", false) => in_toc = tag.attr("epub:type").is_none_or(|t| t.contains("toc")),
                 ("nav", true) => in_toc = ncx,
-                ("li", _) if !ncx => label = (in_toc && !tag.close).then(String::new),
+                ("li", _) if !ncx => {
+                    reading = false;
+                    label = (in_toc && !tag.close).then(String::new);
+                }
+                ("rt" | "rp" | "rtc", close) => reading = !close && !tag.empty,
                 ("a", false) if !ncx && in_toc => {
+                    reading = false;
                     href = tag.attr("href").filter(|href| !matches!(href.as_str(), "" | "#"));
                     if href.is_some() {
                         label = Some(String::new());
@@ -389,9 +412,15 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, Option<String>, usize)> {
                 }
                 _ => {}
             },
+            Token::Text(_) | Token::Literal(_) if reading => {}
             Token::Text(raw) => {
                 if let Some(label) = &mut label {
-                    label.push_str(&html_escape::decode_html_entities(raw));
+                    label.push_str(&html::decoded(raw));
+                }
+            }
+            Token::Literal(text) => {
+                if let Some(label) = &mut label {
+                    label.push_str(text);
                 }
             }
         }
@@ -738,7 +767,7 @@ mod tests {
             <item id="c1" href="one.xhtml" media-type="application/xhtml+xml"/>
             <item id="img" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>
             </manifest><spine><itemref idref="c1"/></spine></package>"##;
-        let nav = r#"<html><body><nav epub:type="toc"><ol><li><a href="one.xhtml">Part One</a><ol><li><a href="one.xhtml#b">Second</a></li></ol></li></ol></nav>
+        let nav = r#"<html><body><nav epub:type="toc"><ol><li><a href="one.xhtml">Part One</a><ol><li><a href="one.xhtml#b"><ruby>第二<rp>(</rp><rt>だいに</rt><rp>)</rp></ruby> Second</a></li></ol></li></ol></nav>
             <nav epub:type="landmarks"><ol><li><a href="one.xhtml">Start</a></li></ol></nav></body></html>"#;
         let book = read(&epub(&[
             ("META-INF/container.xml", CONTAINER),
@@ -752,7 +781,7 @@ mod tests {
         assert_eq!(book.meta.translator, "Constance Garnett");
         assert_eq!((book.meta.series.as_str(), book.meta.series_index), ("Epic Cycle", 2.0));
         assert_eq!(book.toc.len(), 2);
-        assert_eq!(book.toc[1], TocEntry { title: "Second".into(), chapter: 0, block: 1, depth: 1 });
+        assert_eq!(book.toc[1], TocEntry { title: "第二 Second".into(), chapter: 0, block: 1, depth: 1 });
         assert_eq!(book.cover.as_deref(), Some(b"jpeg bytes".as_slice()));
     }
 
@@ -808,6 +837,29 @@ mod tests {
         assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, true, false)]);
     }
 
+    #[test]
+    fn rules_for_print_do_not_reach_the_screen() {
+        let sheets = [
+            ("OEBPS/print.css", ".x { display: none }"),
+            ("OEBPS/open.css", ".y { font-style: italic } @media print { .x { display: none }"),
+            ("OEBPS/import.css", "@import url('print.css') print; @import 'print.css' speech; @import url(all.css) screen;"),
+            ("OEBPS/all.css", ".x { text-align: center }"),
+        ];
+        let body = "<p class='x'>One</p>";
+        let all = "<link rel='stylesheet' href='all.css'/>";
+        let pages = [
+            format!("<html><head><link rel='stylesheet' media='print' href='print.css'/><style media='print'>@import 'print.css';</style>{all}</head><body>{body}</body></html>"),
+            format!("<html><head><link rel='stylesheet' href='open.css'/>{all}</head><body>{body}</body></html>"),
+            format!("<html><head><link rel='stylesheet' href='import.css'/></head><body>{body}</body></html>"),
+            "<?xml-stylesheet href='print.css' media='print'?><?xml-stylesheet href='all.css'?><h:html><h:body><h:p class='x'>One</h:p></h:body></h:html>".to_string(),
+        ];
+        for page in &pages {
+            let opf = r#"<package><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#;
+            let files = [("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", opf), ("OEBPS/a.xhtml", page.as_str())];
+            let book = read(&epub(&[&files[..], &sheets].concat())).unwrap();
+            assert_eq!(book.chapters[0].blocks[0].align, html::Align::Center, "{page}");
+        }
+    }
     #[test]
     fn a_damaged_page_keeps_its_place_and_a_missing_one_has_none() {
         let opf = r#"<package><manifest>
@@ -889,6 +941,43 @@ mod tests {
         assert!(unscramble(scrambled(&sha1_of_abc, 1040), &ids) == font);
         assert!(unscramble(scrambled(&0x0011_2233_4455_6677_8899_AABB_CCDD_EEFF_u128.to_be_bytes(), 1024), &ids) == font);
         assert!(unscramble(b"none".to_vec(), &ids) == b"none");
+    }
+
+    #[test]
+    fn an_id_after_the_last_text_of_a_file_leads_to_the_next_file() {
+        let opf = r#"<package><manifest>
+            <item id="c0" href="c0.xhtml"/><item id="c1" href="c1.xhtml"/><item id="c2" href="c2.xhtml"/><item id="c3" href="c3.xhtml"/>
+            </manifest><spine><itemref idref="c0"/><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>"#;
+        let links = ["c0.xhtml#blank", "c1.xhtml#in", "c1.xhtml#next", "c1.xhtml#none", "c2.xhtml#blank", "c2.xhtml", "c3.xhtml#end"].map(|href| format!("<a href='{href}'>{href}</a>")).concat();
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/c0.xhtml", "<p><a id='blank'></a></p>"),
+            ("OEBPS/c1.xhtml", &format!("<p>One</p><p id='in'>{links}</p><p><a id='next'></a></p>")),
+            ("OEBPS/c2.xhtml", "<p id='blank'></p>"),
+            ("OEBPS/c3.xhtml", "<h2>Two</h2><p>Last</p><p id='end'></p>"),
+        ]))
+        .unwrap();
+        let to: Vec<_> = book.chapters[0].blocks[1].links.iter().map(|link| link.to).collect();
+        assert_eq!(to, [Some((0, 0)), Some((0, 1)), Some((1, 0)), Some((0, 0)), Some((1, 0)), None, Some((1, 1))]);
+    }
+
+    #[test]
+    fn a_chapter_takes_its_title_from_the_entry_for_its_own_file() {
+        let opf = r#"<package><manifest>
+            <item id="nav" href="nav.xhtml" properties="nav"/><item id="c0" href="c0.xhtml"/><item id="c1" href="c1.xhtml"/><item id="c2" href="c2.xhtml"/>
+            </manifest><spine><itemref idref="c0"/><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/nav.xhtml", r#"<nav epub:type="toc"><a href="c0.xhtml#part">Part</a><a href="c1.xhtml">One</a><a href="c1.xhtml#two">Two</a></nav>"#),
+            ("OEBPS/c0.xhtml", "<div id='part'></div>"),
+            ("OEBPS/c1.xhtml", "<p>One</p><p id='two'></p>"),
+            ("OEBPS/c2.xhtml", "<p>Two</p>"),
+        ]))
+        .unwrap();
+        assert_eq!(book.chapters.iter().map(|chapter| chapter.title.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert_eq!(book.toc.iter().map(|entry| (entry.chapter, entry.block)).collect::<Vec<_>>(), [(0, 0), (0, 0), (1, 0)]);
     }
 
     #[test]
