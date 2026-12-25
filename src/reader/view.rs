@@ -63,7 +63,7 @@ pub fn close(s: &mut App, tx: &mut Tx) {
     if s.reader.as_ref().is_some_and(|r| r.note.is_some()) {
         return;
     }
-    if s.reader.take().is_some_and(|r| r.zen) {
+    if s.reader.take().is_some_and(|r| r.zen.get()) {
         tx.set_full_screen(false);
     }
     s.screen = Screen::Library;
@@ -72,12 +72,13 @@ pub fn close(s: &mut App, tx: &mut Tx) {
 
 pub fn toggle_zen(s: &mut App, tx: &mut Tx) {
     let Some(r) = &mut s.reader else { return };
-    r.zen = !r.zen;
-    if r.zen {
+    let zen = !r.zen.get();
+    r.zen.set(zen);
+    if zen {
         (r.panel, r.appearance, r.bar) = (None, false, Bar::Hidden);
         r.retype();
     }
-    tx.set_full_screen(r.zen);
+    tx.set_full_screen(zen);
 }
 
 pub fn turn(s: &mut App, forward: bool, tx: &mut Tx) {
@@ -97,8 +98,13 @@ pub fn find(s: &mut App, tx: &mut Tx) {
     tx.focus_when_shown("find", false);
 }
 
-pub fn view(s: &App, _: &mut Cx<App>) -> El {
+pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let Some(r) = &s.reader else { return el() };
+    // The user can also leave full screen with the controls of the system.
+    let full = cx.is_full_screen();
+    if r.full.replace(full) && !full {
+        r.zen.set(false);
+    }
     r.next_round();
     let p = r.look.palette();
     let page = if r.look.pages() { paged(r, &p) } else { scrolled(r, &p) };
@@ -193,7 +199,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
             s.refresh();
             s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
         }))
-        .child(ui::word("tool-zen", "Zen", r.zen, p).on_press_tx(toggle_zen))
+        .child(ui::word("tool-zen", "Zen", r.zen.get(), p).on_press_tx(toggle_zen))
         .child(ui::word("tool-look", "Aa", r.appearance, p).on_press(|s: &mut App| {
             if let Some(r) = &mut s.reader {
                 r.appearance = !r.appearance;
@@ -220,9 +226,9 @@ fn paged(r: &Reader, p: &Palette) -> El {
     let (before, _) = r.page_counts(chapter);
     let two = spread.pages == 2;
     let name = r.toc_at(r.place).and_then(|i| r.toc_parsed.get(i)).map(|(_, name)| name.as_str()).unwrap_or_default();
-    let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() || r.zen { 0.0 } else { 1.0 })
+    let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() || r.zen.get() { 0.0 } else { 1.0 })
         .child(running_head(&r.row.title, p).w(spread.column).truncate());
-    let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap).opacity(if r.zen { 0.0 } else { 1.0 })
+    let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap).opacity(if r.zen.get() { 0.0 } else { 1.0 })
         .child(text((before + first + 1).to_string()).font(old_style(face(13.0, 400.0, 16.0))).color(p.label).w(spread.column));
     let mut pages = row().h(spread.height + BODY_TOP).px(spread.margin).pt(BODY_TOP).gap(spread.gap).child(page(r, p, &column, chapter, first, "left-"));
     if two {
@@ -695,7 +701,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
     let body = row().grow(1.0).min_h(0.0).children(r.panel.map(|_| side_panel(r, p))).child(sheet).children(r.bible.open.then(|| bible::view::pane(r, p)));
     let (through, left) = r.standing();
     let side = if r.panel.is_some() { SIDE } else { 0.0 };
-    let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.still_margin()).pr(r.still_margin()).justify_between().center_y().opacity(if r.zen { 0.0 } else { 1.0 })
+    let head = row().key("standing").h(BAR_HEIGHT).pl(side + r.still_margin()).pr(r.still_margin()).justify_between().center_y().opacity(if r.zen.get() { 0.0 } else { 1.0 })
         .child(running_head(through, p))
         .child(running_head(left, p));
     let head = if r.bible.open { head.border_sides([0.0, 0.0, 1.0, 0.0], p.hairline) } else { head };

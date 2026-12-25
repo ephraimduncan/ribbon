@@ -88,7 +88,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if r.appearance => r.appearance = false,
         Key::Escape if r.panel.is_some() => r.show_panel(None),
         Key::Escape if r.bible.open => crate::bible::view::toggle(s, tx),
-        Key::Escape if r.zen => view::toggle_zen(s, tx),
+        Key::Escape if r.zen.get() => view::toggle_zen(s, tx),
         Key::Escape => view::close(s, tx),
         Key::Command('z') if !event.mods.shift => view::keep(s, |r, lib, _| r.undo(lib)),
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
@@ -373,6 +373,21 @@ mod tests {
         open(&mut rt).picked = Some(Picked { start, end: Place { offset: long.len() - 10, ..start }, text: "John 3:16".into() });
         rt.update(|s, tx| crate::bible::view::open(s, crate::bible::reference::find("John 3:16").unwrap(), tx));
         assert!(!shows(&mut rt, start));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zen_stops_when_the_window_leaves_full_screen() {
+        let (dir, mut rt) = reading("zen", Layout::Pages);
+        rt.update(view::toggle_zen);
+        // Some systems confirm full screen later.
+        rt.frame(0.05);
+        assert!(open(&mut rt).zen.get());
+        for full in [true, false] {
+            rt.set_full_screen(full);
+            rt.frame(0.05);
+            assert_eq!(open(&mut rt).zen.get(), full);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
