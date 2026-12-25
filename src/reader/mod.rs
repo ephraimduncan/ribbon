@@ -1314,6 +1314,10 @@ mod tests {
         ] {
             assert_eq!(found(words), hits, "{words:?}");
         }
+        let phrase = "and nothing to do on shore ".repeat(6);
+        let marks = found(&phrase);
+        assert!(marks.iter().all(|(_, mark)| mark.len() > 40 && phrase.starts_with(&format!("{mark} "))), "{marks:?}");
+        found("money in");
         let snippet = &r.found[0].snippet;
         let inner = snippet.strip_prefix('…').and_then(|s| s.strip_suffix('…')).unwrap();
         let at = long.find(inner).unwrap();

@@ -410,7 +410,7 @@ fn clip(text: &str, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     clip_to(text, marks, BEFORE, LENGTH)
 }
 
-/// A part of the text around the first mark, at most about `length` bytes, cut at spaces. The marks move with it.
+/// A part of the text around the first mark, at most about `length` bytes, cut at spaces. The marks move with it, and a mark that is too long is cut too.
 pub fn clip_to(text: &str, marks: &[Range<usize>], before: usize, length: usize) -> (String, Vec<Range<usize>>) {
     let first = marks.first().map_or(0, |m| m.start);
     let (mut from, mut to) = (0, text.len());
@@ -421,14 +421,14 @@ pub fn clip_to(text: &str, marks: &[Range<usize>], before: usize, length: usize)
         }
         to = floor(text, (from + length).min(text.len()));
         if to < text.len() {
-            let end = marks.first().map_or(from, |m| m.end);
-            to = text[..to].rfind(char::is_whitespace).filter(|&at| at >= end).unwrap_or(to);
+            let least = marks.first().map_or(from, |m| if m.end <= to { m.end } else { m.start });
+            to = text[..to].rfind(char::is_whitespace).filter(|&at| at >= least).unwrap_or(to);
         }
     }
     let lead = if from > 0 { "…" } else { "" };
     let tail = if to < text.len() { "…" } else { "" };
     let clipped = format!("{lead}{}{tail}", text[from..to].replace('\n', " "));
-    let marks = marks.iter().filter(|m| m.start >= from && m.end <= to).map(|m| m.start - from + lead.len()..m.end - from + lead.len()).collect();
+    let marks = marks.iter().filter(|m| m.start >= from && m.start < to).map(|m| m.start - from + lead.len()..m.end.min(to) - from + lead.len()).collect();
     (clipped, marks)
 }
 
