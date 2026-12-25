@@ -20,6 +20,13 @@ pub struct Library {
     pub db: Db,
 }
 
+/// What changed in the folder of the library outside Ribbon.
+pub struct Followed {
+    on_disk: FastSet<String>,
+    pub moved: bool,
+    pub new: Vec<PathBuf>,
+}
+
 impl Library {
     pub fn open(root: &Path) -> Result<Library, String> {
         fs::create_dir_all(root).map_err(|e| format!("Could not make {}: {e}", root.display()))?;
@@ -44,6 +51,12 @@ impl Library {
         let target = free_path(&folder, &file_stem(&parsed.meta), format);
         fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"))?;
         self.record(&target, format, &parsed, now).inspect_err(|_| drop(fs::remove_file(&target)))
+    }
+
+    /// Takes in a file that is in the folder of the library already.
+    pub fn take(&self, file: &Path, now: i64) -> Result<BookId, String> {
+        let format = book::format_of(file).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
+        self.record(file, format, &book::open(file)?, now)
     }
 
     fn record(&self, file: &Path, format: &str, parsed: &book::Book, now: i64) -> Result<BookId, String> {
@@ -107,6 +120,25 @@ impl Library {
     }
 
     pub fn sync(&self, now: i64) -> Result<(), String> {
+        let Followed { on_disk, new, .. } = self.follow()?;
+        let to_add: Vec<(PathBuf, &'static str)> = new.into_iter().filter_map(|file| book::format_of(&file).map(|format| (file, format))).collect();
+        if !to_add.is_empty() {
+            let parsed = open_many(&to_add);
+            self.db
+                .transaction(|db| {
+                    for (file, format, parsed, size, cover) in &parsed {
+                        db.add_book(&self.relative(file), format, &parsed.meta, (*size, parsed.words()), cover.as_deref(), now)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        self.find_covers(&on_disk)?;
+        self.count_words(&on_disk)
+    }
+
+    /// Gives each book that moved in the folder its new path, and finds the files that are not in the database.
+    pub fn follow(&self) -> Result<Followed, String> {
         let books = self.db.book_paths().map_err(|e| e.to_string())?;
         let disk_files = self.files();
         let mut on_disk: FastSet<String> = FastSet::with_capacity_and_hasher(disk_files.len(), Default::default());
@@ -145,31 +177,9 @@ impl Library {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        let to_add: Vec<(PathBuf, &'static str)> = strays
-            .into_iter()
-            .zip(matched)
-            .filter_map(|(path, used)| {
-                if used {
-                    return None;
-                }
-                let file = path.split('/').fold(self.root.clone(), |p, part| p.join(part));
-                let format = book::format_of(&file)?;
-                Some((file, format))
-            })
-            .collect();
-        if !to_add.is_empty() {
-            let parsed = open_many(&to_add);
-            self.db
-                .transaction(|db| {
-                    for (file, format, parsed, size, cover) in &parsed {
-                        db.add_book(&self.relative(file), format, &parsed.meta, (*size, parsed.words()), cover.as_deref(), now)?;
-                    }
-                    Ok(())
-                })
-                .map_err(|e| e.to_string())?;
-        }
-        self.find_covers(&on_disk)?;
-        self.count_words(&on_disk)
+        let new = strays.into_iter().zip(matched).filter(|(_, used)| !used).map(|(path, _)| self.path_from_rel(path)).collect();
+        let moved = !moves.is_empty();
+        Ok(Followed { on_disk, moved, new })
     }
 
     fn path_from_rel(&self, rel: &str) -> PathBuf {

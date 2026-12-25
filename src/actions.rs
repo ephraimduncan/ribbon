@@ -32,8 +32,13 @@ pub fn open(s: &mut App, id: BookId) {
 }
 
 pub fn open_at(s: &mut App, id: BookId, place: Place) {
+    if let (Some(lib), Some(row)) = (&s.lib, s.book(id))
+        && !lib.path_of(row).exists()
+    {
+        s.look_again();
+    }
     let (Some(lib), Some(row)) = (&s.lib, s.book(id)) else { return };
-    match book::open(&lib.path_of(row)) {
+    match lib.is_there().and_then(|()| book::open(&lib.path_of(row))) {
         Ok(parsed) => {
             s.reader = Some(Reader::new(lib, row.clone(), parsed, place, s.waker.clone()));
             s.screen = Screen::Reader;

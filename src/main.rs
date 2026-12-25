@@ -88,6 +88,12 @@ fn main() {
         .menu_item(view_item("Zoom Out", "mod+-", |s, _| s.set_zoom(s.zoom - 0.1)))
         .menu_item(MenuItem::separator().menu("View"))
         .menu_item(view_item("Zen Mode", "mod+shift+f", reader::view::toggle_zen))
+        .on_focus(|s: &mut App, focused, tx| {
+            if focused {
+                s.look_again();
+                tx.request_poll();
+            }
+        })
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
         .run();
 }

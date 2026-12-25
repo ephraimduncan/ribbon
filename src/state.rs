@@ -270,6 +270,8 @@ pub struct App {
     pub find: Option<Find>,
     pub incoming: VecDeque<PathBuf>,
     pub incoming_total: usize,
+    /// The files in the library folder that are not books of the library, with their sizes: the new ones, and those that Ribbon cannot read.
+    strays: FastMap<PathBuf, u64>,
     pub notice: Option<String>,
     backup: Arc<Mutex<Backup>>,
     keeping: Arc<AtomicBool>,
@@ -332,6 +334,7 @@ impl App {
             find: None,
             incoming: VecDeque::new(),
             incoming_total: 0,
+            strays: FastMap::default(),
             notice: None,
             backup: Arc::new(Mutex::new(Backup::Off)),
             keeping: Arc::new(AtomicBool::new(false)),
@@ -383,6 +386,7 @@ impl App {
         match Library::open(root) {
             Ok(lib) => {
                 self.notice = read_folder(&lib, self.time()).err();
+                self.strays = lib.follow().map(|found| sizes(found.new)).unwrap_or_default();
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
                     self.zoom = zoom.clamp(0.8, 1.3);
@@ -601,6 +605,27 @@ impl App {
         if left {
             self.go(Nav::All);
         }
+    }
+
+    /// Takes in what changed in the library folder outside Ribbon.
+    pub fn look_again(&mut self) {
+        let Some(lib) = &self.lib else { return };
+        if !self.incoming.is_empty() {
+            return;
+        }
+        let found = match lib.is_there().and_then(|()| lib.follow()) {
+            Ok(found) => found,
+            Err(e) => return self.notice = Some(e),
+        };
+        let changed = found.moved || lib.shelves() != self.data.shelves;
+        let strays = sizes(found.new);
+        let mut new: Vec<PathBuf> = strays.iter().filter(|(file, size)| self.strays.get(*file) != Some(size)).map(|(file, _)| file.clone()).collect();
+        new.sort();
+        self.strays = strays;
+        if changed {
+            self.refresh();
+        }
+        self.take_in(&new);
     }
 
     /// Counts the books again when one of them gets too old for an `added:` search.
@@ -1056,9 +1081,12 @@ impl App {
             Nav::Shelf(shelf) => shelf.clone(),
             _ => String::new(),
         };
-        if let Some(lib) = &self.lib
-            && let Err(e) = lib.add(&path, &shelf, self.time())
-        {
+        let Some(lib) = &self.lib else { return true };
+        let added = if self.strays.contains_key(&path) { lib.take(&path, self.time()) } else { lib.add(&path, &shelf, self.time()) };
+        if added.is_ok() {
+            self.strays.remove(&path);
+        }
+        if let Err(e) = added {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.notice = Some(format!("{name}: {e}"));
         }
@@ -1146,6 +1174,14 @@ fn read_folder(lib: &Library, now: i64) -> Result<(), String> {
     let waits = backup::awaits_records(lib)?;
     lib.sync(now)?;
     if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(()) }
+}
+
+fn sizes(files: Vec<PathBuf>) -> FastMap<PathBuf, u64> {
+    let sized = |file: PathBuf| {
+        let size = std::fs::metadata(&file).map_or(0, |about| about.len());
+        (file, size)
+    };
+    files.into_iter().map(sized).collect()
 }
 
 /// A list that cannot be read keeps its rows, so that a fault of the database does not look like an empty library.
@@ -1474,6 +1510,47 @@ mod tests {
     }
 
     const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
+
+    #[test]
+    fn a_change_in_the_folder_shows_while_ribbon_runs() {
+        let home = scratch("follow");
+        let mut app = app(&home);
+        app.create_library();
+        let root = app.location.clone();
+        let look = |app: &mut App| {
+            app.look_again();
+            let new = app.incoming.len();
+            while app.take_in_next() {}
+            (new, app.notice.take().is_some())
+        };
+        let paths = |app: &App| app.data.books.iter().map(|b| b.path.clone()).collect::<Vec<_>>();
+        assert_eq!(look(&mut app), (0, false));
+        std::fs::write(root.join("a.fb2"), BOOK).unwrap();
+        std::fs::write(root.join("bad.epub"), "half").unwrap();
+        assert_eq!(look(&mut app), (2, true));
+        assert_eq!((paths(&app), look(&mut app)), (vec!["a.fb2".to_string()], (0, false)), "a file that Ribbon cannot read gives one message");
+        std::fs::write(root.join("bad.epub"), "more than half").unwrap();
+        assert_eq!(look(&mut app), (1, true));
+        assert_eq!(std::fs::read_dir(&root).unwrap().flatten().filter(|e| book::format_of(&e.path()).is_some()).count(), 2, "no file gets a copy");
+
+        let id = app.data.books[0].id;
+        std::fs::create_dir(root.join("Russians")).unwrap();
+        std::fs::rename(root.join("a.fb2"), root.join("Russians/a.fb2")).unwrap();
+        crate::actions::open(&mut app, id);
+        assert!(app.reader.take().is_some() && app.notice.is_none());
+        assert_eq!((paths(&app), app.data.shelves.as_slice()), (vec!["Russians/a.fb2".to_string()], ["Russians".to_string()].as_slice()));
+
+        let source = home.join("b.fb2");
+        std::fs::write(&source, BOOK).unwrap();
+        std::fs::rename(&root, home.join("Elsewhere")).unwrap();
+        assert_eq!(look(&mut app), (0, true));
+        app.take_in(&[source]);
+        assert!(app.take_in_next() && app.notice.take().is_some());
+        app.sheet = Some(Sheet::Remove(vec![id]));
+        crate::actions::remove(&mut app);
+        assert!(app.notice.is_some() && app.data.books.len() == 1 && !root.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn a_folder_of_books_is_read_before_its_library_opens() {
