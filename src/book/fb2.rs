@@ -181,6 +181,9 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
                     meta.series = tag.attr("name").unwrap_or_default();
                     meta.series_index = tag.attr("number").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()).unwrap_or(0.0);
                 }
+                if inside && tag.name == "date" {
+                    meta.published = year(&tag.attr("value").unwrap_or_default());
+                }
                 if inside && tag.name == "image" && path.iter().any(|p| p == "coverpage") {
                     covers.extend(tag.xlink().map(|h| h.trim_start_matches('#').to_string()));
                 }
@@ -202,7 +205,7 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
                     (Some("nickname"), Some("author" | "translator")) => nickname = value,
                     (Some("genre"), _) => meta.tags.push(value.replace('_', " ")),
                     (Some("lang"), _) => meta.language = value,
-                    (Some("date"), _) => meta.published = year(&value),
+                    (Some("date"), _) if !year(&value).is_empty() => meta.published = year(&value),
                     _ if path.iter().any(|p| p == "annotation") => {
                         if !meta.description.is_empty() {
                             meta.description.push(' ');
@@ -433,5 +436,15 @@ mod tests {
         assert_eq!(about(&format!("<author>{nick}</author><author>{ann}</author>")).author, "Foo, Ann Lee");
         assert_eq!(about(&format!("<author>{ann}{nick}</author><author><first-name/><last-name></last-name></author>")).author, "Ann Lee");
         assert_eq!(about(&format!("<translator><first-name></first-name>{nick}</translator>")).translator, "Foo");
+    }
+
+    #[test]
+    fn the_year_comes_from_the_text_of_a_date_or_else_from_its_value() {
+        let year = |date: &str| about(date).published;
+        assert_eq!(year("<date value=\"2006-04-14\">14 апреля 2006 г.</date>"), "2006");
+        assert_eq!(year("<date value=\"2002-10-19\">19.10.02</date>"), "2002");
+        assert_eq!(year("<date value=\"2002-10-19\"/>"), "2002");
+        assert_eq!(year("<date value=\"2006-01-01\">1887</date>"), "1887");
+        assert_eq!(year("<date>1958-1962</date>"), "1958");
     }
 }
