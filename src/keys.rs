@@ -107,7 +107,7 @@ mod tests {
     use crate::book::{Book, Chapter, Kind, html::Block};
     use crate::library::{Library, db::Place};
     use crate::reader::{NoteDraft, Picked, Reader};
-    use rune::{Env, Mods, Runtime, TextEdit};
+    use rune::{Env, GesturePhase, Mods, Runtime, TextEdit};
 
     fn reading(name: &str, layout: Layout) -> (std::path::PathBuf, Runtime<App>) {
         let dir = std::env::temp_dir().join(format!("ribbon-keys-{name}-{}", std::process::id()));
@@ -603,11 +603,20 @@ mod tests {
     fn a_mouse_wheel_does_not_move_the_page_sideways() {
         let (dir, mut rt) = reading("wheel", Layout::Pages);
         let place = open(&mut rt).place;
-        for dx in [-40.0; 10] {
-            rt.wheel_event(rune::WheelEvent::new(dx, 0.0).at(700.0, 400.0));
+        let mut wheel = |dx: f32, dy: f32, phase: GesturePhase| {
+            rt.wheel_event(rune::WheelEvent::new(dx, dy).at(700.0, 400.0).phase(phase));
             rt.frame(0.016);
+            open(&mut rt).swipe
+        };
+        assert_eq!([-40.0; 10].map(|dx| wheel(dx, 0.0, GesturePhase::Moved)), [0.0; 10]);
+        // A gesture up and down ends too, and the wheel after it does not continue it.
+        for (dx, dy, phase) in [(0.0, -30.0, GesturePhase::Began), (0.0, -30.0, GesturePhase::Moved), (0.0, 0.0, GesturePhase::Ended)] {
+            wheel(dx, dy, phase);
         }
-        assert_eq!((open(&mut rt).swipe, open(&mut rt).place), (0.0, place));
+        assert_eq!([-40.0; 10].map(|dx| wheel(dx, 0.0, GesturePhase::Moved)), [0.0; 10]);
+        wheel(-40.0, 0.0, GesturePhase::Began);
+        assert_eq!(wheel(-40.0, 0.0, GesturePhase::Moved), -80.0);
+        assert_eq!(open(&mut rt).place, place);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

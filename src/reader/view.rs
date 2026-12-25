@@ -287,11 +287,13 @@ fn swipe(s: &mut App, wheel: rune::WheelEvent, tx: &mut Tx) -> bool {
             }
             true
         }
-        _ if r.gesture && (dx.abs() > dy.abs() || r.swipe != 0.0) => {
-            r.swipe += dx;
-            true
+        _ => {
+            if r.gesture && (dx.abs() > dy.abs() || r.swipe != 0.0) {
+                r.swipe += dx;
+            }
+            // Rune gives the end of a gesture only to the element that took all of it.
+            r.gesture
         }
-        _ => false,
     }
 }
 
