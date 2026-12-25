@@ -3,6 +3,7 @@
 
 use super::html::{self, Token};
 use super::{Book, Chapter, ImageStore, Meta, TocEntry, read_parts, sheets, unread, year};
+use crate::hash::FastMap;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,6 +25,9 @@ fn be32(data: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
+/// An entry of an index: its name and the numbers of each of its tags.
+type Entry<'a> = (&'a str, FastMap<u8, Vec<usize>>);
+
 struct File<'a> {
     data: &'a [u8],
     starts: Vec<usize>,
@@ -33,6 +37,8 @@ struct File<'a> {
     version: usize,
     first_image: usize,
     huff: (usize, usize),
+    fragments: usize,
+    skeletons: usize,
     trailers: usize,
     name: String,
     exth: Vec<(u32, &'a [u8])>,
@@ -73,6 +79,8 @@ impl<'a> File<'a> {
             version: word(36).unwrap_or(0),
             first_image: word(108).unwrap_or(NO_RECORD),
             huff: (word(112).unwrap_or(0), word(116).unwrap_or(0)),
+            fragments: word(248).unwrap_or(NO_RECORD),
+            skeletons: word(252).unwrap_or(NO_RECORD),
             trailers: if length >= 0xE4 { be16(head, 0xF2).unwrap_or(0) } else { 0 },
             starts,
             name,
@@ -104,6 +112,100 @@ impl<'a> File<'a> {
         }
         Ok(out)
     }
+
+    fn index(&self, number: usize) -> Option<Vec<Entry<'a>>> {
+        let first = self.record(number).filter(|r| r.starts_with(b"INDX"))?;
+        let at = be32(first, 4)?;
+        let (size, controls) = (be32(first, at + 4)?, be32(first, at + 8)?);
+        let table = first.get(at..at + size).filter(|t| t.starts_with(b"TAGX"))?.get(12..)?;
+        let mut entries = Vec::new();
+        for i in 1..=be32(first, 24)? {
+            let record = self.record(number + i)?;
+            let places = be32(record, 20)? + 4;
+            for n in 0..be32(record, 24)? {
+                let entry = record.get(be16(record, places + 2 * n)?..)?;
+                let (name, numbers) = entry.get(1..)?.split_at_checked(*entry.first()? as usize)?;
+                entries.push((std::str::from_utf8(name).ok()?, tags(table, controls, numbers)?));
+            }
+        }
+        Some(entries)
+    }
+
+    /// The text of a KF8 file with each page in one piece. The file holds the outer tags of a page first, and then
+    /// the fragments that go inside them. A page whose table is damaged stays as it is stored.
+    fn joined(&self, text: &[u8]) -> Option<Vec<u8>> {
+        let mut fragments = self.index(self.fragments)?.into_iter();
+        let mut out = Vec::with_capacity(text.len());
+        for (_, skeleton) in self.index(self.skeletons)? {
+            let count = *skeleton.get(&1)?.first()?;
+            let &[start, length, ..] = skeleton.get(&6)?.as_slice() else { return None };
+            if start != out.len() {
+                return None;
+            }
+            let mut end = start + length;
+            let mut page = Some(text.get(start..end)?.to_vec());
+            for (name, fragment) in fragments.by_ref().take(count) {
+                let length = *fragment.get(&6)?.get(1)?;
+                let part = text.get(end..end + length)?;
+                end += length;
+                let at = name.parse::<usize>().ok().and_then(|at| at.checked_sub(start));
+                page = page.zip(at).filter(|(page, at)| page.get(..*at).is_some_and(|before| !in_tag(before))).map(|(mut page, at)| {
+                    page.splice(at..at, part.iter().copied());
+                    page
+                });
+            }
+            out.extend(page.as_deref().unwrap_or(&text[start..end]));
+        }
+        out.extend(&text[out.len()..]);
+        Some(out)
+    }
+}
+
+fn in_tag(before: &[u8]) -> bool {
+    before.iter().rev().find(|b| matches!(b, b'<' | b'>')) == Some(&b'<')
+}
+
+/// The numbers of each tag of an index entry. The first bytes of the entry say how many numbers each tag has.
+fn tags(table: &[u8], controls: usize, entry: &[u8]) -> Option<FastMap<u8, Vec<usize>>> {
+    let (mut control, mut at) = (0, controls);
+    let mut counts = Vec::new();
+    for tag in table.chunks_exact(4) {
+        let (name, each, mask) = (tag[0], tag[1] as usize, tag[2]);
+        if tag[3] == 1 {
+            control += 1;
+            continue;
+        }
+        let bits = entry.get(control)? & mask;
+        if bits == mask && mask.count_ones() > 1 {
+            // All bits set: the size of the numbers in bytes comes first.
+            counts.push((name, usize::MAX, number(entry, &mut at)?));
+        } else if bits != 0 {
+            counts.push((name, (bits >> mask.trailing_zeros()) as usize * each, usize::MAX));
+        }
+    }
+    let mut found = FastMap::default();
+    for (name, count, size) in counts {
+        let (from, mut numbers) = (at, Vec::new());
+        while numbers.len() < count && at - from < size {
+            numbers.push(number(entry, &mut at)?);
+        }
+        found.insert(name, numbers);
+    }
+    Some(found)
+}
+
+/// A number in groups of seven bits. The last group has its high bit set.
+fn number(entry: &[u8], at: &mut usize) -> Option<usize> {
+    let mut value = 0;
+    for _ in 0..5 {
+        let byte = *entry.get(*at)? as usize;
+        *at += 1;
+        value = value << 7 | (byte & 0x7F);
+        if byte & 0x80 != 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// How many bytes at the end of a text record are not text. Each set bit of `flags` above the
@@ -279,6 +381,8 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let end = flow(0).map(|(_, end)| end);
     let kf8 = end.is_some();
     let body = &raw[..end.unwrap_or(raw.len()).min(raw.len())];
+    let joined = if kf8 { file.joined(body) } else { None };
+    let body = joined.as_deref().unwrap_or(body);
     let text = decode_bytes(body, file.utf8);
     let valid_utf8 = file.utf8 && matches!(text, Cow::Borrowed(_));
     let first = |kind: u32| file.exth(kind).next().unwrap_or_default();
@@ -551,11 +655,11 @@ mod tests {
     }
 
     fn mobi_about(records: &[&[u8]], trailers: u16, codepage: u32, name: &[u8], exth: &[(u32, &[u8])]) -> Vec<u8> {
-        let mut head = vec![0u8; 16 + 232];
+        let mut head = vec![0u8; 16 + 264];
         head[0..2].copy_from_slice(&1u16.to_be_bytes());
         head[8..10].copy_from_slice(&(records.len() as u16).to_be_bytes());
         head[16..20].copy_from_slice(b"MOBI");
-        head[20..24].copy_from_slice(&232u32.to_be_bytes());
+        head[20..24].copy_from_slice(&264u32.to_be_bytes());
         head[28..32].copy_from_slice(&codepage.to_be_bytes());
         head[88..92].copy_from_slice(&(name.len() as u32).to_be_bytes());
         head[108..112].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
@@ -624,19 +728,7 @@ mod tests {
         let link = |number: usize| format!("<link href='kindle:flow:000{number}?mime=text/css' rel='stylesheet' type='text/css'/>");
         let text = [page(&link(1)), page(&link(2)), page(&link(3)), page("")].concat();
         let flows = [text.as_str(), ".x { font-style: italic }", ".x { text-align: center } .y { display: none }", "@import url(kindle:flow:0001?mime=text/css); .x { text-align: center }"];
-        let mut table = [b"FDST".as_slice(), &12u32.to_be_bytes(), &4u32.to_be_bytes()].concat();
-        let mut at = 0;
-        for flow in flows {
-            table.extend((at as u32).to_be_bytes());
-            at += flow.len();
-            table.extend((at as u32).to_be_bytes());
-        }
-        let mut file = mobi(&[flows.concat().as_bytes(), &table], 0, 65001);
-        // The table is not a record of the text.
-        let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
-        file[head + 9] = 1;
-        file[head + 39] = 8;
-        let book = read(file).unwrap();
+        let book = read(kf8(&flows, &[])).unwrap();
         let looks: Vec<_> = book.chapters.iter().map(|c| (c.blocks.len(), !c.blocks[0].marks.is_empty(), c.blocks[0].align == html::Align::Center)).collect();
         assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, false, false)]);
     }
@@ -728,6 +820,90 @@ mod tests {
         assert_eq!(book.chapters.iter().map(|c| c.blocks[0].text.as_str()).collect::<Vec<_>>(), ["Two", "There"]);
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((1, 0)));
         assert_eq!((book.toc.len(), book.toc[0].chapter), (1, 1));
+    }
+
+    /// A KF8 file: its text and style sheets, the table of where each is, and other records after that.
+    fn kf8(flows: &[&str], records: &[Vec<u8>]) -> Vec<u8> {
+        let mut table = [b"FDST".as_slice(), &12u32.to_be_bytes(), &(flows.len() as u32).to_be_bytes()].concat();
+        let mut at = 0;
+        for flow in flows {
+            table.extend((at as u32).to_be_bytes());
+            at += flow.len();
+            table.extend((at as u32).to_be_bytes());
+        }
+        let text = flows.concat();
+        let all: Vec<&[u8]> = [text.as_bytes(), &table].into_iter().chain(records.iter().map(Vec::as_slice)).collect();
+        let mut file = mobi(&all, 0, 65001);
+        let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
+        // Only the first record is text.
+        file[head + 8..head + 10].copy_from_slice(&1u16.to_be_bytes());
+        file[head + 39] = 8;
+        if !records.is_empty() {
+            file[head + 248..head + 256].copy_from_slice(&[0, 0, 0, 5, 0, 0, 0, 3]);
+        }
+        file
+    }
+
+    /// The two records of an index with one control byte: its tags, and then its entries.
+    fn index(tags: &[[u8; 4]], entries: &[(String, u8, Vec<usize>)]) -> [Vec<u8>; 2] {
+        let head = |start: usize, count: usize| {
+            let mut head = [b"INDX".as_slice(), &[0; 188]].concat();
+            head[4..8].copy_from_slice(&192u32.to_be_bytes());
+            head[20..24].copy_from_slice(&(start as u32).to_be_bytes());
+            head[24..28].copy_from_slice(&(count as u32).to_be_bytes());
+            head
+        };
+        let tags = [tags.concat(), vec![0, 0, 0, 1]].concat();
+        let first = [head(0, 1), b"TAGX".to_vec(), (12 + tags.len() as u32).to_be_bytes().to_vec(), 1u32.to_be_bytes().to_vec(), tags].concat();
+        let (mut body, mut table) = (Vec::new(), b"IDXT".to_vec());
+        for (name, control, numbers) in entries {
+            table.extend((192 + body.len() as u16).to_be_bytes());
+            body.push(name.len() as u8);
+            body.extend(name.bytes());
+            body.push(*control);
+            for number in numbers {
+                body.extend([(number >> 14 & 0x7F) as u8, (number >> 7 & 0x7F) as u8, (number & 0x7F) as u8 | 0x80]);
+            }
+        }
+        [first, [head(192 + body.len(), entries.len()), body, table].concat()]
+    }
+
+    #[test]
+    fn the_fragments_of_a_kf8_page_go_inside_its_outer_tags() {
+        // Each page is its outer tags with "|" at the places of the fragments, and then the fragments.
+        let read_pages = |pages: &[(&str, &[&str])], shift: usize| {
+            let (mut stored, mut whole, mut skeletons, mut fragments) = (String::new(), String::new(), Vec::new(), Vec::new());
+            for (outer, parts) in pages {
+                let (start, length, count) = (stored.len(), outer.replace('|', "").len(), parts.len());
+                skeletons.push((format!("SKEL{:010}", skeletons.len()), 0b1010, vec![count, count, start, length, start, length]));
+                stored += &outer.replace('|', "");
+                let mut outer = outer.split('|');
+                whole += outer.next().unwrap();
+                for (part, after) in parts.iter().zip(outer) {
+                    fragments.push((format!("{:010}", whole.len() + shift), 0b1111, vec![0, skeletons.len() - 1, fragments.len(), 0, part.len()]));
+                    stored += part;
+                    whole += part;
+                    whole += after;
+                }
+            }
+            let tables = [index(&[[1, 1, 3, 0], [6, 2, 12, 0]], &skeletons), index(&[[2, 1, 1, 0], [3, 1, 2, 0], [4, 1, 4, 0], [6, 2, 8, 0]], &fragments)].concat();
+            let looks = |flows: &str, tables: &[Vec<u8>]| read(kf8(&[flows], tables)).unwrap().chapters.into_iter().map(|c| format!("{:?}", c.blocks)).collect::<Vec<_>>();
+            (looks(&stored, &tables), looks(&whole, &[]), looks(&stored, &[]))
+        };
+        let pages: [(&str, &[&str]); 4] = [
+            ("<html><head><title>é</title></head><body><blockquote>|</blockquote></body></html>", &["<p>Said.</p><p>Said again.</p>"]),
+            ("<html><body><h1>|</h1><ol>|</ol></body></html>", &["Steps", "<li>First</li><li>Second</li>"]),
+            ("<html><body><p>No fragments.</p></body></html>", &[]),
+            ("<html><body><div style=\"font-style: italic; text-align: center\">||</div></body></html>", &["<p>One</p>", "<p>Two</p>"]),
+        ];
+        let (joined, whole, apart) = read_pages(&pages, 0);
+        assert_eq!(joined, whole);
+        assert_ne!(joined, apart);
+        // A table that points into a tag or past the page does not change the text.
+        for shift in [1, 9000] {
+            let (joined, _, apart) = read_pages(&pages, shift);
+            assert_eq!(joined, apart, "{shift}");
+        }
     }
 
     #[test]
