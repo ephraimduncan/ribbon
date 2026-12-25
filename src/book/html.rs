@@ -672,6 +672,7 @@ impl Step {
     }
 
     fn parse(text: &str, child: bool) -> Option<Step> {
+        let text = if text.eq_ignore_ascii_case(":root") { "html" } else { text };
         if text.contains(['[', ':', '*', '@']) {
             return None;
         }
@@ -1442,7 +1443,7 @@ impl<'a, 's> Builder<'a, 's> {
             let mut style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
             if let Some(Size::Root(by)) = style.size {
                 let root = self.open.first().filter(|open| open.name == "html").map_or(1.0, |open| open.computed.scale());
-                style.size = Some(by * root).filter(|size| SIZES.contains(size)).map(Size::Fixed);
+                style.size = Some(by * root).filter(|size| *size >= SIZES.start).map(|size| Size::Fixed(size.min(SIZES.end)));
             }
             // Many sheets take `sup` back to the baseline and then lift it with `top`.
             if (style.raised, style.lowered) == (Some(false), Some(false)) {
@@ -2320,6 +2321,8 @@ mod tests {
         assert_eq!(seen("html { font-size: 62.5% } body { font-size: 1.6rem } p { font-size: 1.6rem }"), plain);
         assert_eq!(seen("html { font-size: 62.5% } body { font-size: 1.6rem } div { font-size: 8rem }")[2], (Kind::Heading(2), false));
         assert_eq!(seen("html { font-size: 1.25rem } div { font-size: 1.5rem }")[2], (Kind::Heading(2), false));
+        assert_eq!(seen(":root { font-size: 62.5% } body { font-size: 100% } p { font-size: 1rem }"), plain);
+        assert_eq!(seen("div { font-size: 9rem }")[2], (Kind::Heading(2), false));
     }
 
     #[test]
