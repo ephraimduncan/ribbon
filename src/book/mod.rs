@@ -7,6 +7,7 @@ pub use html::{Block, Kind, Mark};
 use crate::hash::FastMap;
 use base64::Engine;
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -364,6 +365,24 @@ pub fn open(path: &Path) -> Result<Book, String> {
     Ok(book)
 }
 
+/// Reads the parts of a book on all cores. A part that panics its reader gives None, so the others keep their places.
+fn read_parts<T: Sync, U: Send>(parts: &[T], read: impl Fn(&T) -> U + Sync) -> Vec<Option<U>> {
+    let read = |part: &T| catch_unwind(AssertUnwindSafe(|| read(part))).ok();
+    if parts.len() < 4 {
+        return parts.iter().map(read).collect();
+    }
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(parts.len()).min(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = parts.chunks(parts.len().div_ceil(threads)).map(|chunk| scope.spawn(|| chunk.iter().map(read).collect::<Vec<_>>())).collect();
+        workers.into_iter().flat_map(|worker| worker.join().expect("a worker catches its panics")).collect()
+    })
+}
+
+/// Stands in the place of a part that could not be read: places are stored by chapter number.
+fn unread() -> html::Parsed {
+    html::blocks("<p><i>Ribbon could not read this part of the book.</i></p>")
+}
+
 pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
     match format_of(file)? {
         "epub" => epub::image(file, name),
@@ -482,6 +501,16 @@ mod tests {
             assert_eq!(dimensions_from_reader(&mut cursor, buf.len()), Some((37.0, 53.0)), "{fmt:?}");
         }
         assert_eq!(dimensions_from_bytes(b"not an image"), None);
+    }
+
+    #[test]
+    fn a_part_that_panics_leaves_a_gap_in_its_place() {
+        for count in [3, 40] {
+            let parts: Vec<usize> = (0..count).collect();
+            let read = read_parts(&parts, |&part| if part == 1 { panic!("a broken part") } else { part });
+            let expected: Vec<_> = parts.iter().map(|&part| (part != 1).then_some(part)).collect();
+            assert_eq!(read, expected);
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! whose next records hold one long run of HTML, compressed a record at a time.
 
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta, TocEntry};
+use super::{Book, Chapter, ImageStore, Meta, TocEntry, read_parts, unread};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -285,19 +285,11 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     };
     let cover = file.exth.iter().find(|(kind, _)| *kind == EXTH_COVER).and_then(|(_, value)| be32(value, 0)).and_then(|at| file.record(file.first_image.checked_add(at)?));
     let ranges = parts(&text, kf8);
-    let read: Vec<(usize, html::Parsed)> = if ranges.len() >= 4 {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(ranges.len()).min(8);
-        let chunk = ranges.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = ranges
-                .chunks(chunk)
-                .map(|part| scope.spawn(|| part.iter().map(|&(from, to)| (from, html::read_with(&text[from..to], &styles, |name| name))).collect::<Vec<_>>()))
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
-    } else {
-        ranges.into_iter().map(|(from, to)| (from, html::read_with(&text[from..to], &styles, |name| name))).collect()
-    };
+    let read: Vec<(usize, html::Parsed)> = read_parts(&ranges, |&(from, to)| html::read_with(&text[from..to], &styles, |name| name))
+        .into_iter()
+        .zip(&ranges)
+        .map(|(parsed, &(from, _))| (from, parsed.unwrap_or_else(unread)))
+        .collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     let images = ImageStore::mobi(file.first_image, file.starts.iter().map(|&s| s as u64).collect(), bytes.len() as u64);
     // An old file has no style sheet and indents its paragraphs, as Mobipocket did.

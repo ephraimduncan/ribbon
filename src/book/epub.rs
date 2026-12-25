@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Block, Book, Chapter, Kind, Meta, TocEntry};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry, read_parts, unread};
 use crate::hash::FastMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -24,38 +24,10 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
     let base_styles = html::Styles::parse(&css);
-    let read: Vec<(&String, html::Parsed)> = if package.spine.len() >= 4 {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(package.spine.len()).min(8);
-        let chunk = package.spine.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = package
-                .spine
-                .chunks(chunk)
-                .map(|part| {
-                    let mut local_zip = zip.clone();
-                    let styles = &base_styles;
-                    scope.spawn(move || {
-                        part.iter()
-                            .filter_map(|path| {
-                                let src = text(&mut local_zip, path)?;
-                                Some((path, html::read_with_embedded(&src, styles)))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
-    } else {
-        package
-            .spine
-            .iter()
-            .filter_map(|path| {
-                let src = text(&mut zip, path)?;
-                Some((path, html::read_with_embedded(&src, &base_styles)))
-            })
-            .collect()
-    };
+    let pages: Vec<(&String, String)> =
+        read_parts(&package.spine, |path| text(&mut zip.clone(), path)).into_iter().zip(&package.spine).filter_map(|(source, path)| Some((path, source??))).collect();
+    let parsed = read_parts(&pages, |(_, source)| html::read_with_embedded(source, &base_styles));
+    let read: Vec<(&String, html::Parsed)> = pages.iter().zip(parsed).map(|((path, _), parsed)| (*path, parsed.unwrap_or_else(unread))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
     let mut notes = false;

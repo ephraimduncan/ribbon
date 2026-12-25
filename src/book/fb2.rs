@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta};
+use super::{Book, Chapter, ImageStore, Meta, read_parts, unread};
 use crate::hash::FastMap;
 use base64::Engine;
 use std::borrow::Cow;
@@ -26,20 +26,11 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             name => name,
         })
     };
-    let parsed_sections: Vec<html::Parsed> = if secs.len() >= 4 {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(secs.len()).min(8);
-        let chunk = secs.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = secs.chunks(chunk).map(|part| scope.spawn(|| part.iter().map(parse_section).collect::<Vec<_>>())).collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
-    } else {
-        secs.iter().map(parse_section).collect()
-    };
     let cover = cover_id.and_then(|id| binaries.get(&id).and_then(|&(start, len)| decode_base64(&bytes[start as usize..start as usize + len])));
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
     let mut ids = FastMap::default();
-    for parsed in parsed_sections {
+    for parsed in read_parts(&secs, parse_section) {
+        let parsed = parsed.unwrap_or_else(unread);
         if parsed.blocks.is_empty() {
             continue;
         }

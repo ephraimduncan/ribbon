@@ -238,6 +238,7 @@ impl Library {
 }
 
 fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Option<U> + Sync) -> Vec<U> {
+    let f = |item: &T| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).ok().flatten();
     if items.len() <= 1 {
         return items.iter().filter_map(f).collect();
     }
