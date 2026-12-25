@@ -258,6 +258,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
     let mut out: Vec<(String, String, usize)> = Vec::new();
     let ncx = path.ends_with(".ncx") || source.contains("<navMap");
     let (mut depth, mut in_toc, mut label, mut href) = (0usize, ncx, None::<String>, None::<String>);
+    let mut reading = false;
     for token in html::tokens(source) {
         match token {
             Token::Tag(tag) => match (tag.name.as_ref(), tag.close) {
@@ -273,7 +274,9 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
                 ("nav", true) => in_toc = ncx,
                 ("ol", false) if !ncx => depth += 1,
                 ("ol", true) if !ncx => depth = depth.saturating_sub(1),
+                ("rt" | "rp" | "rtc", close) => reading = !close && !tag.empty,
                 ("a", false) if !ncx && in_toc => {
+                    reading = false;
                     href = tag.attr("href");
                     label = Some(String::new());
                 }
@@ -284,6 +287,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
                 }
                 _ => {}
             },
+            Token::Text(_) | Token::Literal(_) if reading => {}
             Token::Text(raw) => {
                 if let Some(label) = &mut label {
                     label.push_str(&html::decoded(raw));
@@ -451,7 +455,7 @@ mod tests {
             <item id="c1" href="one.xhtml" media-type="application/xhtml+xml"/>
             <item id="img" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>
             </manifest><spine><itemref idref="c1"/></spine></package>"##;
-        let nav = r#"<html><body><nav epub:type="toc"><ol><li><a href="one.xhtml">Part One</a><ol><li><a href="one.xhtml#b">Second</a></li></ol></li></ol></nav>
+        let nav = r#"<html><body><nav epub:type="toc"><ol><li><a href="one.xhtml">Part One</a><ol><li><a href="one.xhtml#b"><ruby>第二<rp>(</rp><rt>だいに</rt><rp>)</rp></ruby> Second</a></li></ol></li></ol></nav>
             <nav epub:type="landmarks"><ol><li><a href="one.xhtml">Start</a></li></ol></nav></body></html>"#;
         let book = read(&epub(&[
             ("META-INF/container.xml", CONTAINER),
@@ -465,7 +469,7 @@ mod tests {
         assert_eq!(book.meta.translator, "Constance Garnett");
         assert_eq!((book.meta.series.as_str(), book.meta.series_index), ("Epic Cycle", 2.0));
         assert_eq!(book.toc.len(), 2);
-        assert_eq!(book.toc[1], TocEntry { title: "Second".into(), chapter: 0, block: 1, depth: 1 });
+        assert_eq!(book.toc[1], TocEntry { title: "第二 Second".into(), chapter: 0, block: 1, depth: 1 });
         assert_eq!(book.cover.as_deref(), Some(b"jpeg bytes".as_slice()));
     }
 

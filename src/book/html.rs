@@ -1641,6 +1641,10 @@ impl<'a, 's> Builder<'a, 's> {
         if style.display == Some(Display::Inherit) {
             style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
         }
+        // The reading of a word in Chinese or Japanese has no place in the line of the word.
+        if matches!(name, "rt" | "rp" | "rtc") {
+            style.display = Some(Display::None);
+        }
         let item = matches!(style.display, None | Some(Display::Item));
         if style.display == Some(Display::Item) {
             style.display = Some(Display::Block);
@@ -1824,6 +1828,8 @@ impl<'a, 's> Builder<'a, 's> {
             "td" | "th" => (&["td", "th"], &["tr", "table"]),
             "tr" => (&["tr"], &["table"]),
             "thead" | "tbody" | "tfoot" => (&["thead", "tbody", "tfoot", "tr"], &["table"]),
+            "rt" | "rp" => (&["rt", "rp"], &["ruby", "rtc"]),
+            "rb" | "rtc" => (&["rt", "rp", "rtc"], &["ruby"]),
             _ => return None,
         };
         let from = self.open.iter().rposition(|open| within.contains(&open.name.as_ref())).map_or(0, |at| at + 1);
@@ -3153,6 +3159,20 @@ mod tests {
         assert_eq!(read("nav { display: block }", nav), ["a", "b"]);
         assert_eq!(read("nav[hidden] { display: none } nav { display: block }", nav), ["b"]);
         assert_eq!(read("[hidden] { display: none } nav { display: block }", "<nav class='x' hidden/><nav><p>a</p></nav><p>b</p>"), ["a", "b"]);
+    }
+
+    #[test]
+    fn the_reading_of_a_word_stays_out_of_the_text() {
+        for page in [
+            "これは<ruby>漢字<rt>かんじ</rt></ruby>を読む。",
+            "これは<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>を読む。",
+            "これは<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>を読む。",
+            "これは<ruby>漢<rp>(<rt>かん<rp>)<rb>字<rt>じ</ruby>を読む。",
+            "これは<ruby><rb>漢</rb><rb>字</rb><rtc><rt>かん</rt> <rt>じ</rt></rtc></ruby>を読む。",
+        ] {
+            let p = blocks_with(&format!("<p>{page}</p><p>次</p>"), &Styles::parse("rt { display: block }"), |name| name);
+            assert_eq!(p.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["これは漢字を読む。", "次"], "{page}");
+        }
     }
 
     #[test]
