@@ -134,10 +134,13 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
                 r.appearance = false;
             }
         }))
-        .child(ui::word("tool-search", "Search", search, p).on_press_tx(move |s: &mut App, _: &mut Tx| {
+        .child(ui::word("tool-search", "Search", search, p).on_press_tx(move |s: &mut App, tx: &mut Tx| {
             if let Some(r) = &mut s.reader {
                 r.show_panel((!search).then_some(Panel::Search));
                 r.appearance = false;
+            }
+            if !search {
+                tx.focus("find", false);
             }
         }))
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
@@ -865,7 +868,7 @@ fn found(r: &Reader) -> El {
                 let p = r.look.palette();
                 if i == 0 {
                     let input = rune::text_input(&r.find, face(13.0, 400.0, 16.0)).key("find").label("Search in this book").placeholder("Search in this book", p.label).color(p.ink)
-                        .grow(1.0).min_w(0.0).single_line().autofocus()
+                        .grow(1.0).min_w(0.0).single_line()
                         .on_edit(|s: &mut App| match &mut s.reader {
                             Some(r) => &mut r.find,
                             None => &mut s.search,

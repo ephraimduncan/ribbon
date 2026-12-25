@@ -98,6 +98,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
         Key::Command('f') => {
             r.show_panel(Some(Panel::Search));
+            tx.focus("find", false);
         }
         Key::Right | Key::PageDown if paged => view::turn(s, true, tx),
         Key::Left | Key::PageUp if paged => view::turn(s, false, tx),
@@ -156,6 +157,18 @@ mod tests {
         press(&mut rt, Key::Command('z'), false);
         press(&mut rt, Key::Command('z'), true);
         assert_eq!(open(&mut rt).highlights.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_search_field_takes_the_keys_after_command_f() {
+        let (dir, mut rt) = reading("find", Layout::Pages);
+        press(&mut rt, Key::Command('f'), false);
+        for typed in ["w", "h", " ", "a"] {
+            press(&mut rt, Key::Text(typed.into()), false);
+        }
+        assert_eq!(open(&mut rt).find.text, "wh a");
+        assert_eq!(open(&mut rt).place.block, 80);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
