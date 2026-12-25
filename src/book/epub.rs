@@ -168,8 +168,10 @@ impl Package {
         let mut cover_id = None;
         let mut field: Option<(String, Option<String>, String)> = None;
         let mut creators: Vec<(String, String, String)> = Vec::new();
-        let mut roles: FastMap<String, String> = FastMap::default();
+        let mut collections: Vec<(String, String)> = Vec::new();
+        let mut refined: Vec<(String, String, String)> = Vec::new();
         let mut dates: Vec<(String, String)> = Vec::new();
+        let number = |text: &str| text.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0);
         for token in html::tokens(opf) {
             let tag = match token {
                 Token::Tag(tag) => tag,
@@ -209,13 +211,8 @@ impl Package {
                     "dc:date" if !year(&value).is_empty() => dates.push((about.unwrap_or_default(), year(&value))),
                     "dc:language" if p.meta.language.is_empty() => p.meta.language = value,
                     "dc:subject" => p.meta.tags.push(value),
-                    "role" => {
-                        if let Some(target) = about.filter(|r| !r.is_empty()) {
-                            roles.insert(target, value);
-                        }
-                    }
-                    "belongs-to-collection" => p.meta.series = value,
-                    "group-position" => p.meta.series_index = value.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
+                    "belongs-to-collection" => collections.push((about.unwrap_or_default(), value)),
+                    "role" | "collection-type" | "group-position" => refined.push((about.unwrap_or_default(), field, value)),
                     _ => {}
                 }
             }
@@ -238,11 +235,12 @@ impl Package {
                     match tag.attr("name").as_deref() {
                         Some("cover") => cover_id = Some(content),
                         Some("calibre:series") => p.meta.series = content,
-                        Some("calibre:series_index") => p.meta.series_index = content.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
+                        Some("calibre:series_index") => p.meta.series_index = number(&content),
                         _ => {}
                     }
                     if let Some(property) = tag.attr("property").filter(|_| !tag.empty) {
-                        field = Some((property, tag.attr("refines"), String::new()));
+                        let about = if property == "belongs-to-collection" { tag.attr("id").map(|id| format!("#{id}")) } else { tag.attr("refines") };
+                        field = Some((property, about, String::new()));
                     }
                 }
                 name if name.starts_with("dc:") => {
@@ -261,9 +259,15 @@ impl Package {
         }
         let published = dates.iter().find(|(event, _)| event.contains("publication")).or_else(|| dates.iter().find(|(event, _)| !matches!(event.as_str(), "modification" | "conversion")));
         p.meta.published = published.map(|(_, year)| year.clone()).unwrap_or_default();
+        let refined = |id: &str, property: &str| refined.iter().rfind(|(target, name, _)| target == id && name == property).map(|(_, _, value)| value);
+        let series = collections.iter().find(|(id, _)| refined(id, "collection-type").is_some_and(|kind| kind.eq_ignore_ascii_case("series")));
+        if let Some((id, name)) = series.or_else(|| collections.first().filter(|_| p.meta.series.is_empty())) {
+            p.meta.series = name.clone();
+            p.meta.series_index = refined(id, "group-position").map_or(0.0, |position| number(position));
+        }
         for (id, role, _) in &mut creators {
             if !id.is_empty()
-                && let Some(refined) = roles.get(id.as_str())
+                && let Some(refined) = refined(id, "role")
             {
                 *role = refined.clone();
             }
@@ -516,6 +520,27 @@ mod tests {
         ];
         for (source, year) in cases {
             assert_eq!(meta(&source).published, year, "{source}");
+        }
+    }
+
+    #[test]
+    fn the_series_and_its_number_come_from_one_collection() {
+        let collection = |id: &str, name: &str, kind: &str, position: &str| {
+            let about = |property: &str, value: &str| if value.is_empty() { String::new() } else { format!("<meta refines='#{id}' property='{property}'>{value}</meta>") };
+            format!("<meta id='{id}' property='belongs-to-collection'>{name}</meta>{}{}", about("collection-type", kind), about("group-position", position))
+        };
+        let calibre = "<meta name='calibre:series' content='Whales'/><meta name='calibre:series_index' content='3'/>";
+        let cases = [
+            (collection("a", "Holmes", "series", "5") + &collection("b", "Top 100", "set", "32"), "Holmes", 5.0),
+            (collection("a", "Top 100", "set", "32") + &collection("b", "Holmes", "series", ""), "Holmes", 0.0),
+            (collection("a", "Barsetshire", "set", "2") + &collection("b", "Top 100", "set", "32"), "Barsetshire", 2.0),
+            (collection("a", "Epic", "", "2"), "Epic", 2.0),
+            (collection("a", "Top 100", "set", "32") + calibre, "Whales", 3.0),
+            (calibre.to_string() + &collection("a", "Holmes", "series", "5"), "Holmes", 5.0),
+        ];
+        for (source, series, index) in cases {
+            let meta = meta(&source);
+            assert_eq!((meta.series.as_str(), meta.series_index), (series, index), "{source}");
         }
     }
 
