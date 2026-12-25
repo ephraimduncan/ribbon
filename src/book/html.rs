@@ -1567,9 +1567,10 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    /// Whether the paragraph so far is a drop cap, with perhaps a quotation mark before it.
+    /// Whether the paragraph so far is a drop cap, with perhaps a quotation mark beside it.
     fn starts_a_word(&self) -> bool {
-        self.text.ends_with(char::is_alphabetic) && self.text.chars().count() <= 3
+        let start = self.text.get(self.marked..).unwrap_or_default().trim_end();
+        start.chars().count() <= 3 && start.ends_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '’' | '"' | '\'' | '«' | '„'))
     }
 
     #[inline]
@@ -2286,6 +2287,9 @@ mod tests {
         assert_eq!(read(".cap { display: block; float: left } span.cap { float: none }", cap), "“\nI\nt was cold.");
         let floats = ".cap { display: block; float: left }";
         assert_eq!(read(floats, r#"<p><span class="cap">A</span> man came.</p>"#), "A man came.");
+        assert_eq!(read(floats, r#"<p><span class="cap">A </span>man came.</p>"#), "A man came.");
+        assert_eq!(read(floats, r#"<p><span class="cap">“</span><span class="cap">L’</span>été vint.</p>"#), "“L’été vint.");
+        assert_eq!(read(floats, r#"<ol><li><span class="cap">I</span>t was cold.</li></ol>"#), "1. It was cold.");
         assert_eq!(read(floats, r#"<p><span class="cap">12</span>In those days</p>"#), "12\nIn those days");
         assert_eq!(read(floats, r#"<p><span class="cap">A note</span>The text</p>"#), "A note\nThe text");
         assert_eq!(read(floats, r#"<p>The text<span class="cap">b</span>goes on</p>"#), "The text\nb\ngoes on");
