@@ -699,18 +699,18 @@ impl Reader {
 
     fn lay_more(&mut self) -> (bool, bool) {
         let began = std::time::Instant::now();
-        let watch_toc = self.panel == Some(Panel::Contents);
+        let watch_pages = self.panel.is_some_and(|panel| panel != Panel::Search);
         let pages_mode = self.look.pages();
         let cur_chapter = self.place.chapter;
         let mut visible_changed = false;
         let mut laid_any = false;
         while began.elapsed().as_millis() < 6 {
             let Some(chapter) = self.flow.borrow_mut().pending() else {
-                return (false, visible_changed || (laid_any && (watch_toc || pages_mode)));
+                return (false, visible_changed || (laid_any && (watch_pages || pages_mode)));
             };
             self.column(chapter);
             laid_any = true;
-            if watch_toc || (pages_mode && chapter < cur_chapter) {
+            if watch_pages || (pages_mode && chapter < cur_chapter) {
                 visible_changed = true;
             }
         }
@@ -743,6 +743,12 @@ impl Reader {
         let spread = self.spread();
         let local = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
         self.page_counts(place.chapter).0 + local + 1
+    }
+
+    /// The page number, if the chapter of the place has its layout.
+    pub fn laid_page(&self, place: Place) -> Option<usize> {
+        let laid = self.flow.borrow().laid(place.chapter).is_some();
+        laid.then(|| self.page_number(place))
     }
 
     pub fn turn(&mut self, forward: bool) {

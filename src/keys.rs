@@ -1101,4 +1101,40 @@ mod tests {
         assert_eq!(rows(&["1", "Chapter 2", "III."]), [["1", "1"], ["Chapter 2", "1"], ["III.", "1"]]);
         assert_eq!(rows(&["Prologue", "1", "2. The Storm"]), [["", "Prologue", "1"], ["", "1", "1"], ["2", "The Storm", "1"]]);
     }
+
+    #[test]
+    fn the_lists_of_the_side_panel_show_the_same_page() {
+        let block = |i| Block { kind: Kind::Para, text: format!("Paragraph {i} {}", "says that a whale is a large fish ".repeat(6)), paragraph: true, ..Block::default() };
+        let part = |_| Chapter { title: String::new(), blocks: (0..60).map(block).collect() };
+        let toc = vec![crate::book::TocEntry { title: "Whales".into(), chapter: 5, block: 0, depth: 0 }];
+        for layout in [Layout::Pages, Layout::Scroll] {
+            let book = Book { chapters: (0..6).map(part).collect(), toc: toc.clone(), ..Book::default() };
+            let (dir, mut rt) = opened("pages", book, layout);
+            let start = Place { chapter: 5, ..Place::default() };
+            open(&mut rt).go(start);
+            settle(&mut rt);
+            let App { lib, reader, .. } = &mut rt.state;
+            reader.as_mut().unwrap().toggle_bookmark(lib.as_ref().unwrap(), 1).unwrap();
+            show_mark(&mut rt, start, Place { offset: 9, ..start }, false);
+            let stored = open(&mut rt).bookmarks[0].page as usize;
+            for (panel, size) in [(crate::reader::Panel::Highlights, 24.0), (crate::reader::Panel::Bookmarks, 25.0), (crate::reader::Panel::Contents, 26.0)] {
+                let r = open(&mut rt);
+                r.show_panel(Some(panel));
+                r.look.size = size;
+                r.retype();
+                rt.update(|s, tx| assert!(s.reader.as_mut().unwrap().tick(0.0, tx), "{panel:?}"));
+                (0..60).for_each(|_| settle(&mut rt));
+                let page = open(&mut rt).page_number(start);
+                assert!(page > stored + 10, "{page} {stored}");
+                let (list, words) = match panel {
+                    crate::reader::Panel::Highlights => ("/marked/", format!("Whales · page {page}")),
+                    crate::reader::Panel::Bookmarks => ("/bookmarks/", format!("Page {page} · ")),
+                    _ => ("/contents/", page.to_string()),
+                };
+                let shown = texts(&rt, list);
+                assert!(shown.iter().any(|text| text.starts_with(&words)), "{words}: {shown:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

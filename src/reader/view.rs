@@ -1002,8 +1002,7 @@ fn contents(r: &Reader, p: &Palette) -> El {
                 let p = r.look.palette();
                 let here = r.toc_at(r.place) == Some(i);
                 let place = Place { chapter: entry.chapter, block: entry.block, offset: 0 };
-                let is_laid = r.flow.borrow().laid(entry.chapter).is_some();
-                let page = is_laid.then(|| r.page_number(place));
+                let page = r.laid_page(place);
                 memo(format!("toc-{i}"), (r.row.id, page, here, p), || {
                     let (number, parsed_name) = &r.toc_parsed[i];
                     let number = r.toc_has_numbers.then(|| number.filter(|_| !parsed_name.is_empty()).map(|n| n.to_string()).unwrap_or_default());
@@ -1034,7 +1033,7 @@ fn bookmarks(r: &Reader, p: &Palette) -> El {
             let Some(mark) = r.bookmarks.get(i) else { return el() };
             let p = r.look.palette();
             let id = mark.id;
-            let page = format!("Page {}", mark.page);
+            let page = format!("Page {}", r.laid_page(mark.place).unwrap_or(mark.page as usize));
             let (name, at) = if mark.label.is_empty() { (page, String::new()) } else { (mark.label.clone(), format!("{page} · ")) };
             col().key(format!("bookmark-{id}")).role("link").px(8.0).py(8.0).gap(2.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
                 .child(ui::name(name, &p).w_full().wrap().max_lines(2))
@@ -1076,9 +1075,10 @@ fn marked(r: &Reader, p: &Palette) -> El {
                     cell = cell.child(text(&mark.note).font(face(12.0, 400.0, 17.0).italic()).color(p.label).w_full().wrap().max_lines(2));
                 }
                 let pen = (mark.tint, mark.stroke);
+                let page = r.laid_page(mark.start).unwrap_or(mark.page as usize);
                 let place = row().gap(6.0).center_y()
                     .child(el().size(8.0, 8.0).radius(4.0).fill(theme::tint(mark.tint).1))
-                    .child(text(format!("{} · page {}", mark.label, mark.page)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).grow(1.0).min_w(0.0).truncate());
+                    .child(text(format!("{} · page {page}", mark.label)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).grow(1.0).min_w(0.0).truncate());
                 cell.child(place)
                     .on_press_tx(go_to(mark.start))
                     .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
