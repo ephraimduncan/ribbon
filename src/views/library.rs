@@ -210,7 +210,7 @@ fn empty(s: &App, p: &Palette) -> El {
         .child(ui::button("show-folder", "Show the folder", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx)));
     main("empty", 40.0)
         .child(toolbar(s, p, "Search your library", 320.0, add_books(s)))
-        .child(col().w(520.0).h(264.0).gap(24.0).justify_center().child(words).child(buttons))
+        .child(col().w_full().max_w(520.0).h(264.0).gap(24.0).justify_center().child(words).child(buttons))
 }
 
 /// Other books need a new key, so that the list starts at its top.
@@ -356,11 +356,11 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(ui::primary("continue", "Continue").on_press(move |s: &mut App| actions::open(s, id)))
         .child(text(&r.label).font(face(13.0, 400.0, 16.0)).color(p.ink).grow(1.0).min_w(0.0).truncate())
         .child(text(pages).font(tabular(face(13.0, 400.0, 16.0))).color(p.label));
-    let details = col().w(560.0).py(2.0).justify_between()
+    let details = col().grow(1.0).min_w(340.0).max_w(560.0).py(2.0).gap(8.0).justify_between()
         .child(titles)
         .child(text(&r.excerpt).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().max_lines(3))
         .child(col().gap(16.0).child(bar).child(stand));
-    row().key("continue-reading").gap(40.0).child(with_menu(ticked_cover(s, book, 176.0, 264.0), id).label(book.title.clone()).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
+    row().key("continue-reading").w_full().flex_wrap().gaps(20.0, 40.0).child(with_menu(ticked_cover(s, book, 176.0, 264.0), id).label(book.title.clone()).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
 }
 
 fn standing(book: &BookRow) -> String {
