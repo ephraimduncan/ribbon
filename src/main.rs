@@ -46,6 +46,7 @@ fn main() {
             ("text", demo::text),
             ("fetch", demo::fetch),
             ("stats", demo::stats),
+            ("year", demo::year),
             ("book-stats", demo::book_stats),
             ("states", demo::states),
         ],

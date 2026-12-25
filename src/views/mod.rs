@@ -4,6 +4,7 @@ mod sheets;
 mod states;
 mod passages;
 mod stats;
+mod year;
 
 pub use stats::Pace;
 
