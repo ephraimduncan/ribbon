@@ -1558,8 +1558,9 @@ fn is_void(name: &str) -> bool {
     matches!(name, "br" | "hr" | "img" | "image" | "meta" | "link" | "input" | "col" | "mbp:pagebreak")
 }
 
-const SUPERSCRIPTS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
-const SUBSCRIPTS: [char; 10] = ['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉'];
+/// The characters that have a small form above the line, with that form, and those that have one below it.
+const RAISED: (&str, &str) = ("0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVWβγδφχ", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵝᵞᵟᵠᵡ");
+const LOWERED: (&str, &str) = ("0123456789+-−=()aehijklmnoprstuvxβγρφχ", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓᵦᵧᵨᵩᵪ");
 
 /// A space in the text of a file. A vertical tab counts too, as it does for `char::is_whitespace`.
 #[inline]
@@ -2230,6 +2231,9 @@ impl<'a, 's> Builder<'a, 's> {
         if trimmed_len > 0 {
             self.record_size(style.scale(), trimmed_len);
         }
+        let cased = |c: char| if upper { c.to_uppercase().next().unwrap_or(c) } else { c };
+        let small = |c: char| small(cased(c), raised);
+        let whole = script && self.is_script(s, raised, small);
         for (at, c) in s.char_indices().filter(|(_, c)| *c != '\u{ad}') {
             if !script && self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
                 self.mend(&s[at..]);
@@ -2243,8 +2247,7 @@ impl<'a, 's> Builder<'a, 's> {
             }
             self.start_item();
             match c {
-                '0'..='9' if raised => self.text.push(SUPERSCRIPTS[(c as u8 - b'0') as usize]),
-                '0'..='9' if lowered => self.text.push(SUBSCRIPTS[(c as u8 - b'0') as usize]),
+                c if whole || (script && c.is_ascii_digit()) => self.text.push(small(c).unwrap_or(c)),
                 c if upper => self.text.extend(c.to_uppercase()),
                 c => self.text.push(c),
             }
@@ -2261,6 +2264,20 @@ impl<'a, 's> Builder<'a, 's> {
         self.shift(0, marker.len());
         self.marked = marker.len();
         marker.len()
+    }
+
+    /// Whether raised or lowered text shows in small characters. If not, only its digits do, as in `3rd`.
+    fn is_script(&self, text: &str, raised: bool, small: impl Fn(char) -> Option<char>) -> bool {
+        let text = text.trim();
+        if !text.chars().all(|c| c.is_whitespace() || c == '\u{ad}' || small(c).is_some()) {
+            return false;
+        }
+        if !text.contains(char::is_alphabetic) {
+            return true;
+        }
+        let before = self.text.chars().next_back().filter(|c| !c.is_whitespace());
+        let one_word = !text.contains(char::is_whitespace) || text.contains(['+', '-', '−', '=']);
+        one_word && (before.is_some() || text.chars().count() == 1) && !(raised && ends_a_word(before, text))
     }
 
     /// Whether the end of the text can be part of a place where a space was lost.
@@ -2556,15 +2573,28 @@ fn on_one_line(tag: &Tag<'_>, parts: &[String]) -> String {
 
 /// A part above or below the line. A part that has no small characters follows a `^` or a `_`.
 fn script(text: &str, mark: char) -> String {
-    let (digits, plus, minus) = if mark == '^' { (SUPERSCRIPTS, '⁺', '⁻') } else { (SUBSCRIPTS, '₊', '₋') };
-    let small = |c: char| match c {
-        '0'..='9' => Some(digits[(c as u8 - b'0') as usize]),
-        '+' => Some(plus),
-        '-' | '−' => Some(minus),
-        _ => None,
-    };
+    let small = |c: char| small(c, mark == '^').filter(|_| !c.is_alphabetic());
     let sign = !text.contains(|c: char| c.is_alphanumeric() || c == '∞');
     text.chars().map(small).collect::<Option<String>>().unwrap_or_else(|| if sign { text.into() } else { format!("{mark}{}", grouped(text)) })
+}
+
+/// The form of a character above the line, or else below it.
+fn small(c: char, raised: bool) -> Option<char> {
+    let (plain, small) = if raised { RAISED } else { LOWERED };
+    plain.chars().zip(small.chars()).find(|(plain, _)| *plain == c).map(|(_, small)| small)
+}
+
+/// Whether raised letters are the end of a number or of a short name, which people also write on the line: `3rd`, `XIXe`, `McKay`.
+fn ends_a_word(before: Option<char>, letters: &str) -> bool {
+    matches!(
+        (before, letters),
+        (_, "st" | "nd" | "rd" | "th" | "ST" | "ND" | "RD" | "TH")
+            | (Some('0'..='9' | 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M'), "e" | "er" | "re")
+            | (Some('0'..='9' | 'N'), "o")
+            | (Some('M'), "c" | "r" | "rs" | "me" | "lle")
+            | (Some('S'), "t" | "te" | "r")
+            | (Some('D' | 'J'), "r")
+    )
 }
 
 fn grouped(text: &str) -> String {
@@ -2920,6 +2950,13 @@ mod tests {
         }
         let css = Styles::parse(".c { font-family: 'Courier New', monospace }");
         assert_eq!(blocks_with("<p><span class='c'>list.Add x</span></p>", &css, |name| name).blocks[0].text, "list.Add x");
+    }
+
+    #[test]
+    fn a_small_letter_above_or_below_the_line_stays_small() {
+        let read = |page: &str| blocks(&format!("<p>{page}</p>")).blocks[0].text.clone();
+        assert_eq!(read("2<sup>n</sup> 10<sup>-3</sup> x<sub>n+1</sub> T<sub>max</sub> note<sup>a</sup> e<sup>ix</sup> Cl<sup>-</sup> A<sup>T</sup>"), "2ⁿ 10⁻³ xₙ₊₁ Tₘₐₓ noteᵃ eⁱˣ Cl⁻ Aᵀ");
+        assert_eq!(read("1<sup>st</sup> 4<sup>TH</sup> XIX<sup>e</sup> M<sup>c</sup>Kay x<sup>q</sup> <sub>see note</sub> a<sup>[b2]</sup>"), "1st 4TH XIXe McKay xq see note a[b²]");
     }
 
     #[test]
