@@ -349,9 +349,10 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
                 ("navpoint", false) => (depth, label) = (depth + 1, None),
                 ("navpoint", true) => depth = depth.saturating_sub(1),
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
-                ("content", false) if ncx => {
+                // The lists of pages and figures have no navPoint around their entries.
+                ("content", false) if ncx && depth > 0 => {
                     if let (Some(title), Some(src)) = (label.take(), tag.attr("src")) {
-                        out.push((html::squash(&title), src, depth.saturating_sub(1)));
+                        out.push((html::squash(&title), src, depth - 1));
                     }
                 }
                 ("nav", false) => in_toc = tag.attr("epub:type").is_none_or(|t| t.contains("toc")),
@@ -651,6 +652,14 @@ mod tests {
         let nav = "<nav epub:type='toc'><ol><li><a href='a.xhtml'>Chapter 1<br/>The <i>S</i>ea</a></li><li><a href='b.xhtml'><h2>Chapter 2</h2><h3>The Land</h3></a></li></ol></nav>";
         let titles: Vec<_> = toc_links(nav, "nav.xhtml").into_iter().map(|(title, ..)| title).collect();
         assert_eq!(titles, ["Chapter 1 The Sea", "Chapter 2 The Land"]);
+    }
+
+    #[test]
+    fn lists_of_pages_and_figures_are_not_in_the_contents() {
+        let ncx = "<ncx><docTitle><text>Moby-Dick</text></docTitle><navMap><navPoint><navLabel><text>Loomings</text></navLabel><content src='a.xhtml'/></navPoint></navMap>
+            <pageList><navLabel><text>Pages</text></navLabel><pageTarget><navLabel><text>12</text></navLabel><content src='a.xhtml#p12'/></pageTarget></pageList>
+            <navList><navLabel><text>Figures</text></navLabel><navTarget><navLabel><text>Figure 1</text></navLabel><content src='a.xhtml#f1'/></navTarget></navList></ncx>";
+        assert_eq!(toc_links(ncx, "toc.ncx").into_iter().map(|(title, ..)| title).collect::<Vec<_>>(), ["Loomings"]);
     }
 
     #[test]
