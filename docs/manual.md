@@ -49,7 +49,7 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 | Left, Page Up, Shift-Space | Previous page |
 | Space (auto-scroll layout) | Start or stop the scroll |
 | Cmd-Z | Remove the last highlight |
-| Cmd-F | Search in the book |
+| Cmd-F | Search in the book. **Search all books** in that panel looks for the same words in each book. |
 | Cmd-Shift-F | Start or stop the zen mode |
 | Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |
 

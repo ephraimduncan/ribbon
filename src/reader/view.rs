@@ -880,7 +880,12 @@ fn found(r: &Reader) -> El {
                         (0, false) => "Nothing found.".to_string(),
                         (n, false) => crate::views::plural(n, "place", "places"),
                     };
-                    return col().w_full().gap(8.0).pb(8.0).child(field).child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).px(8.0));
+                    let words = r.find.text.trim().to_string();
+                    let everywhere = (!words.is_empty() && s.text.is_some()).then(|| {
+                        ui::word("find-everywhere", "Search all books", false, &p).on_press_tx(move |s: &mut App, tx: &mut Tx| crate::text_search::ask_from_reader(s, words.clone(), tx))
+                    });
+                    let state = row().w_full().h(28.0).pl(8.0).justify_between().center_y().child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)).children(everywhere);
+                    return col().w_full().gap(4.0).pb(4.0).child(field).child(state);
                 }
                 let Some(hit) = r.found.get(i - 1) else { return el() };
                 col().key(format!("found-{}", i - 1)).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
