@@ -1018,4 +1018,46 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn each_list_of_the_side_panel_keeps_its_own_place() {
+        let block = |i| Block { kind: Kind::Para, text: format!("Paragraph {i}"), paragraph: true, ..Block::default() };
+        let title = |i: usize| format!("Chapter {}: {}", i + 1, "A long name of a chapter ".repeat(1 + i % 4).trim());
+        let toc = (0..120).map(|i| crate::book::TocEntry { title: title(i), chapter: 0, block: i, depth: usize::from(i == 1) }).collect();
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: (0..120).map(block).collect() }], toc, ..Book::default() };
+        let (dir, mut rt) = opened("lists", book, Layout::Pages);
+        let App { lib, reader, .. } = &mut rt.state;
+        let r = reader.as_mut().unwrap();
+        for i in 0..40 {
+            r.place = Place { block: i * 3, ..Place::default() };
+            r.picked = Some(Picked { start: r.place, end: Place { offset: 9, ..r.place }, text: "Paragraph ".repeat(1 + i % 9) });
+            r.highlight(lib.as_ref().unwrap(), 1).unwrap();
+            let row = lib.as_ref().unwrap().db.add_bookmark(&crate::library::db::Bookmark { book: r.row.id, place: r.place, ..Default::default() }).unwrap();
+            r.bookmarks.push(crate::library::db::Bookmark { id: row, place: r.place, label: "A long label ".repeat(1 + i % 4), ..Default::default() });
+        }
+        r.show_panel(Some(crate::reader::Panel::Contents));
+        rt.invalidate();
+        rt.frame(0.2);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(&title(0))));
+        // The first row below the tabs, and its top.
+        let first = |rt: &Runtime<App>| {
+            let rows = rt.elements().into_iter().filter(|e| !e.exiting && e.key.as_deref().is_some_and(|key| ["toc-", "mark-", "bookmark-"].iter().any(|list| key.starts_with(list))) && e.rect[1] + e.rect[3] > 112.0);
+            rows.min_by(|a, b| a.rect[1].total_cmp(&b.rect[1])).map(|e| (e.path, e.rect[1])).unwrap()
+        };
+        let mut left = Vec::new();
+        for (tab, dy) in [("tab-contents", -1500.0), ("tab-highlights", -700.0), ("tab-bookmarks", -400.0)] {
+            tap(&mut rt, tab);
+            let start = first(&rt);
+            assert!(start.1 >= 111.0, "{tab} opens at {start:?}");
+            rt.wheel(160.0, 500.0, dy);
+            (0..4).for_each(|_| { rt.frame(0.2); });
+            assert_ne!(first(&rt).0, start.0);
+            left.push((tab, first(&rt)));
+        }
+        for (tab, (row, _)) in left.iter().chain(&left) {
+            tap(&mut rt, tab);
+            assert_eq!(&first(&rt).0, row, "{tab}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

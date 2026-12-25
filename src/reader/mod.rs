@@ -238,6 +238,8 @@ pub struct Reader {
     pub place: Place,
     pub bar: Bar,
     pub panel: Option<Panel>,
+    /// The first row that shows in each list of the side panel.
+    pub tops: [usize; 4],
     pub appearance: bool,
     pub bible: Bible,
     pub highlights: Vec<Highlight>,
@@ -471,6 +473,7 @@ impl Reader {
             place,
             bar: Bar::Hidden,
             panel: None,
+            tops: [0; 4],
             appearance: false,
             picked: None,
             note: None,

@@ -871,9 +871,10 @@ fn notes_beside(r: &Reader, chapter: usize, index: usize) -> Vec<(f32, &Highligh
 
 fn side_panel(r: &Reader, p: &Palette) -> El {
     let choice = |key: &'static str, name: &'static str, panel: Panel| {
-        tab(key, name, r.panel == Some(panel), p).on_press(move |s: &mut App| {
-            if let Some(r) = &mut s.reader {
+        tab(key, name, r.panel == Some(panel), p).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            if let Some(r) = s.reader.as_mut().filter(|r| r.panel != Some(panel)) {
                 r.panel = Some(panel);
+                tx.scroll_key_to(row_key(r, panel, r.tops[panel as usize]), 0.0);
             }
         })
     };
@@ -890,8 +891,27 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
             .child(choice("tab-bookmarks", "Bookmarks", Panel::Bookmarks))
             .child(choice("tab-highlights", "Highlights", Panel::Highlights)));
     }
-    let side = side.child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()));
+    let side = side.child(col().key(format!("side-{:?}", r.panel)).w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()));
     if r.look.pages() { el().h_full().pt(BAR_HEIGHT).child(side) } else { side }
+}
+
+fn row_key(r: &Reader, panel: Panel, i: usize) -> String {
+    match panel {
+        Panel::Contents => format!("toc-{i}"),
+        Panel::Bookmarks => format!("bookmark-{}", r.bookmarks.get(i).map_or(i as i64, |mark| mark.id)),
+        Panel::Highlights => format!("mark-{}", r.highlights.get(i).map_or(i as i64, |mark| mark.id)),
+        Panel::Search => "found-head".into(),
+    }
+}
+
+/// Remembers the first row that shows, for the next time that the user opens the list.
+fn keeps_top(list: El, panel: Panel) -> El {
+    list.on_visible_rows(move |s: &mut App, visible| {
+        if let Some(r) = &mut s.reader {
+            r.tops[panel as usize] = visible.start;
+        }
+        false
+    })
 }
 
 pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) -> El {
@@ -940,7 +960,7 @@ fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
 }
 
 fn contents(r: &Reader) -> El {
-    col()
+    let list = col()
         .key("contents")
         .w_full()
         .growth(GrowthSpec::default())
@@ -966,7 +986,8 @@ fn contents(r: &Reader) -> El {
                     contents_row(format!("toc-{i}"), Entry { number, name, page, here, part, depth: entry.depth }, &p).on_press_tx(go_to(place))
                 })
             },
-        )
+        );
+    keeps_top(list, Panel::Contents)
 }
 
 fn empty_list(words: &str, p: &Palette) -> El {
@@ -977,29 +998,38 @@ fn bookmarks(r: &Reader, p: &Palette) -> El {
     if r.bookmarks.is_empty() {
         return col().w_full().child(empty_list("No bookmarks yet. Bookmark in the toolbar marks the page you are on.", p));
     }
-    col().key("bookmarks").w_full().children(r.bookmarks.iter().map(|mark| {
-        let id = mark.id;
-        let page = format!("Page {}", mark.page);
-        let (name, at) = if mark.label.is_empty() { (page, String::new()) } else { (mark.label.clone(), format!("{page} · ")) };
-        col().key(format!("bookmark-{id}")).role("link").px(8.0).py(8.0).gap(2.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
-            .child(ui::name(name, p).w_full().wrap().max_lines(2))
-            .child(text(format!("{at}{}", crate::views::day(mark.created))).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
-            .on_press_tx(go_to(mark.place))
-            .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
-                tx.popup_menu(PopupMenu::new().item(PopupItem::new("remove", "Remove bookmark")), press, move |s: &mut App, picked, _| {
-                    if picked.is_some() {
-                        keep(s, |r, lib, _| r.remove_bookmark(lib, id));
-                    }
-                });
-            })
-    }))
+    let list = col().key("bookmarks").w_full().growth(GrowthSpec::default()).virtual_overscan(0.5, 0.25).virtual_rows(
+        r.bookmarks.len(),
+        50.0,
+        |s: &App, i| Cow::Owned(s.reader.as_ref().map_or_else(String::new, |r| row_key(r, Panel::Bookmarks, i))),
+        |s: &App, i| {
+            let Some(r) = &s.reader else { return el() };
+            let Some(mark) = r.bookmarks.get(i) else { return el() };
+            let p = r.look.palette();
+            let id = mark.id;
+            let page = format!("Page {}", mark.page);
+            let (name, at) = if mark.label.is_empty() { (page, String::new()) } else { (mark.label.clone(), format!("{page} · ")) };
+            col().key(format!("bookmark-{id}")).role("link").px(8.0).py(8.0).gap(2.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+                .child(ui::name(name, &p).w_full().wrap().max_lines(2))
+                .child(text(format!("{at}{}", crate::views::day(mark.created))).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
+                .on_press_tx(go_to(mark.place))
+                .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
+                    tx.popup_menu(PopupMenu::new().item(PopupItem::new("remove", "Remove bookmark")), press, move |s: &mut App, picked, _| {
+                        if picked.is_some() {
+                            keep(s, |r, lib, _| r.remove_bookmark(lib, id));
+                        }
+                    });
+                })
+        },
+    );
+    keeps_top(list, Panel::Bookmarks)
 }
 
 fn marked(r: &Reader, p: &Palette) -> El {
     if r.highlights.is_empty() {
         return col().w_full().child(empty_list("No highlights yet. Select some text to make one.", p));
     }
-    col()
+    let list = col()
         .key("marked")
         .w_full()
         .growth(GrowthSpec::default())
@@ -1007,10 +1037,7 @@ fn marked(r: &Reader, p: &Palette) -> El {
         .virtual_rows(
             r.highlights.len(),
             84.0,
-            |s: &App, i| {
-                let id = s.reader.as_ref().and_then(|r| r.highlights.get(i)).map_or(i as i64, |m| m.id);
-                Cow::Owned(format!("mark-{id}"))
-            },
+            |s: &App, i| Cow::Owned(s.reader.as_ref().map_or_else(String::new, |r| row_key(r, Panel::Highlights, i))),
             |s: &App, i| {
                 let Some(r) = &s.reader else { return el() };
                 let Some(mark) = r.highlights.get(i) else { return el() };
@@ -1048,7 +1075,8 @@ fn marked(r: &Reader, p: &Palette) -> El {
                         }));
                     })
             },
-        )
+        );
+    keeps_top(list, Panel::Highlights)
 }
 
 fn found(r: &Reader) -> El {
