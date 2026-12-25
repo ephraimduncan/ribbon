@@ -441,7 +441,8 @@ impl Reader {
         };
         reader.place = reader.clamp_place(reader.place);
         reader.jump = Some(reader.place);
-        reader.moved.get_mut().progress = reader.progress(reader.place);
+        // The last page is saved as 100%, not as the start of that page.
+        reader.moved.get_mut().progress = if reader.place == reader.row.place { reader.row.progress } else { reader.progress(reader.place) };
         reader
     }
 
@@ -1323,13 +1324,20 @@ mod tests {
     #[test]
     fn the_words_before_the_place_where_a_book_opens_are_not_read() {
         let paragraph = "word ".repeat(100);
-        let (dir, lib, r) = open("opens", prose(&[&[paragraph.trim(); 200]]), None);
-        let mut r = Reader::new(&lib, r.row, r.book, Place { block: 150, ..Place::default() }, None);
-        r.look.layout = Layout::Pages;
-        r.retype();
-        r.save(&lib, r.moved.get().time + 60).unwrap();
-        let read = lib.db.reading().unwrap();
-        assert_eq!((read[0].seconds, read[0].words), (60, 0));
+        let (dir, lib, mut r) = open("opens", prose(&[&[paragraph.trim(); 200]]), None);
+        let mut opens = |block: usize| {
+            let row = lib.db.books().unwrap().remove(0);
+            r = Reader::new(&lib, row, std::mem::take(&mut r.book), Place { block, ..Place::default() }, None);
+            r.look.layout = Layout::Pages;
+            r.retype();
+            r.save(&lib, r.moved.get().time + 60).unwrap();
+            let read = lib.db.reading().unwrap();
+            (read[0].seconds, read[0].words)
+        };
+        assert_eq!(opens(150), (60, 0));
+        // The last page is saved as 100% of the book.
+        let last = opens(199);
+        assert_eq!(opens(199), (180, last.1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
