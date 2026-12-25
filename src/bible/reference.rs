@@ -46,12 +46,13 @@ enum Style {
 fn passages(text: &str, book: usize, named: &Book) -> Option<Vec<(usize, Passage)>> {
     let mut scan = Scan(text);
     scan.name(named)?;
-    scan.eat(&["."]);
-    scan.spaces();
+    let full = text[..text.len() - scan.0.len()].rsplit(' ').next().is_some_and(|name| named.name.ends_with(name));
+    let point = scan.eat(&["."]);
+    let ends_sentence = scan.spaces() && point && full;
     let mut style = if scan.0.starts_with(|c: char| c.is_ascii_digit()) { Style::Colon } else { Style::Roman };
     let with_verse = scan.attempt(|scan| {
         let chapter = scan.chapter(named, style)?;
-        if style == Style::Colon && scan.0.starts_with('.') {
+        if style == Style::Colon && scan.0.trim_start().starts_with('.') {
             style = Style::Dot;
         }
         let verse = if scan.mark(style) {
@@ -64,6 +65,7 @@ fn passages(text: &str, book: usize, named: &Book) -> Option<Vec<(usize, Passage
     });
     let (chapter, verse) = with_verse.or_else(|| {
         if named.chapters == 1 {
+            (!ends_sentence).then_some(())?;
             scan.verse_word();
             return Some((1, Some(scan.verse_alone(book, 1)?)));
         }
@@ -264,10 +266,6 @@ impl Scan<'_> {
 
     fn before_a_verse(&mut self) -> bool {
         let spaced = self.spaces();
-        if self.eat(&["."]) {
-            self.spaces();
-            return true;
-        }
         if spaced {
             self.verse_word();
         }
@@ -392,6 +390,20 @@ mod tests {
             ("Psalm 90:4, 1,000 years", &["Psalm 90:4"]),
             ("Genesis 1:26 – 7 days", &["Genesis 1:26"]),
             ("Psalm 51:21", &["Psalm 51:21"]),
+        ] {
+            assert_eq!(each(text), labels, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_point_with_a_space_after_it_ends_the_sentence() {
+        for (text, labels) in [
+            ("He read Acts 2. 3 men came.", &["Acts 2"][..]),
+            ("Read Acts 2.\n3. Who spoke first?", &["Acts 2"]),
+            ("John 3:16, 17. 3 more", &["John 3:16–17"]),
+            ("Read Jude. 3 men came.", &[]),
+            ("Phlm. 6", &["Philemon 1:6"]),
+            ("John 3 .16", &["John 3:16"]),
         ] {
             assert_eq!(each(text), labels, "{text}");
         }
