@@ -272,6 +272,8 @@ pub struct App {
     pub incoming_total: usize,
     /// The files in the library folder that are not books of the library, with their sizes: the new ones, and those that Ribbon cannot read.
     strays: FastMap<PathBuf, u64>,
+    /// When the timer of `keep_time` ends.
+    wake: i64,
     pub notice: Option<String>,
     backup: Arc<Mutex<Backup>>,
     keeping: Arc<AtomicBool>,
@@ -335,6 +337,7 @@ impl App {
             incoming: VecDeque::new(),
             incoming_total: 0,
             strays: FastMap::default(),
+            wake: 0,
             notice: None,
             backup: Arc::new(Mutex::new(Backup::Off)),
             keeping: Arc::new(AtomicBool::new(false)),
@@ -632,10 +635,14 @@ impl App {
     pub fn keep_time(&mut self, tx: &mut Tx) -> bool {
         let searches = self.data.searches.iter().map(|saved| saved.query.as_str()).chain([self.search.text.as_str()]);
         let Some(next) = searches.filter_map(|query| Query::parse(query).changes_at(&self.data.books, self.index.at)).min() else { return false };
-        let left = next - self.time();
-        if left > 0 {
-            // The timer does not run while the computer sleeps.
-            tx.wake_after(std::time::Duration::from_secs(left.min(3600) as u64));
+        let now = self.time();
+        if next > now {
+            // The timer stops while the computer sleeps, so it is an hour at most. A new timer for each frame would wake the window for each frame of the last hour.
+            let due = next.min(now + 3600);
+            if self.wake <= now || self.wake > due {
+                self.wake = due;
+                tx.wake_after(std::time::Duration::from_secs((due - now) as u64));
+            }
             return false;
         }
         self.data_rev += 1;
@@ -1603,6 +1610,13 @@ mod tests {
         app.now = 1_000_000 + 48 * HOUR + 1;
         assert!(app.keep_time(&mut Tx::default()));
         assert_eq!(counts(&app), (0, 1));
+
+        app.now = 1_000_000;
+        app.refresh();
+        app.keep_time(&mut Tx::default());
+        app.now += 60;
+        app.keep_time(&mut Tx::default());
+        assert_eq!(app.wake, 1_000_000 + HOUR, "a timer that still runs does not get a second one");
         let _ = std::fs::remove_dir_all(&home);
     }
 
