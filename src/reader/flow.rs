@@ -2093,7 +2093,7 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
         }
         if let Some(&next) = lines.get(i + 1) {
             let between = &text[lend..next.start()];
-            if between.contains('\n') || (!between.is_empty() && text[next.start()..].starts_with(is_mark)) {
+            if between.contains('\n') || text[next.start()..].starts_with(is_mark) {
                 display.push('\n');
             } else if !between.is_empty() {
                 display.push(' ');
@@ -2103,9 +2103,9 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
     Composed { display, spans: Vec::new(), hyphens, anchors, links: Vec::new() }
 }
 
-/// A mark joins the space before it, so a line cannot end at that space.
+/// A mark joins the space or dash before it, so a line cannot end there.
 fn is_mark(c: char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200c}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}')
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{64b}'..='\u{655}' | '\u{670}' | '\u{302a}'..='\u{302d}' | '\u{3099}'..='\u{309a}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200c}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}')
 }
 
 #[cfg(test)]
@@ -2179,8 +2179,11 @@ mod tests {
         let (_, comp) = compose("one two\nthree", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }, Line { range: 8..13, hyphen: false }], 0);
         assert_eq!(comp.display, "one two\nthree");
         assert_eq!(comp.display_at(8), 8);
-        let (_, comp) = compose("one \u{301}x", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }], 0);
-        assert_eq!(comp.display, "one\n\u{301}x");
+        for (text, end) in [("one \u{301}x", 3), ("one \u{64e}x", 3), ("one-\u{301}x", 4)] {
+            let (_, comp) = compose(text, &[Line { range: 0..end, hyphen: false }, Line { range: 4..7, hyphen: false }], 0);
+            assert_eq!(comp.display, format!("{}\n{}", &text[..end], &text[4..]));
+            assert_eq!(comp.source_at(comp.display_at(4)), 4);
+        }
     }
 
     #[test]
