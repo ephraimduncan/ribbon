@@ -1200,9 +1200,13 @@ fn numbered(title: &str) -> (Option<u32>, String) {
     let initials = head.len() == 1 && roman(head).is_some() && matches!(tail.strip_prefix('.').map(|name| name.trim_start().as_bytes()), Some([b'A'..=b'Z', b'.', ..]));
     match number {
         Some(n) if named && !section && !initials => {
-            let name = tail.find(|c: char| !c.is_whitespace() && !".,:;)]|/•·-‐‑‒–—―".contains(c)).unwrap_or(tail.len());
-            let dots = tail[..name].find("...").filter(|&at| at > 0);
-            (Some(n), tail[dots.unwrap_or(name)..].to_string())
+            // The full stop of `.NET` or `...And Then` is part of the name.
+            let begins = |at: usize, c: char| match c {
+                '.' => tail[..at].ends_with(char::is_whitespace) && tail[at + 1..].starts_with(|c: char| !c.is_whitespace()),
+                _ => !c.is_whitespace() && !",:;)]|/•·-‐‑‒–—―".contains(c),
+            };
+            let name = tail.char_indices().find(|&(at, c)| begins(at, c)).map_or(tail.len(), |(at, _)| at);
+            (Some(n), tail[name..].to_string())
         }
         _ => (None, title.to_string()),
     }
@@ -1227,6 +1231,8 @@ mod tests {
             ("3. ¿Qué pasa?", 3, "¿Qué pasa?"),
             ("1. $100", 1, "$100"),
             ("3. ...And Then", 3, "...And Then"),
+            ("Chapter 3. .NET Basics", 3, ".NET Basics"),
+            ("4 .", 4, ""),
             ("CHAPTER I.—Down the Hole", 1, "Down the Hole"),
             ("Chapter 1 - Name", 1, "Name"),
             ("Chapter 1, Name", 1, "Name"),
