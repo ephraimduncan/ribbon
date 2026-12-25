@@ -1595,7 +1595,15 @@ impl<'a, 's> Builder<'a, 's> {
         if tag.close {
             return self.close(name);
         }
-        if let Some(ended) = self.ended_by(name, rest) {
+        // A head with no close tag must not hide the page after it.
+        let mut in_head = rest.map_while(|token| match token {
+            Token::Tag(tag) => (tag.name != "body").then_some(tag.close && tag.name == "head"),
+            _ => Some(false),
+        });
+        if name == "head" && !tag.empty && !in_head.any(|ends| ends) {
+            return;
+        }
+        if let Some(ended) = self.ended_by(name) {
             self.close(&ended);
         }
         let ends = if self.styles.mobi7 {
@@ -1847,14 +1855,13 @@ impl<'a, 's> Builder<'a, 's> {
         self.open.push(lifted);
     }
 
-    /// The open element that a new tag ends, as in a list with no `</li>` or a page with no `</head>`.
-    fn ended_by(&self, name: &str, mut rest: Tokens<'a>) -> Option<Cow<'a, str>> {
-        if self.skip > 0
+    /// The open element that a new tag ends, as in a list with no `</li>`.
+    fn ended_by(&self, name: &str) -> Option<Cow<'a, str>> {
+        if (self.in_title || self.hidden > 0)
             && is_block(name)
-            && let Some(head) = self.open.iter().find(|open| open.name == "head")
-            && (name == "body" || !rest.any(|token| matches!(token, Token::Tag(tag) if tag.close && tag.name == "head")))
+            && let Some(open) = self.open.iter().find(|open| matches!(open.name.as_ref(), "title" | "rt" | "rp" | "rtc"))
         {
-            return Some(head.name.clone());
+            return Some(open.name.clone());
         }
         let (ends, within): (&[&str], &[&str]) = match name {
             "li" => (&["li"], &["ul", "ol"]),
@@ -3214,6 +3221,7 @@ mod tests {
             "これは<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>を読む。",
             "これは<ruby>漢<rp>(<rt>かん<rp>)<rb>字<rt>じ</ruby>を読む。",
             "これは<ruby><rb>漢</rb><rb>字</rb><rtc><rt>かん</rt> <rt>じ</rt></rtc></ruby>を読む。",
+            "これは漢字を読む。<ruby><rt>かん<p></p>",
         ] {
             let p = blocks_with(&format!("<p>{page}</p><p>次</p>"), &Styles::parse("rt { display: block }"), |name| name);
             assert_eq!(p.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["これは漢字を読む。", "次"], "{page}");
@@ -3275,7 +3283,7 @@ mod tests {
         assert_eq!(title_empty.title, None);
 
         assert_eq!(blocks(r#"<html><head><script src="a.js"/></head><body><p>Hello</p></body></html>"#).blocks[0].text, "Hello");
-        for page in ["<head><title>T</title><body><p>Text</p></body>", "<html><head><title>T<body>Text", "<head><title>T</title><p>Text</p>", "<head><title>T</title><noscript><p>No</p></noscript></head><p>Text</p>"] {
+        for page in ["<head><title>T</title><body><p>Text</p></body>", "<html><head><title>T<body>Text", "<head><title>T</title><p>Text</p>", "<head><title>T</title><b>Text</b>", "<head><title>T</title><noscript><p>No</p></noscript></head><p>Text</p>"] {
             let p = blocks(page);
             assert_eq!((p.title.as_deref(), p.blocks.len(), p.blocks[0].text.as_str()), (Some("T"), 1, "Text"), "{page}");
         }
