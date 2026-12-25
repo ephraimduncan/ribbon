@@ -948,8 +948,8 @@ fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
     let line = if entry.here { line.fill(p.plinth) } else { line.hover_fill(p.hover()) };
     let name = entry.name.replace('\n', " ");
     if entry.part {
-        let label = text(name).font(small_caps(tracked(face(13.0, 500.0, 16.0), 0.06))).color(p.label).shrink().truncate();
-        return el().key(key).w_full().pt(8.0).child(line.key("part").child(label).child(el().grow(1.0)).child(page));
+        let label = text(name).font(small_caps(tracked(face(13.0, 500.0, 16.0), 0.06))).color(p.label).shrink().wrap().max_lines(3);
+        return el().key(key).w_full().pt(8.0).child(line.key("part").w_full().child(label).child(el().grow(1.0)).child(page));
     }
     let step = if entry.number.is_some() { 0.0 } else { 14.0 * entry.depth.min(3) as f32 };
     line.key(key).pl(8.0 + step)
@@ -981,8 +981,9 @@ fn contents(r: &Reader) -> El {
                 memo(format!("toc-{i}"), (r.row.id, page, here, p), || {
                     let (number, parsed_name) = &r.toc_parsed[i];
                     let number = r.toc_has_numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
-                    let name = if parsed_name.is_empty() { entry.title.as_str() } else { parsed_name.as_str() };
                     let part = r.book.toc.get(i + 1).is_some_and(|next| next.depth > entry.depth);
+                    // The row of a part has no column for the number.
+                    let name = if part || parsed_name.is_empty() { entry.title.as_str() } else { parsed_name.as_str() };
                     contents_row(format!("toc-{i}"), Entry { number, name, page, here, part, depth: entry.depth }, &p).on_press_tx(go_to(place))
                 })
             },
