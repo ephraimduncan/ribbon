@@ -1188,7 +1188,11 @@ fn appearance(r: &Reader, p: &Palette) -> El {
             .child(text("Ag").font(family(face(20.0, 400.0, 24.0), r.family(font))).color(p.ink))
             .child(text(name).font(face(12.0, 400.0, 16.0)).color(if on { p.ink } else { p.label }));
         let tile = if on { tile.fill(p.plinth) } else { tile };
-        if offered { tile.on_press(move |s: &mut App| restyle(s, |r| r.look.font = font)) } else { tile.opacity(0.4).inert().help("This book has no typeface of its own") }
+        if offered {
+            return tile.on_press(move |s: &mut App| restyle(s, |r| r.look.font = font));
+        }
+        // Rune shows no tooltip for an inert element.
+        col().grow(1.0).help("This book has no typeface of its own").child(tile.opacity(0.4).inert())
     }));
     let share = (look.size - SIZES.0) / (SIZES.1 - SIZES.0);
     let track = row().key("size").role("slider").label("Type size").range_value(f64::from(look.size), f64::from(SIZES.0), f64::from(SIZES.1)).grow(1.0).h(24.0).center_y().focusable(true)
