@@ -157,6 +157,9 @@ impl CoverCache {
     }
 }
 
+/// The folder of a library that is ready to open, with a message about it, or why there is none.
+type Prepared = Result<(PathBuf, Option<String>), String>;
+
 const COVERS_KEPT: usize = 256;
 
 #[derive(Default)]
@@ -272,7 +275,7 @@ pub struct App {
     keeping: Arc<AtomicBool>,
     ask_backup: Option<std::sync::mpsc::Sender<()>>,
     backup_seen: Backup,
-    restoring: Option<Receiver<Result<PathBuf, String>>>,
+    restoring: Option<Receiver<Prepared>>,
     indexer: Option<Indexer>,
     pub text: Option<TextSearch>,
     pub waker: Option<Waker>,
@@ -379,13 +382,7 @@ impl App {
         self.notice = None;
         match Library::open(root) {
             Ok(lib) => {
-                let read = backup::awaits_records(&lib).and_then(|waits| {
-                    lib.sync(self.time())?;
-                    if waits { backup::import(&lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(()) }
-                });
-                if let Err(e) = read {
-                    self.notice = Some(e);
-                }
+                self.notice = read_folder(&lib, self.time()).err();
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
                     self.zoom = zoom.clamp(0.8, 1.3);
@@ -414,6 +411,13 @@ impl App {
         if self.is_restoring() {
             return;
         }
+        if self.location.exists() && !self.location.join(crate::library::DB_NAME).exists() {
+            return self.prepare(format!("Reading the books in {}…", self.tilde(&self.location)), |_| Ok(()));
+        }
+        self.open_location();
+    }
+
+    fn open_location(&mut self) {
         let root = self.location.clone();
         self.open_library(&root);
         if self.lib.is_none() || self.demo {
@@ -524,12 +528,18 @@ impl App {
         if self.is_restoring() {
             return;
         }
+        self.prepare(format!("Fetching {repository} from GitHub…"), move |into| backup::restore(&repository, into, books_only));
+    }
+
+    /// Reads the books of the location on a thread, because many new books take seconds. The library opens when the thread stops.
+    fn prepare(&mut self, notice: String, fetch: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
         let (send, done) = std::sync::mpsc::channel();
-        let (into, waker) = (self.location.clone(), self.waker.clone());
-        self.notice = Some(format!("Fetching {repository} from GitHub…"));
+        let (into, waker, now) = (self.location.clone(), self.waker.clone(), self.time());
+        self.notice = Some(notice);
         self.restoring = Some(done);
         std::thread::spawn(move || {
-            let _ = send.send(backup::restore(&repository, &into, books_only).map(|()| into));
+            let read = fetch(&into).and_then(|()| Library::open(&into)).map(|lib| read_folder(&lib, now).err());
+            let _ = send.send(read.map(|notice| (into, notice)));
             if let Some(wake) = waker {
                 wake();
             }
@@ -541,13 +551,14 @@ impl App {
         let fetched = match done.try_recv() {
             Ok(fetched) => fetched,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("The restore stopped before the end. Try again.".into()),
+            Err(TryRecvError::Disconnected) => Err("Ribbon stopped before the library was ready. Try again.".into()),
         };
         self.restoring = None;
         match fetched {
-            Ok(root) => {
+            Ok((root, notice)) => {
                 self.location = root;
-                self.create_library();
+                self.open_location();
+                self.notice = self.notice.take().or(notice);
             }
             Err(e) => self.notice = Some(e),
         }
@@ -1130,6 +1141,13 @@ impl App {
     }
 }
 
+/// Brings the database of a library level with its folder, and takes in the records of a backup that wait there.
+fn read_folder(lib: &Library, now: i64) -> Result<(), String> {
+    let waits = backup::awaits_records(lib)?;
+    lib.sync(now)?;
+    if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(()) }
+}
+
 /// A list that cannot be read keeps its rows, so that a fault of the database does not look like an empty library.
 fn reload<T>(list: &mut Vec<T>, read: rusqlite::Result<Vec<T>>, name: &str, notice: &mut Option<String>) -> bool {
     match read {
@@ -1318,7 +1336,7 @@ mod tests {
         app.restore("ada/ribbon-library".into(), false);
         assert!(app.lib.is_none() && !app.location.exists() && !app.finish_restore());
         assert_eq!(app.notice.as_deref(), Some("Fetching"));
-        send.send(Ok(app.location.clone())).unwrap();
+        send.send(Ok((app.location.clone(), None))).unwrap();
         assert!(app.finish_restore() && app.lib.is_some() && app.notice.is_none());
 
         let (send, done) = std::sync::mpsc::channel();
@@ -1452,6 +1470,31 @@ mod tests {
             }
         };
         assert!(!root.exists(), "{why}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
+
+    #[test]
+    fn a_folder_of_books_is_read_before_its_library_opens() {
+        let home = scratch("prepare");
+        let mut app = app(&home);
+        let open = |app: &mut App| {
+            app.create_library();
+            assert!(app.lib.is_none() && app.is_restoring() && app.notice.is_some());
+            while !app.finish_restore() {
+                std::thread::yield_now();
+            }
+        };
+        std::fs::create_dir_all(app.location.join(crate::library::DB_NAME).join("no database")).unwrap();
+        app.create_library();
+        assert!(app.lib.is_none() && app.notice.take().is_some());
+        std::fs::remove_dir_all(app.location.join(crate::library::DB_NAME)).unwrap();
+        std::fs::write(app.location.join("a.fb2"), BOOK).unwrap();
+        std::fs::write(app.location.join(backup::RECORDS), "<<<<<<< HEAD").unwrap();
+        open(&mut app);
+        assert_eq!((app.data.books.len(), app.screen == Screen::Library), (1, true));
+        assert!(app.notice.is_some_and(|n| n.contains(backup::RECORDS)));
         let _ = std::fs::remove_dir_all(&home);
     }
 
