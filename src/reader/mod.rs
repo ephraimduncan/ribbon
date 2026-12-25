@@ -669,35 +669,36 @@ impl Reader {
         (if last && self.look.pages() { 1.0 } else { progress }, reading)
     }
 
-    pub fn save(&self, lib: &Library, now: i64) {
+    pub fn save(&self, lib: &Library, now: i64) -> rusqlite::Result<()> {
         let (progress, reading) = self.reading();
         let (then, _) = self.moved.get();
         let will_log = (1..=300).contains(&(now - then));
         if will_log {
-            let _ = lib.db.transaction(|db| {
+            lib.db.transaction(|db| {
                 db.save_place(self.row.id, self.place, progress, &reading, now)?;
-                self.log_into(db, progress, now);
-                Ok(())
-            });
+                self.log(db, progress, now)
+            })
         } else {
             self.moved.set((now, progress));
-            let _ = lib.db.save_place(self.row.id, self.place, progress, &reading, now);
+            lib.db.save_place(self.row.id, self.place, progress, &reading, now)
         }
     }
 
-    pub fn log(&self, lib: &Library, progress: f64, now: i64) {
-        self.log_into(&lib.db, progress, now);
+    pub fn keep_moving(&self, lib: &Library, now: i64) -> rusqlite::Result<()> {
+        self.log(&lib.db, self.through(), now)
     }
 
-    fn log_into(&self, db: &db::Db, progress: f64, now: i64) {
+    fn log(&self, db: &db::Db, progress: f64, now: i64) -> rusqlite::Result<()> {
         const IDLE: i64 = 300;
         const FASTEST_WORDS_A_SECOND: f64 = 15.0;
-        let (then, from) = self.moved.replace((now, progress));
+        let (then, from) = self.moved.get();
         let seconds = now - then;
         if (1..=IDLE).contains(&seconds) {
             let words = ((progress - from).max(0.0) * self.words as f64).min(seconds as f64 * FASTEST_WORDS_A_SECOND) as i64;
-            let _ = db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words });
+            db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words })?;
         }
+        self.moved.set((now, progress));
+        Ok(())
     }
 
     pub fn save_look(&self, lib: &Library) {
@@ -777,14 +778,15 @@ impl Reader {
         true
     }
 
-    pub fn save_note(&mut self, lib: &Library) {
-        let Some(draft) = self.note.take() else { return };
+    pub fn save_note(&mut self, lib: &Library) -> rusqlite::Result<()> {
+        let Some(draft) = &self.note else { return Ok(()) };
         let note = draft.edit.text.trim().to_string();
-        if lib.db.set_note(draft.highlight, &note).is_ok()
-            && let Some(h) = self.highlights.iter_mut().find(|h| h.id == draft.highlight)
-        {
+        lib.db.set_note(draft.highlight, &note)?;
+        if let Some(h) = self.highlights.iter_mut().find(|h| h.id == draft.highlight) {
             h.note = note;
         }
+        self.note = None;
+        Ok(())
     }
 
     pub fn toggle_bookmark(&mut self, lib: &Library, now: i64) {
@@ -1110,6 +1112,43 @@ mod tests {
         r.turn(false);
         assert_eq!(r.local_page(r.place), 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn open(name: &str, book: Book, waker: Option<Waker>) -> (std::path::PathBuf, Library, Reader) {
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.db.add_book("a.epub", "epub", &book.meta, (1000, book.words()), None, 1_000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let reader = Reader::new(&lib, row, book, Place::default(), waker);
+        (dir, lib, reader)
+    }
+
+    fn prose(chapters: &[&[&str]]) -> Book {
+        let block = |text: &&str| crate::book::html::Block { kind: Kind::Para, text: (*text).into(), paragraph: true, ..Default::default() };
+        Book { chapters: chapters.iter().map(|blocks| crate::book::Chapter { title: String::new(), blocks: blocks.iter().map(block).collect() }).collect(), ..Book::default() }
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_note_and_the_reading_time() {
+        let (dir, lib, mut r) = open("failed", prose(&[&["Call me Ishmael."]]), None);
+        let other = rusqlite::Connection::open(dir.join(crate::library::DB_NAME)).unwrap();
+        r.picked = Some(Picked { start: Place::default(), end: Place { offset: 4, ..Place::default() }, text: "Call".into() });
+        let highlight = r.highlight(&lib, 1).unwrap();
+        r.note = Some(NoteDraft { highlight, edit: TextEdit::new("mine") });
+        r.moved.set((1_000, 0.0));
+        other.execute_batch("CREATE TRIGGER a BEFORE UPDATE ON highlights BEGIN SELECT RAISE(ABORT, 'full'); END; CREATE TRIGGER b BEFORE INSERT ON reading BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        assert!(r.save_note(&lib).is_err());
+        assert_eq!(r.note.as_ref().map(|draft| draft.edit.text.as_str()), Some("mine"));
+        assert!(r.save(&lib, 1_100).is_err());
+
+        other.execute_batch("DROP TRIGGER a; DROP TRIGGER b;").unwrap();
+        r.save_note(&lib).unwrap();
+        assert!(r.note.is_none());
+        assert_eq!(lib.db.highlights(None).unwrap()[0].note, "mine");
+        r.save(&lib, 1_200).unwrap();
+        assert_eq!(lib.db.reading().unwrap()[0].seconds, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

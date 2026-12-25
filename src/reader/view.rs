@@ -27,6 +27,20 @@ pub(crate) fn act(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64)) {
     }
 }
 
+/// Runs a change that writes to the library, and tells the user when the write fails.
+fn keep(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64) -> rusqlite::Result<()>) {
+    let mut kept = Ok(());
+    act(s, |r, lib, now| kept = f(r, lib, now));
+    if let Err(e) = kept {
+        s.notice = Some(not_kept(&e));
+    }
+}
+
+fn not_kept(e: &rusqlite::Error) -> String {
+    format!("Ribbon could not write to the library: {e}. Make sure that its disk is connected and has free space.")
+}
+
+
 fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
     act(s, |r, lib, _| {
         f(r);
@@ -37,7 +51,7 @@ fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
 }
 
 pub fn close(s: &mut App, tx: &mut Tx) {
-    act(s, |r, lib, now| r.save(lib, now));
+    keep(s, |r, lib, now| r.save(lib, now));
     if s.reader.take().is_some_and(|r| r.zen) {
         tx.set_full_screen(false);
     }
@@ -58,9 +72,9 @@ pub fn toggle_zen(s: &mut App, tx: &mut Tx) {
 pub fn turn(s: &mut App, forward: bool, tx: &mut Tx) {
     // A page turn cuts straight to the next spread instead of stacking crossfading pages.
     tx.instant();
-    act(s, |r, lib, now| {
+    keep(s, |r, lib, now| {
         r.turn(forward);
-        r.save(lib, now);
+        r.save(lib, now)
     });
 }
 
@@ -146,7 +160,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
         .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).on_press_tx(bible::view::toggle)))
         .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
-            act(s, |r, lib, now| r.save(lib, now));
+            keep(s, |r, lib, now| r.save(lib, now));
             s.refresh();
             s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
         }))
@@ -268,7 +282,6 @@ fn selectable(e: El) -> El {
                     r.marked = None;
                 }
                 r.picked = picked;
-                r.note = None;
             }
         })
 }
@@ -430,12 +443,12 @@ fn note_field(draft: &NoteDraft) -> El {
             Some(draft) => &mut draft.edit,
             None => &mut s.search,
         })
-        .on_submit(|s: &mut App, _| act(s, |r, lib, _| r.save_note(lib)));
-    let save = ui::primary("note-save", "Save").on_press(|s: &mut App| act(s, |r, lib, _| r.save_note(lib)));
+        .on_submit(|s: &mut App, _| keep(s, |r, lib, _| r.save_note(lib)));
+    let save = ui::primary("note-save", "Save").on_press(|s: &mut App| keep(s, |r, lib, _| r.save_note(lib)));
     let panel = row().key("note-field").padding(6.0).pl(12.0).gap(8.0).center_y().radius(8.0).fill(day.wall).child(input).child(save)
         .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
             if at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h {
-                act(s, |r, lib, _| r.save_note(lib));
+                keep(s, |r, lib, _| r.save_note(lib));
             } else {
                 tx.live_only();
             }
@@ -574,7 +587,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
 fn follow(s: &mut App, target: &str, tx: &mut Tx) {
     if let Some(mark) = target.strip_prefix("mark:") {
         if let Some(r) = &mut s.reader {
-            (r.marked, r.picked, r.note) = (mark.parse().ok(), None, None);
+            (r.marked, r.picked) = (mark.parse().ok(), None);
         }
         return;
     }
@@ -609,16 +622,22 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             let (Some(lib), Some(r)) = (&s.lib, &mut s.reader) else { return false };
             let before = r.standing_key();
             let ended = visible.end >= r.rows();
+            let mut kept = Ok(());
             if ended != r.ended {
                 r.ended = ended;
-                r.save(lib, now);
+                kept = r.save(lib, now);
             }
             if !visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
                 let (chapter, block) = r.block_of(visible.start.min(r.rows().saturating_sub(1)));
                 r.place = Place { chapter, block, offset: 0 };
-                r.log(lib, r.through(), now);
+                kept = kept.and(r.keep_moving(lib, now));
             }
-            before != r.standing_key()
+            let changed = before != r.standing_key();
+            if let Err(e) = kept {
+                s.notice = Some(not_kept(&e));
+                return true;
+            }
+            changed
         });
     let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).child(rows).scroll(ScrollSpec::default())
         .on_scroll_offset(move |at: ScrollPos| offset.set(at.offset[1]))
@@ -705,9 +724,9 @@ fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
         if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
             tx.instant();
         }
-        act(s, |r, lib, now| {
+        keep(s, |r, lib, now| {
             r.go(place);
-            r.save(lib, now);
+            r.save(lib, now)
         });
     }
 }
