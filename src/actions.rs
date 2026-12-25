@@ -3,7 +3,7 @@ use crate::fetch::Fetch;
 use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Highlight, Place, Status};
 use crate::reader::Reader;
-use crate::state::{App, EditForm, Naming, Nav, Screen, Sheet};
+use crate::state::{App, EditForm, Naming, Nav, Screen, Sheet, SortBy};
 use crate::views;
 use rune::{FileDialogOptions, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 
@@ -117,12 +117,21 @@ pub fn column_menu(s: &mut App, press: PointerPress, tx: &mut Tx) {
     tx.popup_menu(menu, press, |s: &mut App, picked, _| match picked.as_deref() {
         Some("add") => s.sheet = Some(Sheet::Name(Naming::Column, TextEdit::new(""))),
         Some(remove) => {
-            if let (Some(lib), Some(id)) = (&s.lib, remove.strip_prefix("remove:").and_then(|id| id.parse().ok())) {
-                report(s, lib.db.delete_column(id).map_err(|e| e.to_string()));
+            if let Some(id) = remove.strip_prefix("remove:").and_then(|id| id.parse().ok()) {
+                remove_column(s, id);
             }
         }
         None => {}
     });
+}
+
+fn remove_column(s: &mut App, id: i64) {
+    let Some(lib) = &s.lib else { return };
+    let result = lib.db.delete_column(id).map_err(|e| e.to_string());
+    if result.is_ok() && s.table_sort.is_some_and(|sort| sort.by == SortBy::Column(id)) {
+        s.table_sort = None;
+    }
+    report(s, result);
 }
 
 fn report(s: &mut App, result: Result<(), String>) {
@@ -309,4 +318,37 @@ pub fn export_highlights(s: &mut App, tx: &mut Tx) {
             Err(e) => s.notice = Some(format!("Could not ask where to save the highlights: {e}")),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Sort;
+
+    fn app(name: &str) -> App {
+        let home = std::env::temp_dir().join(format!("ribbon-actions-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut app = App::blank(home);
+        app.demo = true;
+        app.create_library();
+        let db = &app.lib.as_ref().unwrap().db;
+        for (title, tags, series_index) in [("A", vec!["History, Ancient", "sea"], 2.0), ("B", vec!["Rome"], 3.0)] {
+            let meta = Meta { title: title.into(), tags: tags.into_iter().map(String::from).collect(), series_index, ..Meta::default() };
+            db.add_book(&format!("{title}.fb2"), "fb2", &meta, (1, 1), None, 1).unwrap();
+        }
+        app.refresh();
+        app
+    }
+
+    #[test]
+    fn a_column_that_goes_takes_its_sort_with_it() {
+        let mut app = app("column");
+        let column = app.lib.as_ref().unwrap().db.add_column("Source").unwrap();
+        for (sorted, stays) in [(SortBy::Title, true), (SortBy::Column(column), false)] {
+            app.table_sort = Some(Sort { by: sorted, down: false });
+            remove_column(&mut app, column);
+            assert_eq!(app.table_sort.is_some(), stays);
+        }
+        let _ = std::fs::remove_dir_all(&app.home);
+    }
 }
