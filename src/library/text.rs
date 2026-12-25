@@ -207,6 +207,31 @@ impl TextIndex {
         Ok(books.into_iter().map(|(verse, books)| (verse, books.len())).collect())
     }
 
+    /// The passages that the most books quote, with the number of books that `citing` finds for each. No two of them share a verse.
+    pub fn most_quoted(&self, most: usize) -> rusqlite::Result<Vec<(Passage, usize)>> {
+        let mut find = self.conn.prepare_cached(&format!(
+            "WITH often AS (
+                SELECT bible, chapter, first, last, count(DISTINCT row >> {BOOK_BITS}) AS books FROM verses GROUP BY bible, chapter, first, last HAVING books > 1 ORDER BY books DESC, bible, chapter, first LIMIT ?1
+            )
+            SELECT o.bible, o.chapter, o.first, o.last, count(DISTINCT v.row >> {BOOK_BITS}) AS books FROM often o
+            JOIN verses v ON v.bible = o.bible AND v.chapter = o.chapter AND v.last >= o.first AND v.first <= o.last
+            GROUP BY o.bible, o.chapter, o.first, o.last ORDER BY books DESC, o.bible, o.chapter, o.first"
+        ))?;
+        let ranked = find.query_map([4 * most as i64], |r| {
+            let (first, last): (u16, u16) = (r.get(2)?, r.get(3)?);
+            Ok((Passage { book: r.get::<_, i64>(0)? as usize, chapter: r.get(1)?, verses: (first..=last).collect() }, r.get::<_, i64>(4)? as usize))
+        })?;
+        let mut list: Vec<(Passage, usize)> = Vec::with_capacity(most);
+        for entry in ranked {
+            let (passage, books) = entry?;
+            let listed = list.iter().any(|(p, _)| p.book == passage.book && p.chapter == passage.chapter && p.verses.iter().any(|v| passage.verses.contains(v)));
+            if !listed && list.len() < most {
+                list.push((passage, books));
+            }
+        }
+        Ok(list)
+    }
+
     pub fn optimize(&self) -> rusqlite::Result<()> {
         self.conn.execute("INSERT INTO blocks (blocks) VALUES ('optimize')", []).map(drop)
     }
@@ -601,5 +626,22 @@ mod tests {
         assert!(index.citing(&reference::find("Acts 2").unwrap()).unwrap().is_empty());
         index.add(&listed(8), &book(&[("One", &["See John 14:12-14."])])).unwrap();
         assert_eq!(index.quoted(john.book, 14).unwrap(), [(12, 2), (13, 2), (14, 1)]);
+    }
+
+    #[test]
+    fn the_most_quoted_verses_count_books_and_share_no_verse() {
+        let index = index("most");
+        let quotes: [&[&str]; 4] = [
+            &["See John 14:12.", "See Acts 2:4.", "See Acts 2:4 again.", "See Luke 1:1.", "See Luke 1:1 again."],
+            &["See John 14:12.", "See John 14:12-14."],
+            &["See John 14:12-14.", "See Acts 2:4."],
+            &["See John 14:13.", "See Mark 1:1."],
+        ];
+        for (id, blocks) in (1..).zip(quotes) {
+            index.add(&listed(id), &book(&[("One", blocks)])).unwrap();
+        }
+        let list = |most| index.most_quoted(most).unwrap().into_iter().map(|(passage, books)| (passage.label(), books)).collect::<Vec<_>>();
+        assert_eq!(list(5), [("John 14:12–14".to_string(), 4), ("Acts 2:4".to_string(), 2)]);
+        assert_eq!(list(1).len(), 1);
     }
 }

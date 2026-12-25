@@ -36,6 +36,8 @@ The books with the most places come first, with the three best places of each bo
 
 A place that quotes a verse also opens the Bible at that verse. At the end of the chapter, the Bible shows each verse of the chapter that your books quote, with the number of books. Select a verse to see the places that quote it.
 
+When the field is empty and the menu shows **All books**, the page also shows the five verses that the most books quote. Select one to see the places.
+
 Ribbon reads the text of each book one time and keeps an index in its cache folder, not in the library. When you add or change a book, Ribbon reads that book again. While Ribbon reads, the sidebar shows the number of books that it read.
 
 ## Keys in the reader
