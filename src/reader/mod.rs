@@ -399,6 +399,20 @@ impl Reader {
         self.bible.width.clamp(bible::NARROWEST, (self.room() - BOOK_LEAST).max(bible::NARROWEST)).round()
     }
 
+    /// A narrow window has room for the side panel or the Bible beside the book, not for both.
+    pub fn narrow(&self) -> bool {
+        self.window.get().0 < SIDE + bible::NARROWEST + BOOK_LEAST
+    }
+
+    pub fn show_panel(&mut self, panel: Option<Panel>) {
+        self.panel = panel;
+        if panel.is_some() && self.bible.open && self.narrow() {
+            self.bible.close();
+            self.jump = Some(self.place);
+        }
+        self.retype();
+    }
+
     fn margin_in(&self, room: f32) -> f32 {
         (room * self.look.margin()).round().max(32.0)
     }

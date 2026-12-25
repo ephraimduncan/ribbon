@@ -181,8 +181,7 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     r.find = TextEdit::new(words);
     r.found = places.into_iter().map(|h| reader::Found { place: h.place, label: h.head, snippet: h.text, marks: h.marks }).collect();
     r.sought = Some(Sought { place: hit.place, words: hit.found.clone() });
-    r.panel = Some(Panel::Search);
-    r.retype();
+    r.show_panel(Some(Panel::Search));
     r.jump = Some(at);
     if let Some(passage) = passage {
         crate::bible::view::show(s, passage, tx);

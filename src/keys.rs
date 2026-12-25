@@ -86,10 +86,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if r.note.take().is_some() || r.picked.take().is_some() || r.marked.take().is_some() || r.bible.picked.take().is_some() => tx.clear_text_selection(),
         Key::Escape if r.bible.index.take().is_some() => {}
         Key::Escape if r.appearance => r.appearance = false,
-        Key::Escape if r.panel.is_some() => {
-            r.panel = None;
-            r.retype();
-        }
+        Key::Escape if r.panel.is_some() => r.show_panel(None),
         Key::Escape if r.bible.open => crate::bible::view::toggle(s, tx),
         Key::Escape if r.zen => view::toggle_zen(s, tx),
         Key::Escape => view::close(s, tx),
@@ -100,8 +97,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
         Key::Command('f') => {
-            r.panel = Some(Panel::Search);
-            r.retype();
+            r.show_panel(Some(Panel::Search));
         }
         Key::Right | Key::PageDown if paged => view::turn(s, true, tx),
         Key::Left | Key::PageUp if paged => view::turn(s, false, tx),
@@ -178,5 +174,23 @@ mod tests {
             assert!(rt.state.screen == Screen::Reader);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_narrow_window_shows_the_panel_or_the_bible() {
+        let (dir, mut rt) = reading("narrow", Layout::Scroll);
+        let shown = |rt: &mut Runtime<App>| (open(rt).panel.is_some(), open(rt).bible.open);
+        rt.update(crate::bible::view::toggle);
+        press(&mut rt, Key::Command('f'), false);
+        assert_eq!(shown(&mut rt), (true, true));
+        rt.set_viewport((960.0, 600.0), 1.0);
+        rt.frame(0.02);
+        rt.frame(0.02);
+        assert_eq!(shown(&mut rt), (false, true));
+        press(&mut rt, Key::Command('f'), false);
+        assert_eq!(shown(&mut rt), (true, false));
+        rt.update(crate::bible::view::toggle);
+        assert_eq!(shown(&mut rt), (false, true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

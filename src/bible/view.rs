@@ -57,6 +57,9 @@ pub fn show(s: &mut App, passage: Passage, tx: &mut Tx) {
     act(s, |r, lib, _| {
         r.bible.quoted = quoted;
         r.bible.go(&lib.db, passage);
+        if r.narrow() {
+            r.panel = None;
+        }
         r.retype();
         land(r, tx);
     });

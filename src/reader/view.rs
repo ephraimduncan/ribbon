@@ -72,6 +72,9 @@ pub fn view(s: &App, _: &mut Cx<App>) -> El {
         .on_layout(|s: &mut App, [_, _, w, h]| {
             if let Some(r) = &mut s.reader {
                 r.window.set((w, h));
+                if r.bible.open && r.narrow() {
+                    r.panel = None;
+                }
                 r.retype();
             }
         })
@@ -122,23 +125,21 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
     let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press_tx(close);
-    let toggle = |panel: Panel| move |s: &mut App| {
-        if let Some(r) = &mut s.reader {
-            r.panel = if r.panel == Some(panel) { None } else { Some(panel) };
-            r.appearance = false;
-            r.retype();
-        }
-    };
     let contents = matches!(r.panel, Some(Panel::Contents | Panel::Bookmarks | Panel::Highlights));
+    let search = r.panel == Some(Panel::Search);
     let tools = row().grow(1.0).justify_end().center_y()
         .child(ui::word("tool-contents", "Contents", contents, p).on_press(move |s: &mut App| {
             if let Some(r) = &mut s.reader {
-                r.panel = if contents { None } else { Some(Panel::Contents) };
+                r.show_panel((!contents).then_some(Panel::Contents));
                 r.appearance = false;
-                r.retype();
             }
         }))
-        .child(ui::word("tool-search", "Search", r.panel == Some(Panel::Search), p).on_press(toggle(Panel::Search)))
+        .child(ui::word("tool-search", "Search", search, p).on_press_tx(move |s: &mut App, _: &mut Tx| {
+            if let Some(r) = &mut s.reader {
+                r.show_panel((!search).then_some(Panel::Search));
+                r.appearance = false;
+            }
+        }))
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
         .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).on_press_tx(bible::view::toggle)))
         .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
