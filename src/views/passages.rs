@@ -39,13 +39,13 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
     let books = s.data.books.len();
     let lead = "Ribbon finds each paragraph that has all of your words, in their other forms too: pray also finds prayed and praying. Select a place to open the book there.";
     let italics = ["pray ", "prayed", "praying"].iter().filter_map(|w| lead.find(w).map(|at| Span::new(at, at + w.trim().len()).italic())).collect();
-    let examples = col().pt(20.0).children(EXAMPLES.iter().map(|&(shown, ask, what)| {
-        ui::pressable(row().key(format!("example-{ask}")).role("button").label(format!("{shown}: {what}")).h(40.0).px(10.0).ml(-10.0).mr(-10.0).gap(12.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
-            .child(text(shown).font(face(15.0, 400.0, 20.0)).color(p.ink))
-            .child(ui::leader(p))
-            .child(text(what).font(italic(13.0, 16.0)).color(p.label))
-            .on_press(move |s: &mut App| text_search::set_words(s, ask)))
-    }));
+    let examples = col().pt(20.0).children(EXAMPLES.iter().map(|&(shown, ask, what)| suggestion(shown, ask, what, p)));
+    let most_quoted = match &t.found {
+        Some(Found::MostQuoted(list)) if !list.is_empty() && t.shelf.is_none() => Some(col().key("most-quoted").pt(20.0)
+            .child(ui::label("The verses that your books quote most", p).pb(6.0))
+            .children(list.iter().map(|(passage, books)| suggestion(&passage.label(), &passage.label(), &plural(*books, "book", "books"), p)))),
+        _ => None,
+    };
     let words_read: u64 = s.data.books.iter().filter_map(|b| b.words).sum();
     let state = match t.reading() {
         Progress { done, total } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
@@ -55,7 +55,17 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
         .child(text(format!("Search the words of all {}.", plural(books, "book", "books"))).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
         .child(rich(lead, italics).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap())
         .child(examples)
+        .children(most_quoted)
         .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
+}
+
+fn suggestion(shown: &str, ask: &str, what: &str, p: &Palette) -> El {
+    let words = ask.to_string();
+    ui::pressable(row().key(format!("example-{ask}")).role("button").label(format!("{shown}: {what}")).h(40.0).px(10.0).ml(-10.0).mr(-10.0).gap(12.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.hover())
+        .child(text(shown).font(face(15.0, 400.0, 20.0)).color(p.ink))
+        .child(ui::leader(p))
+        .child(text(what).font(italic(13.0, 16.0)).color(p.label))
+        .on_press(move |s: &mut App| text_search::set_words(s, &words)))
 }
 
 fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
@@ -81,6 +91,7 @@ fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
             let head = rich(line, vec![Span::new(0, label.len()).color(p.ink)]);
             (head, books.iter().map(|b| b.book).collect())
         }
+        Found::MostQuoted(_) => return el(),
     };
     let head = row().key("text-count").h(40.0).pb(20.0).center_y().child(head.font(tabular(face(13.0, 400.0, 20.0))).color(p.label));
     let keys = shown.clone();
@@ -108,6 +119,7 @@ fn found_book(s: &App, id: BookId) -> Option<El> {
             let hits = b.cites.iter().take(shown).map(|c| (&c.hit, Some(c.passage.label()))).collect();
             Some(group(s, t, book, hits, (b.cites.len(), "quote", "quotes"), &p))
         }
+        Found::MostQuoted(_) => None,
     }
 }
 
