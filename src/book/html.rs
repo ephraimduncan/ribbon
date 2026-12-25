@@ -840,6 +840,7 @@ const HIDDEN: &str = "[hidden]";
 
 struct Open<'a> {
     name: Cow<'a, str>,
+    own: Style,
     id: Cow<'a, str>,
     classes: Cow<'a, str>,
     display: Option<Display>,
@@ -1529,6 +1530,11 @@ fn is_block(name: &str) -> bool {
 }
 
 #[inline]
+fn is_inline(name: &str) -> bool {
+    matches!(name, "a" | "abbr" | "acronym" | "b" | "bdo" | "big" | "cite" | "code" | "del" | "dfn" | "em" | "font" | "i" | "ins" | "kbd" | "mark" | "q" | "s" | "samp" | "small" | "span" | "strike" | "strong" | "sub" | "sup" | "tt" | "u" | "var")
+}
+
+#[inline]
 fn is_heading(name: &str) -> bool {
     matches!(name.as_bytes(), [b'h', b'1'..=b'6'])
 }
@@ -1590,7 +1596,12 @@ impl<'a, 's> Builder<'a, 's> {
         if let Some(ended) = self.ended_by(name, rest) {
             self.close(&ended);
         }
-        if self.styles.mobi7 && (name == "hr" || (is_block(name) && !matches!(name, "html" | "body" | "caption" | "tr" | "td" | "th"))) {
+        let ends = if self.styles.mobi7 {
+            name == "hr" || (is_block(name) && !matches!(name, "html" | "body" | "caption" | "tr" | "td" | "th"))
+        } else {
+            name == "p" && self.open.iter().rev().find(|open| !is_inline(&open.name)).is_some_and(|open| open.name == "p")
+        };
+        if ends {
             self.end_paragraph();
         }
         let attrs = TagAttrs::parse(tag.attrs);
@@ -1777,6 +1788,7 @@ impl<'a, 's> Builder<'a, 's> {
             }
             self.open.push(Open {
                 name: name_cow,
+                own: style,
                 id,
                 classes,
                 display: style.display,
@@ -1815,13 +1827,21 @@ impl<'a, 's> Builder<'a, 's> {
     fn end_paragraph(&mut self) {
         let from = self.open.iter().rposition(|open| matches!(open.name.as_ref(), "table" | "caption" | "td" | "th")).map_or(0, |at| at + 1);
         let Some(at) = self.open[from..].iter().rposition(|open| open.name == "p").map(|at| from + at) else { return };
-        let paragraph = self.open.remove(at);
-        let outer = at.checked_sub(1).map_or(Style::default(), |at| self.open[at].computed);
-        for open in &mut self.open[at..] {
-            open.computed = Style { align: outer.align, indent: outer.indent, margin: outer.margin, ..open.computed };
-        }
-        self.open.push(paragraph);
+        self.lift(at);
         self.close("p");
+    }
+
+    /// Puts an open element inside those that stand in it, so that it can end alone. They lose the style that it gave them.
+    fn lift(&mut self, at: usize) {
+        let now = self.style();
+        let mut lifted = self.open.remove(at);
+        let mut outer = at.checked_sub(1).map_or(Style::default(), |at| self.open[at].computed);
+        for open in &mut self.open[at..] {
+            open.computed = open.own.inside(outer);
+            outer = open.computed;
+        }
+        lifted.computed = now;
+        self.open.push(lifted);
     }
 
     /// The open element that a new tag ends, as in a list with no `</li>` or a page with no `</head>`.
@@ -1834,7 +1854,6 @@ impl<'a, 's> Builder<'a, 's> {
             return Some(head.name.clone());
         }
         let (ends, within): (&[&str], &[&str]) = match name {
-            "p" => return self.open.last().filter(|top| top.name == "p").map(|top| top.name.clone()),
             "li" => (&["li"], &["ul", "ol"]),
             "dt" | "dd" => (&["dt", "dd"], &["dl"]),
             "td" | "th" => (&["td", "th"], &["tr", "table"]),
@@ -1870,7 +1889,12 @@ impl<'a, 's> Builder<'a, 's> {
         if let Some((_, _, below)) = closed {
             self.margin = self.margin.max(below);
         }
-        if let Some(at) = at {
+        if let Some(mut at) = at {
+            let shown = self.skip == 0 && self.hidden == 0 && !self.in_title;
+            if shown && is_inline(name) && self.open[at..].iter().any(|open| open.block) {
+                self.lift(at);
+                at = self.open.len() - 1;
+            }
             self.pop_open(at);
         }
     }
@@ -3192,6 +3216,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_tag_closed_out_of_order_keeps_the_block_in_it() {
+        let read = |page: &str| {
+            let block = blocks(page).blocks.remove(0);
+            (block.kind, block.align, block.marks.iter().map(|mark| block.text[mark.range.clone()].to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(read("<b><p align='center'>Title</b> more</p>"), (Kind::Para, Align::Center, vec!["Title".into()]));
+        assert_eq!(read("<b><i><center>One</b> two</i> three</center>"), (Kind::Para, Align::Center, vec!["One".into(), " two".into()]));
+        assert_eq!(read("<i><blockquote>said one</i> then two</blockquote>"), (Kind::Quote, Align::Start, vec!["said one".into()]));
+        let quoted = blocks("<q><p>One.</p><p>Two.</q> Three.</p><p>Four.</p>").blocks;
+        assert_eq!(quoted.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["“One.", "Two.” Three.", "Four."]);
+        for open in ["<svg>", "<title>", "<ruby><rt>"] {
+            assert_eq!(blocks(&format!("<b><p>One {open}</b>two</p>")).blocks[0].text, "One two", "{open}");
+        }
+        let styled = |page: &str| blocks_with(page, &Styles::parse("p { margin-left: .5em }"), |name| name).blocks;
+        assert_eq!(styled("<i><p>One</i><i><p>Two</i><i><p>Three</i>"), styled("<i><p>One</p></i><i><p>Two</p></i><i><p>Three</p></i>"));
+    }
     #[test]
     fn broken_markup_still_gives_text() {
         let p = blocks("<p>one<p>two < three <br>four</div><blockquote>said</blockquote>");
