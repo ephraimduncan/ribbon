@@ -31,7 +31,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         parsed.settle(&usual);
         parsed
     };
-    let cover = cover_id.and_then(|id| binaries.get(&id).and_then(|&(start, len)| decode_base64(&bytes[start as usize..start as usize + len])));
+    let cover = cover_id.and_then(|id| picture(bytes, &binaries, &id));
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
     let mut ids = FastMap::default();
     for parsed in read_parts(&secs, parse_section) {
@@ -51,8 +51,13 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
 pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     let id = name.strip_prefix('#')?;
     let bytes = std::fs::read(file).ok()?;
-    let &(start, len) = split(&bytes).1.get(id)?;
-    decode_base64(&bytes[start as usize..start as usize + len])
+    picture(&bytes, &split(&bytes).1, id)
+}
+
+/// A file that was cut off can end before its last picture does.
+fn picture(bytes: &[u8], binaries: &Binaries, id: &str) -> Option<Vec<u8>> {
+    let &(start, len) = binaries.get(id)?;
+    decode_base64(bytes.get(start as usize..start as usize + len)?)
 }
 
 /// Reads base64 with spaces in it, or with the zero bytes that UTF-16 puts between the letters.
@@ -344,6 +349,8 @@ mod tests {
             assert_eq!(book.cover.as_deref(), Some(b"hello".as_slice()));
             let (start, len) = split(&bytes).1["b"];
             assert_eq!(decode_base64(&bytes[start as usize..start as usize + len]).as_deref(), Some(b"world".as_slice()));
+            // A file that was cut off in its cover, in the middle of a letter, still opens.
+            assert_eq!(read(&bytes[..bytes.len() - 61]).unwrap().cover, None);
         }
     }
 
