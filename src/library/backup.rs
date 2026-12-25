@@ -938,8 +938,13 @@ pub fn last(root: &Path) -> Option<i64> {
 
 pub fn save(lib: &Library, now: i64) -> Result<(), String> {
     commit(lib)?;
-    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"]).map_err(sign_in)?;
+    push(&lib.root, &["origin", "HEAD"])?;
     write_if_changed(&lib.root.join(LAST), now.to_string().as_bytes())
+}
+
+fn push(root: &Path, to: &[&str]) -> Result<(), String> {
+    // Git can have no password for GitHub when gh has one.
+    run(root, "git", &[&["-c", "credential.helper=!gh auth git-credential", "push", "-q"], to].concat()).map_err(sign_in).map(drop)
 }
 
 fn sign_in(why: String) -> String {
@@ -964,12 +969,14 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     let made = run(root, "gh", &["repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"]);
     match made {
         Err(why) if why.contains("already exists") => {
-            let about = run(root, "gh", &["repo", "view", name, "--json", "isPrivate,sshUrl", "--jq", ".isPrivate, .sshUrl"]).map_err(sign_in)?;
-            let Some(address) = about.strip_prefix("true\n") else {
+            let about = run(root, "gh", &["repo", "view", name, "--json", "isPrivate,url,sshUrl", "--jq", ".isPrivate, .url, .sshUrl"]).map_err(sign_in)?;
+            let ["true", url, ssh_url] = about.lines().collect::<Vec<_>>()[..] else {
                 return Err(format!("GitHub has a repository called {name} that is not private. Make it private or choose another name."));
             };
-            run(root, "git", &["remote", "add", "origin", address.trim()])?;
-            if let Err(why) = run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]) {
+            let host = url.split('/').nth(2).unwrap_or_default();
+            let ssh = run(root, "gh", &["config", "get", "git_protocol", "--host", host]).is_ok_and(|protocol| protocol.trim() == "ssh");
+            run(root, "git", &["remote", "add", "origin", &if ssh { ssh_url.to_string() } else { format!("{url}.git") }])?;
+            if let Err(why) = push(root, &["-u", "origin", "HEAD"]) {
                 let _ = run(root, "git", &["remote", "remove", "origin"]);
                 return Err(if why.contains("[rejected]") { format!("GitHub has a repository called {name} with other things in it. Choose another name.") } else { why });
             }
