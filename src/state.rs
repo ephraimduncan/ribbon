@@ -272,6 +272,8 @@ pub struct App {
     /// The books to add, each with the shelf that was open when the user gave it.
     pub incoming: VecDeque<(PathBuf, String)>,
     pub incoming_total: usize,
+    /// What Ribbon did not add since the queue was empty, each with the reason.
+    missed: Vec<(String, String)>,
     /// The files in the library folder that are not books of the library, with their sizes: the new ones, and those that Ribbon cannot read.
     strays: FastMap<PathBuf, u64>,
     /// When the timer of `keep_time` ends.
@@ -338,6 +340,7 @@ impl App {
             find: None,
             incoming: VecDeque::new(),
             incoming_total: 0,
+            missed: Vec::new(),
             strays: FastMap::default(),
             wake: 0,
             notice: None,
@@ -1057,22 +1060,25 @@ impl App {
     }
 
     pub fn take_in(&mut self, paths: &[PathBuf]) {
+        if self.incoming.is_empty() {
+            self.incoming_total = 0;
+            self.missed.clear();
+        }
         let mut known = Vec::new();
-        let mut unread = Vec::new();
         for path in paths {
             if book::format_of(path).is_some() {
                 known.push(path.clone());
-            } else if path.is_dir() {
-                known.extend(books_in(path, &mut unread));
+                continue;
             }
-        }
-        if let Some((folder, e)) = unread.first() {
-            self.notice = Some(format!("Could not read the folder {}: {e}. Let Ribbon open it, or drop the books themselves.", self.tilde(folder)));
-        } else if known.is_empty() && !paths.is_empty() {
-            self.notice = Some("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.".into());
-        }
-        if self.incoming.is_empty() {
-            self.incoming_total = 0;
+            let mut unread = Vec::new();
+            let books = if path.is_dir() { books_in(path, &mut unread) } else { Vec::new() };
+            if books.is_empty() && unread.is_empty() {
+                self.miss(file_name(path), "Ribbon opens EPUB, MOBI, AZW3 and FB2 files.");
+            }
+            for (folder, e) in unread {
+                self.miss(self.tilde(&folder), &format!("Could not read the folder: {e}. Let Ribbon open it, or drop the books themselves."));
+            }
+            known.extend(books);
         }
         self.incoming_total += known.len();
         let shelf = match &self.nav {
@@ -1082,13 +1088,23 @@ impl App {
         self.incoming.extend(known.into_iter().map(|path| (path, shelf.to_string())));
     }
 
+    /// Puts all that Ribbon did not add in one message, so that a new failure does not hide the one before it.
+    fn miss(&mut self, name: String, why: &str) {
+        self.missed.push((name, why.trim_end_matches('.').to_string()));
+        let reasons = self.missed.chunk_by(|a, b| a.1 == b.1).map(|same| {
+            let names: Vec<&str> = same.iter().map(|(name, _)| name.as_str()).collect();
+            format!("{}: {}.", names.join(", "), same[0].1)
+        });
+        let list = reasons.collect::<Vec<_>>().join(" ");
+        self.notice = Some(if self.missed.len() == 1 { list } else { format!("Ribbon could not add {} files. {list}", self.missed.len()) });
+    }
+
     pub fn take_in_next(&mut self) -> bool {
         let Some(lib) = &self.lib else { return false };
         let Some((path, shelf)) = self.incoming.pop_front() else { return false };
         let added = if self.strays.contains_key(&path) { lib.take(&path, self.time()) } else { lib.add(&path, &shelf, self.time()) };
         if let Err(e) = added {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.notice = Some(format!("{name}: {e}"));
+            self.miss(file_name(&path), &e);
         } else {
             self.strays.remove(&path);
         }
@@ -1176,6 +1192,10 @@ fn read_folder(lib: &Library, now: i64) -> Result<(), String> {
     let waits = backup::awaits_records(lib)?;
     lib.sync(now)?;
     if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(()) }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// The books in a folder and in the folders inside it. A hidden name is not a book: on some disks, macOS puts a `._` file beside each file.
@@ -1571,6 +1591,29 @@ mod tests {
         while app.take_in_next() {}
         let shelves: Vec<_> = app.data.books.iter().map(|b| b.shelf()).collect();
         assert_eq!(shelves, ["Sea", "Sea", "", "", "Moor", "Moor"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn one_message_names_each_file_that_ribbon_did_not_add() {
+        let home = scratch("missed");
+        let mut app = app(&home);
+        app.create_library();
+        let file = |name: &str, text: &str| {
+            std::fs::write(home.join(name), text).unwrap();
+            home.join(name)
+        };
+        let good = file("good.fb2", BOOK);
+        let batch = [file("bad1.epub", "x"), good.clone(), file("notes.pdf", ""), file("bad2.epub", "x")];
+        app.take_in(&batch);
+        assert_eq!(app.incoming.len(), 3);
+        while app.take_in_next() {}
+        let notice = app.notice.take().unwrap();
+        assert!(notice.contains(" 3 files") && ["notes.pdf: ", "bad1.epub, bad2.epub: "].iter().all(|names| notice.contains(names)), "{notice}");
+        app.take_in(&[good, home.join("bad1.epub")]);
+        while app.take_in_next() {}
+        assert!(app.notice.is_some_and(|n| n.starts_with("bad1.epub: ")), "a new batch starts a new list");
+        assert_eq!(app.data.books.len(), 2);
         let _ = std::fs::remove_dir_all(&home);
     }
 
