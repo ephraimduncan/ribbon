@@ -131,6 +131,7 @@ struct TagAttrs<'a> {
     recindex: Option<&'a str>,
     alt: Option<&'a str>,
     width: Option<&'a str>,
+    height: Option<&'a str>,
     size: Option<&'a str>,
     kind: Option<&'a str>,
     value: Option<&'a str>,
@@ -181,6 +182,7 @@ impl<'a> TagAttrs<'a> {
                     }
                 }
                 6 if k.eq_ignore_ascii_case("l:href") && out.l_href.is_none() => out.l_href = Some(v),
+                6 if k.eq_ignore_ascii_case("height") && out.height.is_none() => out.height = Some(v),
                 7 if k.eq_ignore_ascii_case("filepos") && out.filepos.is_none() => out.filepos = Some(v),
                 8 if k.eq_ignore_ascii_case("recindex") && out.recindex.is_none() => out.recindex = Some(v),
                 10 if k.eq_ignore_ascii_case("xlink:href") && out.xlink_href.is_none() => out.xlink_href = Some(v),
@@ -685,6 +687,7 @@ impl Style {
 #[derive(Clone, Default)]
 pub struct Styles {
     kf8: bool,
+    mobi7: bool,
     rules: Vec<Rule>,
     by_tag: FastMap<String, (Declared, Vec<usize>)>,
     by_class: FastMap<String, Vec<usize>>,
@@ -791,6 +794,11 @@ impl Styles {
         let mut styles = Styles { kf8: true, ..Styles::default() };
         styles.parse_into(css);
         styles
+    }
+
+    /// The styles of an old Kindle file. It has no sheet, and its attributes give the space and the indent of a paragraph.
+    pub fn mobi7() -> Styles {
+        Styles { mobi7: true, ..Styles::default() }
     }
 
     pub fn parse_into(&mut self, css: &str) {
@@ -1142,6 +1150,12 @@ fn length(value: &str) -> Option<f32> {
     }
     let units = [("rem", 1.0), ("em", 1.0), ("px", 1.0 / 16.0), ("pt", 1.0 / 12.0), ("in", 6.0), ("cm", 2.36), ("mm", 0.236), ("%", PAGE_WIDTH / 100.0)];
     units.iter().find_map(|(unit, ems)| Some(value.strip_suffix(unit)?.trim().parse::<f32>().ok()? * ems).filter(|n| n.is_finite()))
+}
+
+/// A length in an attribute of an old Kindle file, where a plain number counts pixels.
+fn attr_length(value: &str) -> Option<f32> {
+    let value = value.trim().to_ascii_lowercase();
+    length(&value).or_else(|| length(&format!("{value}px")))
 }
 
 fn side(value: &str, side: usize) -> Option<&str> {
@@ -1505,6 +1519,9 @@ impl<'a, 's> Builder<'a, 's> {
         if let Some(ended) = self.ended_by(name) {
             self.close(&ended);
         }
+        if self.styles.mobi7 && (name == "hr" || (is_block(name) && !matches!(name, "html" | "body" | "caption" | "tr" | "td" | "th"))) {
+            self.end_paragraph();
+        }
         let attrs = TagAttrs::parse(tag.attrs);
         let id = attrs.id.and_then(decode_attr).unwrap_or_default();
         let classes = attrs.class.and_then(decode_attr).unwrap_or_default();
@@ -1516,7 +1533,7 @@ impl<'a, 's> Builder<'a, 's> {
             "left" | "justify" => Some(Align::Start),
             _ => None,
         });
-        let own = match name {
+        let mut own = match name {
             "i" | "em" | "cite" | "dfn" | "var" => Style { italic: Some(true), ..Style::default() },
             "b" | "strong" => Style { bold: Some(true), ..Style::default() },
             "sup" => Style { raised: Some(true), ..Style::default() },
@@ -1539,6 +1556,10 @@ impl<'a, 's> Builder<'a, 's> {
             }
             _ => Style { align, ..Style::default() },
         };
+        if self.styles.mobi7 && is_block(name) && !matches!(name, "table" | "tr" | "td" | "th") {
+            (own.above, own.indent) = (attrs.height.and_then(attr_length), attrs.width.and_then(attr_length));
+            own.margin = own.indent.filter(|indent| *indent < 0.0).map(|indent| -indent);
+        }
         let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
         let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
         let mut style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
@@ -1704,6 +1725,19 @@ impl<'a, 's> Builder<'a, 's> {
         }).find(|text| !text.trim().is_empty());
         let typed = self.text.ends_with(typed) || first.is_some_and(|text| text.trim_start().starts_with(typed));
         (!typed).then_some(marks)
+    }
+
+    /// HTML ends a paragraph where the next block starts. The inline elements that are open in it go on.
+    fn end_paragraph(&mut self) {
+        let from = self.open.iter().rposition(|open| matches!(open.name.as_ref(), "table" | "caption" | "td" | "th")).map_or(0, |at| at + 1);
+        let Some(at) = self.open[from..].iter().rposition(|open| open.name == "p").map(|at| from + at) else { return };
+        let paragraph = self.open.remove(at);
+        let outer = at.checked_sub(1).map_or(Style::default(), |at| self.open[at].computed);
+        for open in &mut self.open[at..] {
+            open.computed = Style { align: outer.align, indent: outer.indent, margin: outer.margin, ..open.computed };
+        }
+        self.open.push(paragraph);
+        self.close("p");
     }
 
     /// The open element that a new tag ends, as in a list with no `</li>`.
@@ -2807,6 +2841,24 @@ mod tests {
         assert_eq!(read("<p>We <s></s><s class='none'>love</s> it</p>"), [""; 0]);
         assert_eq!(read("<ul><li><del>One.A <i>two</i></del></li></ul>"), ["One. A two"]);
         assert_eq!(blocks("<div><s><p>One</p><p>Two</p></s>x</div>").blocks.iter().map(|b| b.struck.iter().map(|range| range.len()).sum()).collect::<Vec<usize>>(), [3, 3, 0]);
+    }
+
+    #[test]
+    fn an_old_kindle_file_lays_out_with_attributes() {
+        let read = |page: &str| settled(read_with(page, &Styles::mobi7(), |name| name)).blocks;
+        let body = r#"<p height="0pt" width="1em">A paragraph of ordinary text, which is long enough to be the usual text.</p>"#;
+        let blocks = read(&format!(r#"{body}{body}<p height="2em" width="0pt">After the break.</p><p width="-20" height="0">Hung.</p><table width="100%" height="9em"><tr><td width="50%">Cell</td></tr></table>"#));
+        assert_eq!(blocks.iter().map(|b| (b.spaced, b.unindented, b.hang)).collect::<Vec<_>>(), [(false, false, 0.0), (false, false, 0.0), (true, true, 0.0), (false, false, 1.25), (false, false, 0.0)]);
+        assert!(blocks.iter().all(|b| b.kind == Kind::Para));
+        for (page, aligns) in [
+            ("<p align=center>Title<div>One</div><h2>Two</h2><ul><li>Three</ul>", &[Align::Center, Align::Start, Align::Start, Align::Start][..]),
+            ("<p align=center>* * *<blockquote>One</blockquote><p>Two", &[Align::Center, Align::Start, Align::Start]),
+            ("<div align=right><p align=center><i>Title<div>One</div><p>Two</i></div><p>Three", &[Align::Center, Align::End, Align::End, Align::Start]),
+            ("<table><tr><td align=center><p align=right>One<div>Two</div></td><td>Three</table>", &[Align::End, Align::Center, Align::Start]),
+        ] {
+            assert_eq!(read(page).iter().map(|b| b.align).collect::<Vec<_>>(), aligns, "{page}");
+        }
+        assert_eq!(read("<p align=center><i>Title<div>One</div></i>Two").iter().map(|b| b.marks.len()).collect::<Vec<_>>(), [1, 1, 0]);
     }
 
     #[test]
