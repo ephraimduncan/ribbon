@@ -262,15 +262,16 @@ fn asked(value: &str) -> (bool, String) {
     (exact, fold(value.trim_matches('"')))
 }
 
-fn words(input: &str) -> Vec<String> {
+/// Splits a query at its spaces. A phrase in straight or curly quotation marks is one word, with straight marks.
+pub fn words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
     for c in input.chars() {
         match c {
-            '"' => {
+            '"' | '“' | '”' | '„' => {
                 quoted = !quoted;
-                word.push(c);
+                word.push('"');
             }
             c if c.is_whitespace() && !quoted => {
                 if !word.is_empty() {
@@ -360,6 +361,7 @@ mod tests {
         assert!(hit("tag:=sea"));
         assert!(hit("shelf:sea format:epub"));
         assert!(hit(r#"source:"standard ebooks""#));
+        assert!(hit("source:“standard ebooks” “moby-dick”") && !hit("“sea moby”"));
         assert!(!hit("source:gutenberg"));
     }
 

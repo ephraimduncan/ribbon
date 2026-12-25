@@ -1,5 +1,5 @@
 use super::db::{BookId, Place};
-use super::par_map;
+use super::{par_map, search};
 use crate::bible::books::Passage;
 use crate::bible::reference;
 use crate::book::{self, Block, Book, Kind, count_words};
@@ -374,7 +374,7 @@ fn quotes_alone(text: &str, reference: Range<usize>) -> bool {
 /// a word with `-` before it must not be there, `OR` gives a second choice, and `pray*` is a word that starts with "pray".
 fn expression(words: &str) -> Option<String> {
     let mut groups: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
-    for word in split(words) {
+    for word in search::words(words) {
         if word == "OR" {
             groups.push((Vec::new(), Vec::new()));
             continue;
@@ -400,24 +400,6 @@ fn phrase(word: &str) -> Option<String> {
     let prefix = word.ends_with('*');
     let inner = word.trim_end_matches('*').trim_matches('"');
     inner.chars().any(char::is_alphanumeric).then(|| format!("\"{}\"{}", inner.replace('"', "\"\""), if prefix { "*" } else { "" }))
-}
-
-fn split(words: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut quoted = false;
-    for c in words.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                word.push(c);
-            }
-            c if c.is_whitespace() && !quoted => out.extend((!word.is_empty()).then(|| std::mem::take(&mut word))),
-            c => word.push(c),
-        }
-    }
-    out.extend((!word.is_empty()).then_some(word));
-    out
 }
 
 fn unmark(marked: &str) -> (String, Vec<Range<usize>>) {
@@ -522,6 +504,8 @@ mod tests {
         let blocks_of = |words: &str| -> Vec<usize> { index.hits_in(1, words).unwrap().iter().map(|hit| hit.place.block).collect() };
         assert_eq!(blocks_of("narrow gate"), [0, 1]);
         assert_eq!(blocks_of("\"narrow gate\""), [0]);
+        assert_eq!(blocks_of("“narrow gate”"), [0]);
+        assert_eq!(blocks_of("gate -“is wide”"), [0]);
         assert_eq!(blocks_of("gate -wide"), [0]);
         assert_eq!(blocks_of("love OR mercy"), [2, 3]);
         assert_eq!(blocks_of("pati*"), [2]);
