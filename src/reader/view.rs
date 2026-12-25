@@ -2,6 +2,7 @@ use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, html_between, parse_key, selected, slices_between};
 use crate::bible;
+use crate::book::Kind;
 use crate::book::html::Align as Side;
 use crate::hash::FastHasher;
 use crate::library::Library;
@@ -559,7 +560,16 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
         Shape::Opening { label, title, italic, hang } => {
-            memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p), || {
+            let blocks = &r.book.chapters[chapter].blocks;
+            // The first two headings of a chapter can be one opening: a label and a title.
+            let titled = index + usize::from(r.column(chapter).blocks.get(index + 1).is_some_and(|next| next.shape == Shape::Gap) && matches!(blocks[index + 1].kind, Kind::Heading(_)));
+            let sought = r.sought.as_ref().filter(|sought| sought.place.chapter == chapter && (index..=titled).contains(&sought.place.block)).map(|sought| (sought.place.block, &sought.words));
+            memo(key.clone(), (r.row.id, flow_rev, *p, sought), || {
+                let found = |block: usize, from: usize, len: usize| {
+                    let words = sought.filter(|(at, _)| *at == block).into_iter().flat_map(|(_, words)| words);
+                    let inside = words.map(move |word| word.start.max(from) - from..word.end.min(from + len).saturating_sub(from));
+                    inside.filter(|word| word.start < word.end).map(|word| band(word, p)).collect::<Vec<_>>()
+                };
                 let placed = |words: El| match laid.align {
                     Side::Center => words.align(Align::Center),
                     Side::End => words.align(Align::End),
@@ -567,10 +577,11 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 };
                 let mut head = col().key(key.clone()).w(width).h(laid.height);
                 if !label.is_empty() {
-                    head = head.child(placed(running_head(label, p).w_full()).h(LABEL_LINE).mb(LABEL_GAP));
+                    head = head.child(placed(running_head(label, p).w_full().text_highlights(found(index, 0, label.len()))).h(LABEL_LINE).mb(LABEL_GAP));
                 }
                 let italic = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
-                let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap();
+                let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap()
+                    .text_highlights(found(titled, blocks[titled].text.len().saturating_sub(title.len()), title.len()));
                 if *hang > 0.0 {
                     words = words.pl(*hang).text_indent(-*hang);
                 }
@@ -645,7 +656,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 for hyphen in &composed.hyphens {
                     words = words.uncopied(hyphen.clone());
                 }
-                let found = sought.into_iter().flatten().map(|range| TextHighlight::new(composed.display_at(range.start)..composed.display_at(range.end), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
+                let found = sought.into_iter().flatten().map(|range| band(composed.display_at(range.start)..composed.display_at(range.end), p));
                 let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)).chain(found);
                 let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
                 if heading {
@@ -664,6 +675,11 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             })
         }
     }
+}
+
+/// The band on words that a search found.
+fn band(words: std::ops::Range<usize>, p: &Palette) -> TextHighlight {
+    TextHighlight::new(words, p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink)
 }
 
 fn follow(s: &mut App, target: &str, tx: &mut Tx) {

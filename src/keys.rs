@@ -691,4 +691,28 @@ mod tests {
         assert_eq!(copied.html(), Some("<p>Call me Ishmael. Some years ago</p><p>a &lt; b &amp; c<br>in <em>ve</em>rse</p>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn words_found_in_the_title_of_a_chapter_have_a_band() {
+        let (dir, mut rt) = reading("title", Layout::Scroll);
+        let mut bands = |kinds: &[Kind], texts: &[&str], block: usize, words: std::ops::Range<usize>| {
+            let book = std::rc::Rc::make_mut(&mut open(&mut rt).book);
+            (0..3).for_each(|i| book.chapters[0].blocks[i].kind = kinds.get(i).copied().unwrap_or(Kind::Para));
+            rewrite(&mut rt, |i| texts.get(i).unwrap_or(&"The loyalty of the father").to_string());
+            let r = open(&mut rt);
+            r.go(Place::default());
+            r.sought = Some(crate::reader::Sought { asked: String::new(), place: Place { block, ..Place::default() }, words: vec![words] });
+            rt.invalidate();
+            settle(&mut rt);
+            rt.elements().into_iter().filter(|e| e.role == "mark").map(|e| e.text.unwrap_or_default()).collect::<Vec<_>>()
+        };
+        let heading = Kind::Heading(1);
+        assert_eq!(bands(&[heading], &["Etymology"], 0, 0..9), ["Etymology"]);
+        assert_eq!(bands(&[heading], &["Chapter 9\nThe Sermon"], 0, 14..20), ["Sermon"]);
+        assert_eq!(bands(&[heading], &["Chapter 9\nThe Sermon"], 0, 0..7), ["Chapter"]);
+        assert_eq!(bands(&[heading, heading], &["Chapter 9", "The Sermon"], 1, 4..10), ["Sermon"]);
+        assert_eq!(bands(&[heading, heading], &["Chapter 9", "The Sermon"], 0, 0..7), ["Chapter"]);
+        assert_eq!(bands(&[heading], &["Etymology"], 1, 4..11), ["loyalty"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
