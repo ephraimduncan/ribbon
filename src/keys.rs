@@ -293,6 +293,45 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_shows_the_line_of_the_place() {
+        let (dir, mut rt) = reading("line", Layout::Scroll);
+        let r = open(&mut rt);
+        let long = "a whale is a large fish ".repeat(200);
+        for (chapter, block) in [(0, 150), (1, 0)] {
+            r.book.chapters[chapter].blocks[block].text = long.trim().into();
+        }
+        let ty = r.flow.borrow().ty;
+        r.flow = std::cell::RefCell::new(crate::reader::flow::Flow::new(ty, &r.book));
+        let shows = |rt: &mut Runtime<App>, place: Place| {
+            settle(rt);
+            settle(rt);
+            let (_, middle) = rt.find(&format!("b{}-{}", place.chapter, place.block)).unwrap();
+            let r = open(rt);
+            let column = r.column(place.chapter);
+            let (laid, line) = (&column.blocks[place.block], r.look.line());
+            let lead = if place.chapter == 1 { 3.0 * line } else { 0.0 };
+            let top = middle + (lead - laid.height) / 2.0;
+            assert!(laid.height > 900.0 && r.place == place);
+            let shown = top + laid.line_top(place.offset, line);
+            assert!((52.0..900.0 - line).contains(&shown), "{place:?}: {shown}");
+            top > 52.0
+        };
+        for (chapter, block) in [(0, 150), (1, 0)] {
+            for (offset, from_the_top) in [(long.len() - 10, false), (300, true), (0, true)] {
+                let place = Place { chapter, block, offset };
+                open(&mut rt).go(place);
+                rt.invalidate();
+                assert_eq!(shows(&mut rt, place), from_the_top);
+            }
+        }
+        let start = Place { block: 150, offset: long.len() - 30, ..Place::default() };
+        open(&mut rt).picked = Some(Picked { start, end: Place { offset: long.len() - 10, ..start }, text: "John 3:16".into() });
+        rt.update(|s, tx| crate::bible::view::open(s, crate::bible::reference::find("John 3:16").unwrap(), tx));
+        assert!(!shows(&mut rt, start));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_scroll_counts_the_words_that_the_user_had_the_time_to_read() {
         let (dir, mut rt) = reading("speed", Layout::Scroll);
         (rt.state.demo, rt.state.now) = (true, crate::state::now());

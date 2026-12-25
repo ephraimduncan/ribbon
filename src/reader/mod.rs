@@ -724,6 +724,24 @@ impl Reader {
         under.clamp(SCROLL_TOP, (height * 0.6).round())
     }
 
+    /// Puts the block of the place this far below the top of the view. If its line would then be out of view,
+    /// the line goes near the top.
+    pub fn scroll_to(&self, place: Place, depth: f32, tx: &mut Tx) {
+        let line = self.look.line();
+        let row = view::block_key("", place.chapter, place.block);
+        let under = self.lead(place.chapter, place.block) + self.column(place.chapter).blocks.get(place.block).map_or(0.0, |laid| laid.line_top(place.offset, line));
+        if depth + under + line > self.window.get().1 - BAR_HEIGHT {
+            tx.scroll_key_to(format!("{row}/here"), SCROLL_TOP);
+        } else {
+            tx.scroll_key_to(row, depth);
+        }
+    }
+
+    /// The space above the first block of a chapter in the scroll layout.
+    fn lead(&self, chapter: usize, block: usize) -> f32 {
+        if block == 0 && chapter > 0 && !flow::labels_next(&self.book, chapter - 1) { 3.0 * self.look.line() } else { 0.0 }
+    }
+
     pub fn row_of(&self, chapter: usize, block: usize) -> usize {
         self.starts.get(chapter).copied().unwrap_or(0) + block
     }
@@ -1058,7 +1076,7 @@ impl Reader {
         }
         if self.look.layout == Layout::Scroll || self.look.layout == Layout::AutoScroll {
             if let Some(place) = self.jump.take() {
-                tx.scroll_key_to(view::block_key("", place.chapter, place.block), SCROLL_TOP);
+                self.scroll_to(place, SCROLL_TOP, tx);
             }
             if self.auto && self.look.layout == Layout::AutoScroll {
                 self.scroll.set(self.scroll.get() + AUTO_SPEED * step as f32);

@@ -1,4 +1,4 @@
-use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape, labels_next};
+use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
 use crate::bible;
@@ -711,6 +711,9 @@ fn scroll_row(s: &App, i: usize) -> El {
     let Some(laid) = column.blocks.get(index) else { return el() };
     let width = r.flow.borrow().ty.column;
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
+    if (chapter, index) == (r.place.chapter, r.place.block) {
+        cell = cell.child(el().key("here").absolute(0.0, laid.line_top(r.place.offset, line)));
+    }
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
         let marks = r.chapter_highlights(chapter);
@@ -726,8 +729,7 @@ fn scroll_row(s: &App, i: usize) -> El {
     if let Some(float) = floating(r, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
         cell = cell.child(float);
     }
-    let lead = if index == 0 && chapter > 0 && !labels_next(&r.book, chapter - 1) { 3.0 * line } else { 0.0 };
-    row().w_full().pt(lead).justify_center().child(cell)
+    row().w_full().pt(r.lead(chapter, index)).justify_center().child(cell)
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {

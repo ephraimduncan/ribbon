@@ -1,7 +1,7 @@
 use super::books::{BOOKS, NEW_TESTAMENT, Passage};
 use super::{Picked, Run, Tab, VERSIONS, WIDTH};
 use crate::library::db::{Pen, Stroke, Tint};
-use crate::reader::view::{act, bar_rule, block_key, float_panel, keep, running_head, stroke_letter, tab, tint_dot};
+use crate::reader::view::{act, bar_rule, float_panel, keep, running_head, stroke_letter, tab, tint_dot};
 use crate::reader::{BAR_HEIGHT, Reader};
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, small_caps, tabular, tracked};
@@ -17,14 +17,16 @@ pub fn open(s: &mut App, passage: Passage, tx: &mut Tx) {
     let Some(picked) = r.picked.take() else { return };
     let keep = (!r.bible.open).then(|| r.depth_of(picked.start));
     let pages = r.look.pages();
-    if pages && keep.is_some() {
+    if keep.is_some() {
         r.place = picked.start;
-        tx.instant();
+        if pages {
+            tx.instant();
+        }
     }
     show(s, passage, tx);
     tx.clear_text_selection();
-    if let Some(depth) = keep.filter(|_| !pages) {
-        tx.scroll_key_to(block_key("", picked.start.chapter, picked.start.block), depth);
+    if let Some((depth, r)) = keep.filter(|_| !pages).zip(s.reader.as_ref()) {
+        r.scroll_to(picked.start, depth, tx);
     }
 }
 
