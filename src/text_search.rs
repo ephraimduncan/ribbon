@@ -225,6 +225,9 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
 pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
     reader::view::close(s, tx);
     s.go(Nav::Text);
+    if let Some(t) = &mut s.text {
+        t.shelf = None;
+    }
     set_words(s, &words);
     tx.focus("text-input", false);
 }
