@@ -666,7 +666,7 @@ impl Step {
         });
         let tag = names.next()?.to_ascii_lowercase();
         let classes = names.map(String::from).collect();
-        Some(Step { child, tag, id, classes })
+        (id.as_deref() != Some("")).then_some(Step { child, tag, id, classes })
     }
 
     #[inline]
@@ -768,7 +768,7 @@ impl Styles {
         }
     }
 
-    /// Whether a media list takes in a screen. A size or a color that a query asks for counts as present.
+    /// Whether a media list can take in a screen. The size or the color that a query asks for does not count.
     fn on_screen(&self, media: &str) -> bool {
         media.split(',').any(|query| {
             let query = query.to_ascii_lowercase();
@@ -1981,10 +1981,10 @@ mod tests {
     #[test]
     fn a_doctype_with_a_list_of_its_own_is_not_text() {
         let list = r#"<!DOCTYPE html PUBLIC "a" "b" [ <!ENTITY foo "a]>b"> <!-- it's ]> --> <?go ]> ?> <!ELEMENT p ANY> ] >"#;
-        for (doctype, text) in [(list, "One"), ("<!doctype html []>", "One"), ("<!DOCTYPE html>", "One"), ("<!DOCTYPE html [ <!ENTITY foo \"foo\">", "One")] {
+        for doctype in [list, "<!doctype html []>", "<!DOCTYPE html>", "<!DOCTYPE html [ <!ENTITY foo \"foo\">"] {
             let p = blocks(&format!("{doctype}<html><body><p>One</p><p>[2]></p></body></html>"));
             let texts: Vec<_> = p.blocks.iter().map(|b| b.text.as_str()).collect();
-            assert_eq!(texts, [text, "[2]>"], "{doctype}");
+            assert_eq!(texts, ["One", "[2]>"], "{doctype}");
         }
     }
 
