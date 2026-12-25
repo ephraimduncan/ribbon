@@ -284,7 +284,8 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
     for some in todo.chunks(AT_ONCE) {
         let parsed = par_map(some, |listed| {
             let file = listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
-            Some((*listed, book::open(&file).ok()?))
+            // A parser can panic on a damaged file. That must not stop the thread of the index.
+            Some((*listed, std::panic::catch_unwind(|| book::open(&file)).ok()?.ok()?))
         });
         for (listed, book) in &parsed {
             index.add(listed, book)?;
@@ -614,7 +615,12 @@ mod tests {
         let file = root.join("search.db");
         let (told, tells) = channel();
         let indexer = Indexer::start(file.clone(), root.clone(), move |progress| told.send(progress).unwrap());
-        let end_of_run = || tells.iter().find(|progress| progress.total == 0).unwrap().failed;
+        let end_of_run = || loop {
+            let progress: Progress = tells.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            if progress.total == 0 {
+                return progress.failed;
+            }
+        };
         let mut book = Listed { id: 1, path: "old/a.fb2".into(), size: FB2.len() as u64 };
 
         std::fs::create_dir(&file).unwrap();
