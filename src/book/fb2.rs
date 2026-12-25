@@ -9,7 +9,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     if !source.contains("<FictionBook") {
         return Err("Not a FictionBook file.".into());
     }
-    let (meta, cover_id) = metadata(&source);
+    let (meta, covers) = metadata(&source);
     let secs = sections(&source);
     let verse = html::Styles::parse("poem, stanza { margin: 1em 0; text-indent: 0 }");
     let parse_section = |section: &&str| {
@@ -31,7 +31,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         parsed.settle(&usual);
         parsed
     };
-    let cover = cover_id.and_then(|id| picture(bytes, &binaries, &id));
+    let cover = covers.iter().find_map(|id| picture(bytes, &binaries, id));
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
     let mut ids = FastMap::default();
     for parsed in read_parts(&secs, parse_section) {
@@ -147,9 +147,9 @@ fn encoding_of(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     label("encoding").or_else(|| label("charset")).and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes())).map_or(encoding_rs::UTF_8, |named| named.output_encoding())
 }
 
-fn metadata(source: &str) -> (Meta, Option<String>) {
+fn metadata(source: &str) -> (Meta, Vec<String>) {
     let mut meta = Meta::default();
-    let mut cover = None;
+    let mut covers = Vec::new();
     let mut path: Vec<String> = Vec::new();
     let mut person = [String::new(), String::new(), String::new()];
     for token in html::tokens(source) {
@@ -177,7 +177,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                     meta.series_index = tag.attr("number").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()).unwrap_or(0.0);
                 }
                 if inside && tag.name == "image" && path.iter().any(|p| p == "coverpage") {
-                    cover = tag.xlink().map(|h| h.trim_start_matches('#').to_string());
+                    covers.extend(tag.xlink().map(|h| h.trim_start_matches('#').to_string()));
                 }
                 if !tag.empty {
                     path.push(tag.name.into_owned());
@@ -208,7 +208,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
             }
         }
     }
-    (meta, cover)
+    (meta, covers)
 }
 
 fn sections(source: &str) -> Vec<&str> {
@@ -405,6 +405,14 @@ mod tests {
             let blocks = &book.chapters[1].blocks;
             assert_eq!(book.cover.as_deref(), Some(b"hello".as_slice()), "{prefix}");
             assert_eq!((blocks[0].links[0].to, blocks[1].image.as_deref()), (Some((1, 0)), Some("#cover.jpg")), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn the_first_picture_that_the_file_has_is_the_cover() {
+        for pictures in ["<image l:href=\"#cover.jpg\"/><image l:href=\"#back\"/>", "<image l:href=\"#cover.jpg\"/><image l:href=\"#none\"/>", "<image/><image l:href=\"#none\"/><image l:href=\"#cover.jpg\"/>"] {
+            let xml = BOOK.replace("<image l:href=\"#cover.jpg\"/>", pictures).replace("</FictionBook>", "<binary id=\"back\">d29ybGQ=</binary></FictionBook>");
+            assert_eq!(read(xml.as_bytes()).unwrap().cover.as_deref(), Some(b"hello".as_slice()), "{pictures}");
         }
     }
 }
