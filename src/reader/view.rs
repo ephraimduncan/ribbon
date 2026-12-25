@@ -87,6 +87,7 @@ pub fn turn(s: &mut App, forward: bool, tx: &mut Tx) {
 
 pub fn view(s: &App, _: &mut Cx<App>) -> El {
     let Some(r) = &s.reader else { return el() };
+    r.next_round();
     let p = r.look.palette();
     let page = if r.look.pages() { paged(r, &p) } else { scrolled(r, &p) };
     let mut window = el().key("reader").w_full().h_full().fill(p.wall).child(page)
@@ -128,7 +129,10 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
     let (w, h) = r.picture_size(name).unwrap_or((1.0, 1.0));
     let scale = ((window_w - 48.0).max(1.0) / w.max(1.0)).min((window_h - 48.0).max(1.0) / h.max(1.0)).min(2.0);
     let (w, h) = ((w * scale).round(), (h * scale).round());
-    let picture = el().size(w, h).pixels_fit(&r.picture(name, w), SurfaceFit::Fill);
+    let picture = match r.picture(name, w) {
+        Some(pixels) => el().size(w, h).pixels_fit(&pixels, SurfaceFit::Fill),
+        None => no_picture(w, h, p),
+    };
     row().key("zoomed").role("button").label("Close the picture").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(p.wall.alpha(0.97))
         .child(picture)
         .transition(rune::Transition::opacity())
@@ -142,6 +146,10 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
                 r.zoomed = None;
             }
         })
+}
+
+fn no_picture(w: f32, h: f32, p: &Palette) -> El {
+    row().min_w(w).h(h).center().child(text("Ribbon cannot show this picture.").font(face(13.0, 400.0, 19.0)).color(p.label))
 }
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
@@ -473,14 +481,17 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
         Shape::Gap => el().w(width).h(laid.height),
         Shape::Picture { name, width: w, height: h } => {
             let opened = name.clone();
-            let picture = el().role("button").label("Open the picture").size(*w, *h).pixels_fit(&r.picture(name, *w), SurfaceFit::Fill).clip_rounded(theme::RADIUS_COVER)
-                .opacity(if p.dark { 0.88 } else { 1.0 })
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App| {
-                    if let Some(r) = &mut s.reader {
-                        r.zoomed = Some(opened.clone());
-                    }
-                });
+            let picture = match r.picture(name, *w) {
+                Some(pixels) => el().role("button").label("Open the picture").size(*w, *h).pixels_fit(&pixels, SurfaceFit::Fill).clip_rounded(theme::RADIUS_COVER)
+                    .opacity(if p.dark { 0.88 } else { 1.0 })
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut App| {
+                        if let Some(r) = &mut s.reader {
+                            r.zoomed = Some(opened.clone());
+                        }
+                    }),
+                None => no_picture(*w, *h, p),
+            };
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
         Shape::Opening { label, title, italic, hang } => {

@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -214,7 +215,33 @@ pub struct Reader {
 #[derive(Default)]
 struct Pictures {
     sizes: FastMap<String, Option<(f32, f32)>>,
-    shown: Vec<(String, Pixels)>,
+    shown: Vec<Shown>,
+    round: u64,
+    landed: Arc<AtomicBool>,
+}
+
+struct Shown {
+    name: String,
+    limit: u32,
+    /// The last run of the view that drew the picture.
+    round: u64,
+    load: Arc<Load>,
+}
+
+#[derive(Default)]
+struct Load {
+    pixels: Pixels,
+    failed: AtomicBool,
+}
+
+impl Load {
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn shows(&self) -> bool {
+        self.pixels.size().0 > 0
+    }
 }
 
 const PICTURES_KEPT: usize = 16;
@@ -475,36 +502,75 @@ impl Reader {
         size
     }
 
-    pub fn picture(&self, name: &str, width: f32) -> Pixels {
-        let limit = (width * 2.0) as u32;
-        let kept_as = format!("{name}@{limit}");
+    /// Starts a new run of the view. Pictures that the last run did not draw go when they are still
+    /// waiting for their file, or when there are too many.
+    fn next_round(&self) {
         let mut pictures = self.pictures.borrow_mut();
-        if let Some(at) = pictures.shown.iter().position(|(shown, _)| *shown == kept_as) {
-            let kept = pictures.shown.remove(at);
-            pictures.shown.push(kept);
-            return pictures.shown[pictures.shown.len() - 1].1.clone();
+        let round = pictures.round;
+        pictures.shown.retain(|s| s.round == round || s.load.shows() || s.load.failed());
+        let mut extra = pictures.shown.len().saturating_sub(PICTURES_KEPT);
+        pictures.shown.retain(|s| {
+            let goes = extra > 0 && s.round != round;
+            extra -= usize::from(goes);
+            !goes
+        });
+        pictures.round += 1;
+    }
+
+    /// The picture for a width, or the same picture at an earlier width until that one is ready.
+    /// `None` if the file cannot be read.
+    pub fn picture(&self, name: &str, width: f32) -> Option<Pixels> {
+        let limit = (width * 2.0) as u32;
+        let mut pictures = self.pictures.borrow_mut();
+        let round = pictures.round;
+        let load = match pictures.shown.iter().position(|s| s.limit == limit && s.name == name) {
+            Some(at) => {
+                let kept = pictures.shown.remove(at);
+                let load = kept.load.clone();
+                pictures.shown.push(Shown { round, ..kept });
+                load
+            }
+            None => {
+                let load = Arc::new(Load::default());
+                pictures.shown.push(Shown { name: name.to_string(), limit, round, load: load.clone() });
+                self.read_picture(name, limit, &load, pictures.landed.clone());
+                load
+            }
+        };
+        if load.failed() {
+            return None;
         }
-        let pixels = Pixels::new();
-        pictures.shown.push((kept_as, pixels.clone()));
-        if pictures.shown.len() > PICTURES_KEPT {
-            pictures.shown.remove(0);
+        if !load.shows()
+            && let Some(earlier) = pictures.shown.iter_mut().rev().find(|s| s.name == name && s.load.shows())
+        {
+            earlier.round = round;
+            return Some(earlier.load.pixels.clone());
         }
-        let (images, file, name, target, waker) = (self.book.images.clone(), self.book.file.clone(), name.to_string(), pixels.clone(), self.waker.clone());
-        let load = move || {
-            let Some(decoded) = images.read(&file, &name).and_then(|bytes| image::load_from_memory(&bytes).ok()) else { return };
-            let decoded = if decoded.width() > limit { decoded.resize(limit, u32::MAX, image::imageops::FilterType::Triangle) } else { decoded };
-            let rgba = decoded.to_rgba8();
-            target.set(rgba.width(), rgba.height(), rgba.into_raw());
+        Some(load.pixels.clone())
+    }
+
+    fn read_picture(&self, name: &str, limit: u32, load: &Arc<Load>, landed: Arc<AtomicBool>) {
+        let (images, file, name, load, waker) = (self.book.images.clone(), self.book.file.clone(), name.to_string(), Arc::downgrade(load), self.waker.clone());
+        let read = move || {
+            let Some(load) = load.upgrade() else { return };
+            match images.read(&file, &name).and_then(|bytes| image::load_from_memory(&bytes).ok()) {
+                Some(decoded) => {
+                    let decoded = if decoded.width() > limit { decoded.resize(limit, u32::MAX, image::imageops::FilterType::Triangle) } else { decoded };
+                    let rgba = decoded.to_rgba8();
+                    load.pixels.set(rgba.width(), rgba.height(), rgba.into_raw());
+                }
+                None => load.failed.store(true, Ordering::Relaxed),
+            }
+            landed.store(true, Ordering::Relaxed);
             if let Some(waker) = waker {
                 waker();
             }
         };
         if self.waker.is_some() {
-            let _ = picture_worker().send(Box::new(load));
+            let _ = picture_worker().send(Box::new(read));
         } else {
-            load();
+            read();
         }
-        pixels
     }
 
     pub fn standing_key(&self) -> (usize, bool, u32, usize) {
@@ -952,6 +1018,7 @@ impl Reader {
             self.bar = Bar::Hidden;
             changed = true;
         }
+        changed |= self.pictures.borrow().landed.swap(false, Ordering::Relaxed);
         let (has_more, laid_visible) = self.lay_more();
         if has_more {
             tx.wake_after(std::time::Duration::from_millis(1));
@@ -1194,6 +1261,54 @@ mod tests {
         r.keep_moving(&lib, 1_060).unwrap();
         assert_eq!(kept(), 30);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_stay_while_they_show_and_through_a_resize() {
+        use std::io::Write;
+        let file = std::env::temp_dir().join(format!("ribbon-pictures-{}.epub", std::process::id()));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(600, 400, image::Rgba([200, 20, 20, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+        let names: Vec<String> = (0..30).map(|i| format!("{i}.png")).collect();
+        for name in &names {
+            zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&png).unwrap();
+        }
+        zip.start_file("broken.png", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&png[..60]).unwrap();
+        zip.finish().unwrap();
+
+        let (woken, wakes) = std::sync::mpsc::channel();
+        let woken = Mutex::new(woken);
+        let waker: Waker = Arc::new(move || woken.lock().unwrap().send(()).unwrap_or_default());
+        let (dir, _, r) = open("pictures", Book { file: file.clone(), ..prose(&[&["one"]]) }, Some(waker));
+        let wait = || wakes.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        let width = |pixels: Option<Pixels>| pixels.unwrap().size().0;
+
+        names.iter().for_each(|name| drop(r.picture(name, 50.0)));
+        names.iter().for_each(|_| wait());
+        for _ in 0..3 {
+            r.next_round();
+            assert!(names.iter().all(|name| width(r.picture(name, 50.0)) == 100));
+        }
+
+        for step in 1..=90 {
+            r.next_round();
+            assert!(width(r.picture("0.png", 50.0 + step as f32)) >= 100);
+            assert!(r.pictures.borrow().shown.iter().filter(|s| !s.load.shows()).count() <= 2);
+        }
+        while width(r.picture("0.png", 140.0)) != 280 {
+            wait();
+        }
+
+        assert!(r.picture("broken.png", 50.0).is_some());
+        while r.picture("broken.png", 50.0).is_some() {
+            wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
