@@ -11,7 +11,7 @@ use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, ol
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
-use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Key, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
@@ -83,6 +83,14 @@ pub fn turn(s: &mut App, forward: bool, tx: &mut Tx) {
         r.turn(forward);
         r.save(lib, now)
     });
+}
+
+/// Opens the search panel with the cursor in its field, also when the list of places is scrolled.
+pub fn find(s: &mut App, tx: &mut Tx) {
+    let Some(r) = &mut s.reader else { return };
+    r.show_panel(Some(Panel::Search));
+    tx.scroll_key_to("found-head", 0.0);
+    tx.focus_when_shown("find", false);
 }
 
 pub fn view(s: &App, _: &mut Cx<App>) -> El {
@@ -164,12 +172,14 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
             }
         }))
         .child(ui::word("tool-search", "Search", search, p).on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            if let Some(r) = &mut s.reader {
-                r.show_panel((!search).then_some(Panel::Search));
-                r.appearance = false;
-            }
             if !search {
-                tx.focus("find", false);
+                find(s, tx);
+            }
+            if let Some(r) = &mut s.reader {
+                if search {
+                    r.show_panel(None);
+                }
+                r.appearance = false;
             }
         }))
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
@@ -909,6 +919,13 @@ fn found(r: &Reader) -> El {
                         .on_edit(|s: &mut App| match &mut s.reader {
                             Some(r) => &mut r.find,
                             None => &mut s.search,
+                        })
+                        .on_input_key(|s: &mut App, event, _| {
+                            let escape = event.key == Key::Escape;
+                            if let Some(r) = s.reader.as_mut().filter(|_| escape) {
+                                r.show_panel(None);
+                            }
+                            escape
                         })
                         .on_submit(|s: &mut App, _| {
                             if let Some(r) = &mut s.reader {

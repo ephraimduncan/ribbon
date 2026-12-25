@@ -1,5 +1,5 @@
 use crate::actions;
-use crate::reader::{Layout, Panel, view};
+use crate::reader::{Layout, view};
 use crate::state::{App, Nav, Screen};
 use rune::{Key, KeyEvent, Tx};
 
@@ -96,10 +96,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
-        Key::Command('f') => {
-            r.show_panel(Some(Panel::Search));
-            tx.focus("find", false);
-        }
+        Key::Command('f') => view::find(s, tx),
         Key::Right | Key::PageDown if paged => view::turn(s, true, tx),
         Key::Left | Key::PageUp if paged => view::turn(s, false, tx),
         _ if space && paged => view::turn(s, !event.mods.shift, tx),
@@ -169,6 +166,21 @@ mod tests {
         }
         assert_eq!(open(&mut rt).find.text, "wh a");
         assert_eq!(open(&mut rt).place.block, 80);
+
+        open(&mut rt).find.text = "whale".into();
+        press(&mut rt, Key::Enter, false);
+        for _ in 0..10 {
+            rt.wheel(160.0, 500.0, -400.0);
+            rt.frame(0.2);
+        }
+        assert!(rt.find("find").is_none());
+        rt.update(|_: &mut App, tx| tx.blur());
+        press(&mut rt, Key::Command('f'), false);
+        assert_eq!(rt.presented_focus_key(), Some("find"));
+        press(&mut rt, Key::Escape, false);
+        assert!(open(&mut rt).panel.is_none());
+        press(&mut rt, Key::Right, false);
+        assert_ne!(open(&mut rt).place.block, 80);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
