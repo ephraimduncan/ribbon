@@ -406,16 +406,20 @@ fn unmark(marked: &str) -> (String, Vec<Range<usize>>) {
 const BEFORE: usize = 80;
 const LENGTH: usize = 260;
 
-/// A part of the text around the first mark, at most about `LENGTH` bytes, cut at spaces. The marks move with it.
 fn clip(text: &str, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    clip_to(text, marks, BEFORE, LENGTH)
+}
+
+/// A part of the text around the first mark, at most about `length` bytes, cut at spaces. The marks move with it.
+pub fn clip_to(text: &str, marks: &[Range<usize>], before: usize, length: usize) -> (String, Vec<Range<usize>>) {
     let first = marks.first().map_or(0, |m| m.start);
     let (mut from, mut to) = (0, text.len());
-    if text.len() > LENGTH {
-        from = floor(text, first.saturating_sub(BEFORE));
+    if text.len() > length {
+        from = floor(text, first.saturating_sub(before));
         if from > 0 {
-            from += text[from..first].find(char::is_whitespace).map_or(0, |at| at + 1);
+            from += text[from..first].char_indices().find(|(_, c)| c.is_whitespace()).map_or(0, |(at, c)| at + c.len_utf8());
         }
-        to = floor(text, (from + LENGTH).min(text.len()));
+        to = floor(text, (from + length).min(text.len()));
         if to < text.len() {
             let end = marks.first().map_or(from, |m| m.end);
             to = text[..to].rfind(char::is_whitespace).filter(|&at| at >= end).unwrap_or(to);

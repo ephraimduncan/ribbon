@@ -3,11 +3,12 @@ pub mod lines;
 pub mod view;
 
 use crate::bible::{self, Bible};
-use crate::book::{Book, Kind, html::{find_ascii_ci, find_byte, find_byte2}, roman};
+use crate::book::{Book, Kind, roman};
 use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
-use crate::library::search::has_special_ascii_lower;
+use crate::library::search::{fold, fold_char};
+use crate::library::text::clip_to;
 use crate::theme::Palette;
 use flow::{Column, Flow, Type};
 use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
@@ -913,83 +914,26 @@ impl Reader {
     }
 
     pub fn search(&mut self) {
-        let needle = self.find.text.trim().to_lowercase();
+        const IN_A_BLOCK: usize = 3;
+        const IN_ALL: usize = 300;
         self.found.clear();
-        if needle.len() < 2 {
+        let needle = fold(self.find.text.trim());
+        if needle.is_empty() {
             return;
         }
-        let mut found = Vec::new();
-        let ascii = needle.is_ascii();
-        let needle_bytes = needle.as_bytes();
-        let nlen = needle_bytes.len();
-        let has_i = ascii && needle_bytes.contains(&b'i');
-        let has_k = ascii && needle_bytes.contains(&b'k');
-        let probe = if ascii { None } else { needle_bytes.iter().copied().find(|&b| b < 0x80 && b != b'i' && b != b'k') };
-        'chapters: for (chapter, c) in self.book.chapters.iter().enumerate() {
-            for (block, b) in c.blocks.iter().enumerate() {
-                let hay = b.text.as_bytes();
-                if hay.len() < nlen && ascii && !has_i {
-                    continue;
-                }
-                let mut push_hit = |offset: usize| -> bool {
-                    if !b.text.is_char_boundary(offset) {
-                        return false;
-                    }
-                    let mut from = offset.saturating_sub(40);
-                    while !b.text.is_char_boundary(from) {
-                        from -= 1;
-                    }
-                    let rest = &b.text[from..];
-                    let end = if rest.len() <= 110 {
-                        rest.len()
-                    } else {
-                        rest.char_indices().nth(110).map_or(rest.len(), |(i, _)| i)
-                    };
-                    let slice = &rest[..end];
-                    let snippet = if find_byte(slice.as_bytes(), b'\n').is_some() {
-                        slice.replace('\n', " ")
-                    } else {
-                        slice.to_string()
-                    };
-                    let place = Place { chapter, block, offset };
-                    let at = offset - from;
-                    let marks = (at + nlen <= snippet.len() && snippet.is_char_boundary(at) && snippet.is_char_boundary(at + nlen)).then_some(at..at + nlen).into_iter().collect();
-                    found.push(Found { place, label: self.label_at(place), snippet, marks });
-                    found.len() >= 300
-                };
-                if ascii && !has_special_ascii_lower(hay, has_i, has_k) {
-                    let mut hits = 0usize;
-                    let mut pos = 0usize;
-                    while pos + nlen <= hay.len() && hits < 3 {
-                        let Some(rel) = find_ascii_ci(&hay[pos..], needle_bytes) else { break };
-                        let at = pos + rel;
-                        if push_hit(at) {
-                            break 'chapters;
-                        }
-                        hits += 1;
-                        pos = at + nlen;
-                    }
-                } else {
-                    if !ascii {
-                        if b.text.is_ascii() {
-                            continue;
-                        }
-                        if let Some(p) = probe
-                            && find_byte2(hay, p, p.to_ascii_uppercase()).is_none()
-                        {
-                            continue;
-                        }
-                    }
-                    let lower = b.text.to_lowercase();
-                    for (offset, _) in lower.match_indices(&needle).take(3) {
-                        if push_hit(offset) {
-                            break 'chapters;
-                        }
+        for (chapter, c) in self.book.chapters.iter().enumerate() {
+            for (block, b) in c.blocks.iter().enumerate().filter(|(_, b)| b.kind != Kind::Image) {
+                for (at, _) in fold(&b.text).match_indices(&needle).take(IN_A_BLOCK) {
+                    let words = unfold(&b.text, at..at + needle.len());
+                    let place = Place { chapter, block, offset: words.start };
+                    let (snippet, marks) = clip_to(&b.text, &[words], 40, 110);
+                    self.found.push(Found { place, label: self.label_at(place), snippet, marks });
+                    if self.found.len() == IN_ALL {
+                        return;
                     }
                 }
             }
         }
-        self.found = found;
     }
 
     pub fn pause(&mut self) {
@@ -1070,6 +1014,26 @@ fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), ha
     };
     let (page, tallest) = if look.pages() { (Some(spread.height), spread.height) } else { (None, (window.1 - BAR_HEIGHT - 2.0 * look.line()).max(200.0)) };
     Type { family, size: look.size, line: look.line(), column: spread.column, justify: look.justify, page, tallest }
+}
+
+/// The part of a text that has this range in its folded form.
+fn unfold(text: &str, folded: Range<usize>) -> Range<usize> {
+    let mut form = String::with_capacity(folded.end);
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        let before = form.len();
+        fold_char(c, &mut form);
+        if form.len() == before {
+            continue;
+        }
+        if before >= folded.end {
+            return start..at;
+        }
+        if before <= folded.start {
+            start = at;
+        }
+    }
+    start..text.len()
 }
 
 /// The start of the word around an offset, for a page that starts with the second half of a hyphenated word.
@@ -1242,6 +1206,40 @@ mod tests {
     fn prose(chapters: &[&[&str]]) -> Book {
         let block = |text: &&str| crate::book::html::Block { kind: Kind::Para, text: (*text).into(), paragraph: true, ..Default::default() };
         Book { chapters: chapters.iter().map(|blocks| crate::book::Chapter { title: String::new(), blocks: blocks.iter().map(block).collect() }).collect(), ..Book::default() }
+    }
+
+    #[test]
+    fn a_search_finds_what_the_page_shows() {
+        let long = format!("{}he had little or no money\u{a0}in his purse{}", "Some years ago\u{a0}".repeat(12), " and nothing to do on shore".repeat(12));
+        let mut book = prose(&[&["Don’t, said Brontë.", "one line\ntwo lines", "I am 7 years old", "Map of the whale grounds", &long]]);
+        book.chapters[0].blocks[3].kind = Kind::Image;
+        assert_eq!(book.words(), 3 + 4 + 5 + crate::book::count_words(&long));
+        let (dir, _, mut r) = open("search", book, None);
+        let mut found = |words: &str| -> Vec<(usize, String)> {
+            r.find = TextEdit::new(words);
+            r.search();
+            r.found.iter().map(|hit| (hit.place.block, hit.marks.iter().map(|m| &hit.snippet[m.clone()]).collect())).collect()
+        };
+        let one = |block: usize, mark: &str| vec![(block, mark.to_string())];
+        for (words, hits) in [
+            ("don't", one(0, "Don’t")),
+            ("DON’T", one(0, "Don’t")),
+            ("bronte", one(0, "Brontë")),
+            ("bronte\u{308}.", one(0, "Brontë.")),
+            ("line two", one(1, "line two")),
+            ("7", one(2, "7")),
+            ("whale", vec![]),
+            ("", vec![]),
+            (" \u{301} ", vec![]),
+            ("money in", one(4, "money\u{a0}in")),
+        ] {
+            assert_eq!(found(words), hits, "{words:?}");
+        }
+        let snippet = &r.found[0].snippet;
+        let inner = snippet.strip_prefix('…').and_then(|s| s.strip_suffix('…')).unwrap();
+        let at = long.find(inner).unwrap();
+        assert!(long[..at].ends_with(char::is_whitespace) && long[at + inner.len()..].starts_with(char::is_whitespace), "{snippet}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
