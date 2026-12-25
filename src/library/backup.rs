@@ -850,10 +850,10 @@ mod tests {
         let column = lib.db.add_column("Source").unwrap();
         lib.db.set_cell(id, column, "Gutenberg").unwrap();
 
-        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
-        fs::write(first.join(".gitignore"), format!("{DB_NAME}\n")).unwrap();
+        fs::write(first.join(".gitignore"), format!("{DB_NAME}*\n")).unwrap();
         assert_eq!(last(&first), None);
         save(&lib, 40).unwrap();
         assert_eq!(last(&first), Some(40));
