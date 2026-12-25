@@ -27,11 +27,20 @@ impl Library {
         Ok(Library { root: root.to_path_buf(), db })
     }
 
+    /// Opens a library that was open before. A folder that the user moved does not come back as an empty library.
+    pub fn reopen(root: &Path) -> Result<Library, String> {
+        is_there(root)?;
+        Library::open(root)
+    }
+
+    pub fn is_there(&self) -> Result<(), String> {
+        is_there(&self.root)
+    }
+
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
         let format = book::format_of(source).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
         let parsed = book::open(source)?;
-        let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
-        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let folder = self.folder(shelf)?;
         let target = free_path(&folder, &file_stem(&parsed.meta), format);
         fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"))?;
         self.record(&target, format, &parsed, now).inspect_err(|_| drop(fs::remove_file(&target)))
@@ -65,17 +74,23 @@ impl Library {
         shelves.into_iter().map(|(_, name)| name).collect()
     }
 
-    pub fn add_shelf(&self, name: &str) -> io::Result<()> {
-        fs::create_dir_all(self.root.join(clean(name)))
+    pub fn add_shelf(&self, name: &str) -> Result<(), String> {
+        self.folder(&clean(name)).map(drop)
+    }
+
+    fn folder(&self, shelf: &str) -> Result<PathBuf, String> {
+        self.is_there()?;
+        let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
+        fs::create_dir_all(&folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+        Ok(folder)
     }
 
     pub fn shelve(&self, book: &BookRow, shelf: &str) -> Result<(), String> {
         let from = self.path_of(book);
-        let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
+        let folder = self.folder(shelf)?;
         if from.parent() == Some(folder.as_path()) {
             return Ok(());
         }
-        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let stem = from.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let to = free_path(&folder, &stem, &book.format);
         fs::rename(&from, &to).map_err(|e| format!("Could not move {}: {e}", book.title))?;
@@ -83,6 +98,7 @@ impl Library {
     }
 
     pub fn remove(&self, book: &BookRow) -> Result<(), String> {
+        self.is_there()?;
         let file = self.path_of(book);
         if file.exists() {
             trash::delete(&file).map_err(|e| format!("Could not move {} to the Trash: {e}", book.title))?;
@@ -235,6 +251,13 @@ impl Library {
         }
         out
     }
+}
+
+fn is_there(root: &Path) -> Result<(), String> {
+    if root.join(DB_NAME).exists() {
+        return Ok(());
+    }
+    Err(format!("Ribbon cannot find the library at {}. Put the folder back, or quit Ribbon and open it again to choose where the folder is now.", root.display()))
 }
 
 fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Option<U> + Sync) -> Vec<U> {

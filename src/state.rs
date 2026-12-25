@@ -482,7 +482,7 @@ impl App {
                     continue;
                 }
                 tell(Backup::Saving);
-                let saved = Library::open(&root).and_then(|lib| match create.take() {
+                let saved = Library::reopen(&root).and_then(|lib| match create.take() {
                     Some(name) => backup::start(&lib, &name, now()),
                     None => backup::save(&lib, now()),
                 });
@@ -1434,6 +1434,24 @@ mod tests {
         app.lib.as_ref().unwrap().db.set_meta(id, &whales("Whales")).unwrap();
         app.refresh();
         assert!(app.nav == Nav::All);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_library_folder_that_moved_does_not_come_back_empty() {
+        let home = scratch("moved");
+        let (root, new) = (home.join("Ribbon"), home.join("Books"));
+        let mut app = App::blank(home.clone());
+        app.open_library(&root);
+        std::fs::rename(&root, &new).unwrap();
+        app.keep_backup(None);
+        let why = loop {
+            match app.backup() {
+                Backup::Failed(why) => break why,
+                _ => std::thread::yield_now(),
+            }
+        };
+        assert!(!root.exists(), "{why}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -185,7 +185,7 @@ pub fn confirm_name(s: &mut App) {
     }
     let Some(lib) = &s.lib else { return };
     let result = match &naming {
-        Naming::Shelf(_) => lib.add_shelf(&name).map_err(|e| e.to_string()),
+        Naming::Shelf(_) => lib.add_shelf(&name),
         Naming::Search => lib.db.save_search(&name, s.search.text.trim()).map_err(|e| e.to_string()),
         Naming::Column => lib.db.add_column(&name).map(drop).map_err(|e| e.to_string()),
         Naming::Backup | Naming::Restore { .. } => Ok(()),
