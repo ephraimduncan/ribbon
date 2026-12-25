@@ -115,7 +115,7 @@ pub fn pane(r: &Reader, p: &Palette) -> El {
     if r.look.pages() { el().h_full().pt(BAR_HEIGHT).child(pane) } else { pane }
 }
 
-fn icon_button(key: &'static str, label: &'static str, icon: El, p: &Palette) -> El {
+pub fn icon_button(key: &'static str, label: &'static str, icon: El, p: &Palette) -> El {
     ui::pressable(row().key(key).role("button").label(label).size(28.0, 28.0).center().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(icon))
 }
 

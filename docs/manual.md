@@ -95,6 +95,8 @@ Select text in the Bible to get a menu with the six colours, the three strokes, 
 
 Ribbon counts the time from one move through a book to the next, and the words that you pass in that time. A pause of more than five minutes is not counted. **Statistics** in the sidebar shows the totals, the last 30 days and each book. **Statistics…** in the menu of a book shows that book only.
 
+**Year** at the top of the page shows one year: the totals, the time of each week, the books that you finished and the other books that you read. The two arrows go to the other years. Ribbon uses the words that you read to find the day on which you finished a book. A later look into the book does not change that day. A book that you set to **Finished** but did not read in Ribbon does not show here.
+
 ## Backup
 
 **Back up to GitHub…** at the foot of the sidebar makes a private repository on your GitHub account. It uses the `gh` tool, which must be installed and signed in. The repository holds the book files, the covers and `library.json`: the metadata, the highlights, the notes, the bookmarks, the reading positions and the statistics. After that, Ribbon commits and pushes the library one time each day. A press on **Backup** in the sidebar does it immediately. A book file larger than 95 MB stays out of the backup, because GitHub refuses it.
