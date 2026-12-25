@@ -76,8 +76,9 @@ type Binaries = FastMap<String, (u64, usize)>;
 /// The text of a file up to its first picture, and where the base64 of each picture is in the file.
 fn split(bytes: &[u8]) -> (Cow<'_, str>, Binaries) {
     if let Some((encoding, mark)) = encoding_rs::Encoding::for_bom(bytes).filter(|(encoding, _)| *encoding != encoding_rs::UTF_8) {
-        let text = encoding.decode_without_bom_handling(&bytes[mark..]).0;
-        let mut binaries = binary_offsets(text.as_bytes(), encoding_rs::UTF_8, 0);
+        let mut text = encoding.decode_without_bom_handling(&bytes[mark..]).0.into_owned();
+        let binaries_at = html::find_ascii_ci(text.as_bytes(), b"<binary").unwrap_or(text.len());
+        let mut binaries = binary_offsets(text.as_bytes(), encoding_rs::UTF_8, binaries_at);
         let mut found: Vec<_> = binaries.values_mut().collect();
         found.sort_unstable();
         let (mut past, mut at) = (0, mark as u64);
@@ -86,7 +87,8 @@ fn split(bytes: &[u8]) -> (Cow<'_, str>, Binaries) {
             past = *start as usize;
             (*start, *len) = (at, 2 * *len);
         }
-        return (text, binaries);
+        text.truncate(binaries_at);
+        return (Cow::Owned(text), binaries);
     }
     let binaries_at = html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len());
     let (text, encoding) = decode(&bytes[..binaries_at]);
@@ -228,11 +230,13 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
     (meta, covers)
 }
 
+/// The first body in parts that each end with a top-level section. Text outside the sections goes with the next one,
+/// and a section that does not close goes to the end of the body.
 fn sections(source: &str) -> Vec<&str> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
-    let (mut body, mut depth, mut start, mut pos) = (None, 0usize, 0usize, 0usize);
+    let (mut start, mut end, mut depth, mut pos) = (None, len, 0usize, 0usize);
     while pos < len {
         let Some(rel) = html::find_byte(&bytes[pos..], b'<') else { break };
         let tag_at = pos + rel;
@@ -255,12 +259,10 @@ fn sections(source: &str) -> Vec<&str> {
             && rest[name_off..name_off + 4].eq_ignore_ascii_case(b"body")
             && is_tag_delim(rest.get(name_off + 4).copied())
         {
-            if !close && body.is_none() {
-                body = Some(tag_at);
-            } else if close {
-                if out.is_empty() {
-                    out.extend(body.map(|from| &source[from..tag_at]));
-                }
+            if !close {
+                start.get_or_insert(tag_at);
+            } else if start.is_some() {
+                end = tag_at;
                 break;
             }
             pos = tag_at + html::tag_end(rest);
@@ -269,26 +271,23 @@ fn sections(source: &str) -> Vec<&str> {
             && rest[name_off..name_off + 7].eq_ignore_ascii_case(b"section")
             && is_tag_delim(rest.get(name_off + 7).copied())
         {
-            let end = html::tag_end(rest);
-            if !close && body.is_some() {
-                let inner = &source[tag_at + 1..tag_at + end].trim_end_matches('>');
+            pos = tag_at + html::tag_end(rest);
+            if !close && start.is_some() {
+                let inner = &source[tag_at + 1..pos].trim_end_matches('>');
                 if !inner.trim_end().ends_with('/') {
-                    if depth == 0 {
-                        start = tag_at;
-                    }
                     depth += 1;
                 }
             } else if close && depth > 0 {
                 depth -= 1;
                 if depth == 0 {
-                    out.push(&source[start..tag_at]);
+                    out.extend(start.replace(pos).map(|from| &source[from..tag_at]));
                 }
             }
-            pos = tag_at + end;
         } else {
             pos = tag_at + 1;
         }
     }
+    out.extend(start.map(|from| &source[from..end]));
     out
 }
 
@@ -461,5 +460,34 @@ mod tests {
         let text = |annotation: &str| about(&format!("<annotation>{annotation}</annotation>")).description;
         assert_eq!(text("<p><strong>W</strong>hen (<emphasis>Nellie</emphasis>) sails up the <emphasis>Congo</emphasis>, <strong>by</strong> <emphasis>boat</emphasis>.</p>"), "When (Nellie) sails up the Congo, by boat.");
         assert_eq!(text("<p>One.</p><p>Two.</p><subtitle>Three</subtitle><poem><stanza><v>Four</v><v>Five</v></stanza><text-author>Six</text-author></poem>Seven<empty-line/>Eight"), "One. Two. Three Four Five Six Seven Eight");
+    }
+
+    fn texts(xml: &[u8]) -> Vec<String> {
+        read(xml).unwrap().chapters.iter().map(|chapter| chapter.blocks.iter().map(|block| block.text.as_str()).collect::<Vec<_>>().join("/")).collect()
+    }
+
+    #[test]
+    fn text_outside_the_sections_goes_with_the_next_one() {
+        let body = "<title><p>Book</p></title><epigraph><p>Said once.</p></epigraph><section><p>One.</p></section> <p>Between.</p><section><p>Two.</p></section>";
+        assert_eq!(texts(format!("<FictionBook><body>{body}\n</body></FictionBook>").as_bytes()), ["Book/Said once./One.", "Between./Two."]);
+        assert_eq!(texts(format!("<FictionBook><body>{body}<p>After.</p></body></FictionBook>").as_bytes()), ["Book/Said once./One.", "Between./Two.", "After."]);
+    }
+
+    #[test]
+    fn a_section_that_does_not_close_keeps_its_text() {
+        let notes = "<body name=\"notes\"><section><p>A note.</p></section></body>";
+        let open = "<FictionBook><body><section><p>One.</p></section><section><p>Two.</p><section><p>Three.</p></section><section><p>Four.</p></section>";
+        assert_eq!(texts(format!("{open}</body>{notes}</FictionBook>").as_bytes()), ["One.", "Two./Three./Four."]);
+        assert_eq!(texts(open.as_bytes()), ["One.", "Two./Three./Four."]);
+        assert_eq!(texts(b"<FictionBook><body><section><section><p>One.</p></section><section><p>Two is c"), ["One./Two is c"]);
+        assert_eq!(texts(b"<FictionBook><body><section><p>One.</p><p>Two.</p></sect"), ["One./Two."]);
+    }
+
+    #[test]
+    fn the_pictures_are_not_text_in_a_utf_16_file_with_an_open_body() {
+        let xml = "\u{feff}<FictionBook><body><section><p>One.</p><binary id=\"a\">aGVsbG8=</binary>";
+        let bytes: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(texts(&bytes), ["One."]);
+        assert_eq!(picture(&bytes, &split(&bytes).1, "a").as_deref(), Some(b"hello".as_slice()));
     }
 }
