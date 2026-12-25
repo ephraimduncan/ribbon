@@ -198,7 +198,13 @@ fn local(name: &str) -> &str {
 }
 
 fn is_note(blocks: &[Block]) -> bool {
-    let marked = |block: &Block| block.links.first().is_some_and(|link| link.range.start == 0 && link.range.len() <= 4);
+    let marked = |block: &Block| {
+        block.links.first().filter(|link| link.range.start == 0).is_some_and(|link| {
+            let mark = &block.text[link.range.clone()];
+            let number = mark.trim_matches(['[', ']', '(', ')']);
+            mark.len() <= 4 || (number.chars().count() <= 4 && !number.contains(char::is_alphabetic))
+        })
+    };
     blocks.len() <= 4 && blocks.first().is_some_and(marked) && blocks.iter().all(|block| matches!(block.kind, Kind::Para | Kind::Quote))
 }
 
@@ -666,5 +672,16 @@ mod tests {
         let to: Vec<_> = book.chapters[0].blocks[0].links.iter().map(|link| link.to).collect();
         assert_eq!(to, [Some((1, 0)), Some((1, 2))]);
         assert_eq!(book.chapters[1].blocks[2].links[0].to, Some((0, 0)));
+    }
+
+    #[test]
+    fn a_note_starts_with_a_linked_number_and_not_a_word() {
+        let starts_note = |mark: &str| is_note(&html::blocks(&format!("<p><a href='#a'>{mark}</a> Text.</p>")).blocks);
+        for mark in ["9", "<sup>9</sup>", "<sup>10</sup>", "<sup>1048</sup>", "[100]", "(100)", "†", "***"] {
+            assert!(starts_note(mark), "{mark}");
+        }
+        for word in ["Notes", "[Back]", "第一章", "12345"] {
+            assert!(!starts_note(word), "{word}");
+        }
     }
 }
