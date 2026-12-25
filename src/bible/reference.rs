@@ -80,7 +80,7 @@ fn passages(text: &str, book: usize, named: &Book) -> Option<Vec<(usize, Passage
         found.extend(passages.into_iter().map(|passage| (end, passage)));
         next = scan.attempt(|scan| {
             scan.spaces();
-            scan.eat(&[";", ","]).then_some(())?;
+            scan.eat(&[";", ",", ".;", ".,"]).then_some(())?;
             scan.spaces();
             let (chapter, verse) = scan.chapter_and_verse(book, style)?;
             Some((chapter, Some(verse)))
@@ -110,7 +110,7 @@ impl Scan<'_> {
             }
             next = self.attempt(|scan| {
                 scan.spaces();
-                scan.eat(&[","]).then_some(())?;
+                scan.eat(&[",", ".,"]).then_some(())?;
                 scan.spaces();
                 scan.verse_alone(book, to)
             });
@@ -120,11 +120,18 @@ impl Scan<'_> {
 
     fn range_end(&mut self, book: usize, chapter: u16, verse: u16, style: Style) -> Option<(u16, u16)> {
         self.attempt(|scan| {
-            scan.spaces();
+            let spaced = scan.spaces();
             scan.eat(&["-", "–", "—", "\u{2010}", "\u{2011}"]).then_some(())?;
             scan.spaces();
-            let end = scan.attempt(|scan| scan.chapter_and_verse(book, style)).or_else(|| Some((chapter, scan.verse_alone(book, chapter)?)));
-            end.filter(|&end| end >= (chapter, verse))
+            if let Some(end) = scan.attempt(|scan| scan.chapter_and_verse(book, style)) {
+                return (end >= (chapter, verse)).then_some(end);
+            }
+            let mut last = scan.verse_alone(book, chapter)?;
+            // "26-7" is short for "26-27".
+            if last < verse && !spaced {
+                last += verse - verse % if last < 10 { 10 } else { 100 };
+            }
+            (last >= verse && has_verse(book, chapter, last)).then_some((chapter, last))
         })
     }
 
@@ -176,7 +183,7 @@ impl Scan<'_> {
             return None;
         }
         let verse = self.verse(book, chapter)?;
-        let thousands = BOOKS[book].chapters < 100 && self.0.strip_prefix(',').is_some_and(|rest| rest.len() >= 3 && rest.bytes().take(3).all(|b| b.is_ascii_digit()));
+        let thousands = self.0.strip_prefix(',').and_then(|rest| rest.get(..3)?.parse().ok()).is_some_and(|more| !has_verse(book, chapter, more));
         (!thousands && !Scan(self.0).mark(Style::Dot)).then_some(verse)
     }
 
@@ -323,6 +330,8 @@ mod tests {
             ("John 3:16b-18", "John 3:16–18"),
             ("John 3:16a, 17", "John 3:16–17"),
             ("John 3:16-3:18", "John 3:16–18"),
+            ("Genesis 1:26-7", "Genesis 1:26–27"),
+            ("Psalm 119:105-12", "Psalm 119:105–112"),
         ] {
             assert_eq!(whole(text).map(|passage| passage.label()).as_deref(), Some(label), "{text}");
         }
@@ -336,6 +345,7 @@ mod tests {
             ("Jn 3.16, 17; 4.2", &["John 3:16–17", "John 4:2"]),
             ("Num. 21; 32:33", &["Numbers 21", "Numbers 32:33"]),
             ("Matt. 5:3ff; 6:9; Luke 11:2", &["Matthew 5:3", "Matthew 6:9", "Luke 11:2"]),
+            ("Matt. 5:3f., 9; 6:9ff.; 7:7", &["Matthew 5:3, 9", "Matthew 6:9", "Matthew 7:7"]),
             ("Rom. 3:23; 1 Cor. 13:4", &["Romans 3:23", "1 Corinthians 13:4"]),
             ("Genesis 1:1-2:3", &["Genesis 1:1–31", "Genesis 2:1–3"]),
             ("Isaiah 52:13–53:12", &["Isaiah 52:13–15", "Isaiah 53:1–12"]),
@@ -379,6 +389,8 @@ mod tests {
             ("Acts 1:15 — 120 people were there", &["Acts 1:15"]),
             ("John 3:16, 1.5 billion people", &["John 3:16"]),
             ("Psalm 119:9,105", &["Psalm 119:9, 105"]),
+            ("Psalm 90:4, 1,000 years", &["Psalm 90:4"]),
+            ("Genesis 1:26 – 7 days", &["Genesis 1:26"]),
             ("Psalm 51:21", &["Psalm 51:21"]),
         ] {
             assert_eq!(each(text), labels, "{text}");
