@@ -256,15 +256,17 @@ pub struct Tokens<'a> {
     src: &'a str,
     at: usize,
     fb2: bool,
+    /// What stands before the name of each tag of an XHTML page, such as `h:`.
+    prefix: &'a str,
 }
 
 pub fn tokens(src: &str) -> Tokens<'_> {
-    Tokens { src, at: 0, fb2: false }
+    Tokens { src, at: 0, fb2: false, prefix: "" }
 }
 
 /// In a FictionBook, `style` is an inline element around words of the book, not a style sheet.
 pub fn fb2_tokens(src: &str) -> Tokens<'_> {
-    Tokens { src, at: 0, fb2: true }
+    Tokens { src, at: 0, fb2: true, prefix: "" }
 }
 
 #[inline]
@@ -385,6 +387,10 @@ impl<'a> Iterator for Tokens<'a> {
                 name_end += 1;
             }
             let raw_name = &inner[..name_end];
+            if let Some(prefix) = raw_name.strip_suffix("html").filter(|prefix| prefix.ends_with(':')) {
+                self.prefix = prefix;
+            }
+            let raw_name = raw_name.strip_prefix(self.prefix).unwrap_or(raw_name);
             let name = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Owned(raw_name.to_ascii_lowercase())
             } else {
@@ -393,18 +399,12 @@ impl<'a> Iterator for Tokens<'a> {
             let attrs = &inner[name_end..];
             let empty = attrs.trim_end().ends_with('/');
             let mut body = "";
-            if !close && !empty {
-                let close_needle: Option<&[u8]> = match name.as_ref() {
-                    "script" => Some(b"</script"),
-                    "style" if !self.fb2 => Some(b"</style"),
-                    _ => None,
-                };
-                if let Some(needle) = close_needle {
-                    let tail = src_bytes.get(self.at..).unwrap_or(&[]);
-                    let skip = find_ascii_ci(tail, needle).unwrap_or(tail.len());
-                    body = &self.src[self.at..self.at + skip];
-                    self.at += skip;
-                }
+            if !close && !empty && (name == "script" || (name == "style" && !self.fb2)) {
+                let needle = format!("</{}{name}", self.prefix).to_ascii_lowercase();
+                let tail = src_bytes.get(self.at..).unwrap_or(&[]);
+                let skip = find_ascii_ci(tail, needle.as_bytes()).unwrap_or(tail.len());
+                body = &self.src[self.at..self.at + skip];
+                self.at += skip;
             }
             return Some(Token::Tag(Tag { name, close, empty, at, attrs, body }));
         }
@@ -2244,6 +2244,15 @@ mod tests {
             let p = read_with_embedded(&format!("<style>{css}</style><div class=\"c\"><p>One</p></div><p>Two</p>"), &Styles::default());
             assert_eq!((p.blocks[0].align, p.blocks[1].align), (Align::Center, Align::Start), "{css}");
         }
+    }
+
+    #[test]
+    fn a_page_can_put_a_prefix_before_its_tags() {
+        let page = r#"<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:head><h:title>Name</h:title><h:style>p.c { text-align: center }</h:style></h:head><h:body><h:h1>One</h:h1><h:p class="c">Two <h:i>three</h:i></h:p></h:body></h:html>"#;
+        let p = read_with_embedded(page, &Styles::default());
+        let seen: Vec<_> = p.blocks.iter().map(|b| (b.kind, b.text.as_str(), b.align, b.marks.len())).collect();
+        assert_eq!(seen, [(Kind::Heading(1), "One", Align::Start, 0), (Kind::Para, "Two three", Align::Center, 1)]);
+        assert_eq!(p.title.as_deref(), Some("Name"));
     }
 
     #[test]
