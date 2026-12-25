@@ -15,7 +15,7 @@ const EPUB: &str = "application/epub+zip";
 pub struct Book {
     pub title: String,
     pub author: String,
-    pub epub: String,
+    pub page: String,
 }
 
 pub enum Results {
@@ -80,15 +80,15 @@ impl Find {
     }
 
     fn fetch(&mut self, book: &Book) {
-        let key = book.epub.clone();
+        let key = book.page.clone();
         if !self.getting.insert(key.clone()) {
             return;
         }
-        let (url, send, waker) = (book.epub.clone(), self.send.clone(), self.waker.clone());
+        let (page, send, waker) = (book.page.clone(), self.send.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let _ = send.send(Answer::Fetched {
                 key,
-                result: fetch_bytes(&url),
+                result: fetch_epub(&page),
             });
             if let Some(wake) = waker {
                 wake();
@@ -185,12 +185,12 @@ pub fn ask(s: &mut App) {
     find.ask(query);
 }
 
-pub fn download(s: &mut App, epub: &str) {
+pub fn download(s: &mut App, page: &str) {
     let Some(find) = &mut s.find else { return };
     let Results::Found(found) = &find.results else {
         return;
     };
-    let Some(book) = found.iter().find(|b| b.epub == epub).cloned() else {
+    let Some(book) = found.iter().find(|b| b.page == page).cloned() else {
         return;
     };
     find.fetch(&book);
@@ -265,10 +265,10 @@ fn words(said: &str, p: &Palette) -> El {
 }
 
 fn result(find: &Find, book: &Book, p: &Palette) -> El {
-    let key = book.epub.clone();
-    let (label, done) = if find.added.contains(&book.epub) {
+    let key = book.page.clone();
+    let (label, done) = if find.added.contains(&book.page) {
         ("Added", true)
-    } else if find.getting.contains(&book.epub) {
+    } else if find.getting.contains(&book.page) {
         ("Downloading…", true)
     } else {
         ("Download", false)
@@ -307,7 +307,7 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
     .on_press(move |s: &mut App| download(s, &key));
     let button = if done { button.inert() } else { button };
     row()
-        .key(format!("found-{}", book.epub))
+        .key(format!("found-{}", book.page))
         .gap(16.0)
         .center_y()
         .w_full()
@@ -317,40 +317,34 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
         .child(button)
 }
 
-fn search(query: &str) -> Result<Vec<Book>, String> {
+fn get(url: &str, seconds: u64) -> Result<ureq::Body, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .timeout_global(Some(std::time::Duration::from_secs(seconds)))
         .build()
         .into();
-    let url = format!(
-        "{SITE}/ebooks/search.opds/?query={}",
-        crate::fetch::query(query)
-    );
-    let mut answer = agent
-        .get(&url)
-        .header("User-Agent", AGENT)
-        .call()
-        .map_err(|e| e.to_string())?;
-    let page = answer
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    Ok(books(&page))
-}
-
-fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .into();
-    let mut answer = agent
+    let answer = agent
         .get(url)
         .header("User-Agent", AGENT)
         .call()
         .map_err(|e| e.to_string())?;
-    answer.body_mut().read_to_vec().map_err(|e| e.to_string())
+    Ok(answer.into_body())
 }
 
+fn feed(url: &str) -> Result<String, String> {
+    get(url, 20)?.read_to_string().map_err(|e| e.to_string())
+}
+
+fn search(query: &str) -> Result<Vec<Book>, String> {
+    let query = crate::fetch::query(query);
+    feed(&format!("{SITE}/ebooks/search.opds/?query={query}")).map(|page| books(&page))
+}
+
+fn fetch_epub(page: &str) -> Result<Vec<u8>, String> {
+    let url = epub(&feed(page)?).ok_or(format!("{SOURCE} has no EPUB of this book. Try another one."))?;
+    get(&url, 60)?.read_to_vec().map_err(|e| e.to_string())
+}
+
+/// The search feed names the page of each book, and only that page has the links to the files.
 fn books(page: &str) -> Vec<Book> {
     let mut out = Vec::new();
     let mut current: Option<Book> = None;
@@ -361,26 +355,19 @@ fn books(page: &str) -> Vec<Book> {
                 ("entry", false) => current = Some(Book::default()),
                 ("entry", true) => {
                     if let Some(book) = current.take()
-                        && !book.epub.is_empty()
+                        && !book.page.is_empty()
                     {
                         out.push(book);
                     }
                 }
-                ("title", false) if current.is_some() => field = Some("title"),
-                ("name", false) if current.is_some() => field = Some("author"),
-                ("title" | "name", true) => field = None,
-                ("link", false) => {
-                    let acquisition = tag
-                        .attr("rel")
-                        .is_some_and(|rel| rel.contains("opds-spec.org/acquisition"));
-                    let epub = tag.attr("type").as_deref() == Some(EPUB);
-                    if acquisition
-                        && epub
-                        && let Some(book) = &mut current
-                        && book.epub.is_empty()
-                        && let Some(href) = tag.attr("href")
+                ("title", false) if !tag.empty => field = Some("title"),
+                ("content", false) if !tag.empty => field = Some("author"),
+                ("title" | "content", true) => field = None,
+                ("link", false) if tag.attr("rel").as_deref() == Some("subsection") => {
+                    if let Some(book) = &mut current
+                        && let Some(href) = tag.attr("href").filter(|href| is_book(href))
                     {
-                        book.epub = resolve(&href);
+                        book.page = resolve(&href);
                     }
                 }
                 _ => {}
@@ -403,6 +390,34 @@ fn books(page: &str) -> Vec<Book> {
     out
 }
 
+/// "/ebooks/2701.opds" is a book. "/ebooks/search.opds/?sort_order=title" is another way to list the answer.
+fn is_book(href: &str) -> bool {
+    href.rsplit_once("/ebooks/")
+        .and_then(|(_, name)| name.strip_suffix(".opds"))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn epub(page: &str) -> Option<String> {
+    let links: Vec<String> = html::tokens(page)
+        .filter_map(|token| match token {
+            Token::Tag(tag) if tag.name == "link" => Some(tag),
+            _ => None,
+        })
+        .filter(|tag| tag.attr("type").as_deref() == Some(EPUB))
+        .filter(|tag| {
+            tag.attr("rel")
+                .is_some_and(|rel| rel.contains("opds-spec.org/acquisition"))
+        })
+        .filter_map(|tag| tag.attr("href"))
+        .collect();
+    let best = links
+        .iter()
+        .find(|link| link.contains(".epub3"))
+        .or(links.iter().find(|link| !link.contains("noimages")))
+        .or(links.first())?;
+    Some(resolve(best))
+}
+
 fn resolve(href: &str) -> String {
     match href.strip_prefix('/') {
         Some(rest) => format!("{SITE}/{rest}"),
@@ -415,44 +430,68 @@ fn resolve(href: &str) -> String {
 mod tests {
     use super::*;
 
+    const ANSWER: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
+          <title>Books: moby dick</title>
+          <link rel="self" type="application/atom+xml;profile=opds-catalog" href="/ebooks/search.opds/?query=moby+dick"/>
+          <entry>
+            <title>Sort Alphabetically</title>
+            <link type="application/atom+xml;profile=opds-catalog" rel="subsection" href="/ebooks/search.opds/?query=moby+dick&amp;sort_order=title"/>
+          </entry>
+          <entry>
+            <id>https://www.gutenberg.org/ebooks/2701.opds</id>
+            <title>Moby Dick; Or, The Whale</title>
+            <content type="text">Herman Melville</content>
+            <link type="application/atom+xml;profile=opds-catalog" rel="subsection" href="/ebooks/2701.opds"/>
+            <link type="image/png" rel="http://opds-spec.org/image/thumbnail" href="data:image/png;base64,iVBORw0KGgo="/>
+          </entry>
+          <entry>
+            <title>Moby &amp; me</title>
+            <content type="text"/>
+            <link type="application/atom+xml;profile=opds-catalog" rel="subsection" href="https://www.gutenberg.org/ebooks/2.opds"/>
+          </entry>
+        </feed>"#;
+
     #[test]
-    fn reads_a_gutenberg_opds_page() {
-        let page = r#"<?xml version="1.0" encoding="utf-8"?>
-            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
-              <title>Search</title>
-              <entry>
-                <title type="html">Moby Dick; Or, The Whale</title>
-                <id>https://www.gutenberg.org/ebooks/2701.opds</id>
-                <author><name>Melville, Herman</name></author>
-                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://www.gutenberg.org/ebooks/2701.epub3.images"/>
-                <link rel="http://opds-spec.org/acquisition" type="application/x-mobipocket-ebook" href="https://www.gutenberg.org/ebooks/2701.kindle.images"/>
-                <link rel="http://opds-spec.org/image" type="image/jpeg" href="https://www.gutenberg.org/cache/epub/2701/pg2701.cover.medium.jpg"/>
-              </entry>
-              <entry>
-                <title>No downloadable file</title>
-                <author><name>Nobody</name></author>
-                <link rel="http://opds-spec.org/acquisition" type="application/pdf" href="/ebooks/1.pdf"/>
-              </entry>
-              <entry>
-                <title>Moby &amp; me</title>
-                <author><name>A &amp; B</name></author>
-                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/ebooks/2.epub3.images"/>
-              </entry>
-            </feed>"#;
-        let found = books(page);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].title, "Moby Dick; Or, The Whale");
-        assert_eq!(found[0].author, "Melville, Herman");
+    fn reads_the_books_of_a_search() {
+        let book = |title: &str, author: &str, page: &str| Book {
+            title: title.into(),
+            author: author.into(),
+            page: page.into(),
+        };
         assert_eq!(
-            found[0].epub,
-            "https://www.gutenberg.org/ebooks/2701.epub3.images"
+            books(ANSWER),
+            [
+                book(
+                    "Moby Dick; Or, The Whale",
+                    "Herman Melville",
+                    "https://www.gutenberg.org/ebooks/2701.opds"
+                ),
+                book(
+                    "Moby & me",
+                    "",
+                    "https://www.gutenberg.org/ebooks/2.opds"
+                ),
+            ]
         );
-        assert_eq!(found[1].title, "Moby & me");
-        assert_eq!(found[1].author, "A & B");
-        assert_eq!(
-            found[1].epub,
-            "https://www.gutenberg.org/ebooks/2.epub3.images"
-        );
+    }
+
+    #[test]
+    fn takes_the_epub_with_pictures() {
+        let link = |kind: &str, href: &str| {
+            format!(r#"<link rel="http://opds-spec.org/acquisition" type="{kind}" href="{href}"/>"#)
+        };
+        let page = |links: &[String]| format!("<feed><entry><title>A</title>{}</entry></feed>", links.concat());
+        let plain = link(EPUB, "/ebooks/1.epub.noimages");
+        let old = link(EPUB, "/ebooks/1.epub.images");
+        let new = link(EPUB, "https://www.gutenberg.org/ebooks/1.epub3.images");
+        let kindle = link("application/x-mobipocket-ebook", "/ebooks/1.kf8.images");
+        let best = |links: &[&String]| epub(&page(&links.iter().map(|l| l.to_string()).collect::<Vec<_>>()));
+        let at = |name: &str| Some(format!("https://www.gutenberg.org/ebooks/{name}"));
+        assert_eq!(best(&[&plain, &old, &kindle, &new]), at("1.epub3.images"));
+        assert_eq!(best(&[&plain, &old, &kindle]), at("1.epub.images"));
+        assert_eq!(best(&[&kindle, &plain]), at("1.epub.noimages"));
+        assert_eq!(best(&[&kindle]), None);
     }
 
     #[test]
