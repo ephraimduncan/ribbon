@@ -516,7 +516,7 @@ fn toc_links_at(text: &str, mut toc_at: usize) -> Vec<(String, usize)> {
                     out.push((html::squash(&title), at));
                 }
             }
-            Token::Tag(tag) if matches!(tag.name.as_ref(), "br" | "p" | "div") => {
+            Token::Tag(tag) if tag.name == "br" || html::is_block(&tag.name) => {
                 if let Some((_, title)) = &mut link {
                     title.push(' ');
                 }
