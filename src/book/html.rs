@@ -818,8 +818,13 @@ fn declared(body: &str) -> Style {
             Cow::Borrowed(name)
         };
         match name_cow.as_ref() {
-            "font-style" => style.italic = Some(matches!(value, "italic" | "oblique")),
-            "font-weight" => style.bold = Some(matches!(value, "bold" | "bolder") || value.parse::<f32>().is_ok_and(|w| w >= 600.0)),
+            "font" => {
+                if let Some((italic, bold, size)) = font(value) {
+                    (style.italic, style.bold, style.size) = (Some(italic), Some(bold), size);
+                }
+            }
+            "font-style" => style.italic = Some(slanted(value)),
+            "font-weight" => style.bold = Some(heavy(value)),
             "text-align" => {
                 style.align = match value {
                     "center" => Some(Align::Center),
@@ -880,6 +885,28 @@ fn font_step(value: &str) -> Option<f32> {
     let step: i32 = value.trim().parse().ok()?;
     let step = if value.trim().starts_with(['+', '-']) { 3i32.saturating_add(step) } else { step };
     Some([0.63, 0.82, 1.0, 1.13, 1.5, 2.0, 3.0][(step.clamp(1, 7) - 1) as usize])
+}
+
+fn slanted(value: &str) -> bool {
+    matches!(value, "italic" | "oblique")
+}
+
+fn heavy(value: &str) -> bool {
+    matches!(value, "bold" | "bolder") || value.parse::<f32>().is_ok_and(|w| w >= 600.0)
+}
+
+/// The `font` shorthand: the slant and the weight stand before the size, and both reset if it does not name them.
+fn font(value: &str) -> Option<(bool, bool, Option<Size>)> {
+    let (mut italic, mut bold) = (false, false);
+    for word in value.split_whitespace() {
+        let size = word.split('/').next().unwrap_or_default();
+        if font_size(size).is_some() || length(size).is_some() {
+            return Some((italic, bold, font_size(size)));
+        }
+        italic |= slanted(word);
+        bold |= heavy(word);
+    }
+    None
 }
 
 fn font_size(value: &str) -> Option<Size> {
@@ -1872,6 +1899,20 @@ mod tests {
         for css in ["<![CDATA[ p { text-align: center } ]]>", "<!-- p { text-align: center } -->", "p.x { text-align: right } ]]>\n<!--\n<![CDATA[p { text-align: center }"] {
             assert_eq!(blocks_with("<p>One</p>", &Styles::parse(css), |name| name).blocks[0].align, Align::Center, "{css}");
         }
+    }
+
+    #[test]
+    fn the_font_shorthand_sets_slant_weight_and_size() {
+        let read = |value: &str| {
+            let style = declared(&format!("font-style: italic; font: {value}"));
+            (style.italic, style.bold, style.size)
+        };
+        assert_eq!(read("bold 1.6em/1.2 serif"), (Some(false), Some(true), Some(Size::Times(1.6))));
+        assert_eq!(read("oblique small-caps 700 12pt / 1.2 \"Bold Face\", serif"), (Some(true), Some(true), Some(Size::Fixed(1.0))));
+        assert_eq!(read("400 medium serif"), (Some(false), Some(false), Some(Size::Fixed(1.0))));
+        assert_eq!(read("italic 8em serif"), (Some(true), Some(false), None));
+        assert_eq!(read("inherit"), (Some(true), None, None));
+        assert_eq!(read("caption"), (Some(true), None, None));
     }
 
     #[test]
