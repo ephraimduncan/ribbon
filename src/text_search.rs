@@ -82,6 +82,16 @@ impl TextSearch {
         self.index.as_ref().and_then(|index| index.quoted(passage.book, passage.chapter).ok()).unwrap_or_default()
     }
 
+    /// Each place in one book that the search of the library finds, in the order of the book.
+    fn places_in(&self, book: BookId, words: &str) -> rusqlite::Result<Vec<reader::Found>> {
+        let Some(index) = &self.index else { return Ok(Vec::new()) };
+        let hits = match reference::whole(words) {
+            Some(passage) => index.citing(&passage)?.into_iter().map(|cite| cite.hit).filter(|hit| hit.book == book).collect(),
+            None => index.hits_in(book, words)?,
+        };
+        Ok(hits.into_iter().map(|h| reader::Found { place: h.place, label: h.head, snippet: h.text, marks: h.marks }).collect())
+    }
+
     fn ask(&mut self) {
         self.asks += 1;
         let _ = self.send.send((self.asks, self.asked.clone()));
@@ -167,9 +177,10 @@ pub fn open_book(s: &mut App, book: BookId) {
 pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     let Some(t) = &s.text else { return };
     let words = t.asked.clone();
-    let (places, passage): (Vec<Hit>, Option<Passage>) = match &t.found {
-        Some(Found::Quotes(passage, books)) => (books.iter().filter(|b| b.book == hit.book).flat_map(|b| b.cites.iter().map(|c| c.hit.clone())).collect(), Some(passage.clone())),
-        _ => (t.index.as_ref().and_then(|index| index.hits_in(hit.book, &words).ok()).unwrap_or_default(), None),
+    let places = t.places_in(hit.book, &words).unwrap_or_default();
+    let passage = match &t.found {
+        Some(Found::Quotes(passage, _)) => Some(passage.clone()),
+        _ => None,
     };
     // A quotation that stands in the block before its reference opens at that block, so that the quotation shows first.
     let at = match &passage {
@@ -178,13 +189,31 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     };
     actions::open_at(s, hit.book, at);
     let Some(r) = &mut s.reader else { return };
-    r.find = TextEdit::new(words);
-    r.found = places.into_iter().map(|h| reader::Found { place: h.place, label: h.head, snippet: h.text, marks: h.marks }).collect();
-    r.sought = Some(Sought { place: hit.place, words: hit.found.clone() });
+    r.find = TextEdit::new(words.clone());
+    r.found = places;
+    r.sought = Some(Sought { asked: words, place: hit.place, words: hit.found.clone() });
     r.show_panel(Some(Panel::Search));
     r.jump = Some(at);
     if let Some(passage) = passage {
         crate::bible::view::show(s, passage, tx);
+    }
+}
+
+/// Searches the open book for the words in its search panel. The words of a library search, and words that the book
+/// does not have in that form, get the answer of the library search.
+pub fn find_in_book(s: &mut App) {
+    let Some(r) = &mut s.reader else { return };
+    let from_library = r.sought.as_ref().is_some_and(|sought| sought.asked == r.find.text);
+    if !from_library {
+        r.search();
+    }
+    if (from_library || r.found.is_empty())
+        && let Some(t) = &s.text
+    {
+        match t.places_in(r.row.id, &r.find.text) {
+            Ok(places) => r.found = places,
+            Err(e) => s.notice = Some(format!("Ribbon could not search the text of this book: {e}. Try again.")),
+        }
     }
 }
 

@@ -342,4 +342,29 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    #[test]
+    fn return_in_the_search_panel_keeps_the_places_of_the_library_search() {
+        use crate::library::text::{Listed, TextIndex};
+        use crate::text_search::{TextSearch, open_place, poll, set_words};
+        let (dir, mut rt) = reading("places", Layout::Scroll);
+        let file = dir.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let id = open(&mut rt).row.id;
+        index.add(&Listed { id, path: "a.epub".into(), size: 1000 }, &open(&mut rt).book).unwrap();
+        rt.state.text = Some(TextSearch::start(&file, Default::default(), None));
+        set_words(&mut rt.state, "tail whale");
+        poll(&mut rt.state);
+        let hit = index.hits_in(id, "tail whale").unwrap().remove(7);
+        rt.update(|s, tx| open_place(s, &hit, tx));
+        rt.frame(0.2);
+        assert_eq!(open(&mut rt).found.len(), 203);
+        tap(&mut rt, "find");
+        for (words, places) in [("tail whale", 203), ("\"large fish\" -7", 202), ("whale is", 203), ("zebra", 0), ("horiz*", 203), ("tail whale", 203)] {
+            open(&mut rt).find.text = words.into();
+            press(&mut rt, Key::Enter, false);
+            assert_eq!(open(&mut rt).found.len(), places, "{words}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

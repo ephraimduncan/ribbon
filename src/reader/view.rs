@@ -937,11 +937,7 @@ fn found(r: &Reader) -> El {
                             }
                             escape
                         })
-                        .on_submit(|s: &mut App, _| {
-                            if let Some(r) = &mut s.reader {
-                                r.search();
-                            }
-                        });
+                        .on_submit(|s: &mut App, _| crate::text_search::find_in_book(s));
                     let field = row().h(32.0).mx(8.0).pl(34.0).pr(10.0).center_y().radius(RADIUS_CONTROL).box_shadow(theme::inner_edge(p.field_edge())).child(input).child(ui::search_icon(p.label).absolute(10.0, 8.0));
                     let count = match (r.found.len(), r.find.text.trim().is_empty()) {
                         (_, true) => "Press Return to search.".to_string(),

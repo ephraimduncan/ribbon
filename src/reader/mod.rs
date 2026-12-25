@@ -143,6 +143,7 @@ pub struct Found {
 
 /// The words that a search of the library found in the block where the book opened.
 pub struct Sought {
+    pub asked: String,
     pub place: Place,
     pub words: Vec<Range<usize>>,
 }
