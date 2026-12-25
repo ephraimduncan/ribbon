@@ -9,6 +9,7 @@ use rune::{El, Key, KeyEvent, Pixels, ScrollSpec, Waker, col, el, row, text};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 
 pub const APPLE_BOOKS: &str = "Apple Books";
 pub const GOODREADS: &str = "Goodreads";
@@ -17,6 +18,8 @@ pub const LIBGEN: &str = "Library Genesis";
 /// Library Genesis mirrors come and go.
 const LIBGEN_SITE: &str = "https://libgen.li";
 pub const AGENT: &str = concat!("Ribbon/", env!("CARGO_PKG_VERSION"), " (ebook reader)");
+/// Each search asks four sources at once, so more searches at a time would run out of open files.
+const SEARCHES: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Match {
@@ -31,6 +34,8 @@ pub struct Match {
     pub description: String,
     pub cover: Option<Vec<u8>>,
 }
+
+type Answer = (i64, Result<(Vec<Match>, Vec<Option<Pixels>>), String>);
 
 pub enum Search {
     Searching,
@@ -52,7 +57,7 @@ pub struct Job {
 pub struct Fetch {
     pub jobs: Vec<Job>,
     pub at: usize,
-    answers: Receiver<(i64, Result<(Vec<Match>, Vec<Option<Pixels>>), String>)>,
+    answers: Receiver<Answer>,
 }
 
 impl Match {
@@ -141,22 +146,33 @@ impl Job {
 
 impl Fetch {
     pub fn start(books: Vec<BookRow>, waker: Option<Waker>, demo: bool) -> Fetch {
-        let (send, answers) = channel();
-        for book in books.iter().filter(|_| !demo) {
-            let (send, waker, id, title, author) = (send.clone(), waker.clone(), book.id, book.title.clone(), book.author.clone());
-            std::thread::spawn(move || {
+        let answers = search_all(if demo { &[] } else { &books }, waker, search);
+        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, answers }
+    }
+}
+
+fn search_all(books: &[BookRow], waker: Option<Waker>, search: fn(&str, &str) -> Result<Vec<Match>, String>) -> Receiver<Answer> {
+    let (send, answers) = channel();
+    let waiting: Vec<_> = books.iter().map(|book| (book.id, book.title.clone(), book.author.clone())).collect();
+    let waiting = Arc::new(Mutex::new(waiting.into_iter()));
+    for _ in 0..SEARCHES.min(books.len()) {
+        let (send, waker, waiting) = (send.clone(), waker.clone(), waiting.clone());
+        std::thread::spawn(move || {
+            while let Some((id, title, author)) = waiting.lock().ok().and_then(|mut books| books.next()) {
                 let result = search(&title, &author).map(|matches| {
                     let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
                     (matches, covers)
                 });
-                let _ = send.send((id, result));
-                if let Some(wake) = waker {
+                if send.send((id, result)).is_err() {
+                    return;
+                }
+                if let Some(wake) = &waker {
                     wake();
                 }
-            });
-        }
-        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, answers }
+            }
+        });
     }
+    answers
 }
 
 pub fn poll(s: &mut App) -> bool {
@@ -673,6 +689,33 @@ mod tests {
         assert_eq!(together([none(), none(), none(), none()]), Ok(Vec::new()));
         assert_eq!(together([none(), down(), none(), down()]), Err("Goodreads (down), Library Genesis (down)".into()));
         assert_eq!(together([Ok(vec![Match::default()]), down(), down(), down()]), Ok(vec![Match::default()]));
+    }
+
+    #[test]
+    fn a_few_searches_run_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+        let books: Vec<BookRow> = (0..40).map(|id| BookRow { id, ..BookRow::default() }).collect();
+        let answers = search_all(&books, None, |_, _| {
+            MOST.fetch_max(NOW.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            NOW.fetch_sub(1, SeqCst);
+            Ok(Vec::new())
+        });
+        let mut ids: Vec<i64> = answers.iter().map(|(id, _)| id).collect();
+        ids.sort();
+        assert_eq!(ids, (0..40).collect::<Vec<_>>());
+        assert!(MOST.load(SeqCst) <= SEARCHES);
+
+        drop(search_all(&books, None, |_, _| {
+            CLOSED.fetch_add(1, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(Vec::new())
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(CLOSED.load(SeqCst) < 40);
     }
 
     #[test]
