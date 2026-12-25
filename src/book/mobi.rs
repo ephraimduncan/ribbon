@@ -393,11 +393,12 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         author: file.exth(EXTH_AUTHOR).collect::<Vec<_>>().join(", "),
         description: html::squash(&html::blocks(&first(EXTH_DESCRIPTION)).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
         published: year(&first(EXTH_DATE)),
-        language: match file.language {
+        language: Some(first(EXTH_LANGUAGE)).filter(|l| !l.is_empty()).unwrap_or_else(|| match file.language {
             // The low byte of a Windows locale. A language that is not English must not be hyphenated as English.
-            locale if locale != 0 && first(EXTH_LANGUAGE).is_empty() => if locale == 9 { "en" } else { "und" }.to_string(),
-            _ => first(EXTH_LANGUAGE),
-        },
+            0 => "",
+            9 => "en",
+            _ => "und",
+        }.to_string()),
         tags: file.exth(EXTH_SUBJECT).collect(),
         ..Meta::default()
     };
