@@ -1064,19 +1064,20 @@ impl App {
             self.incoming_total = 0;
             self.missed.clear();
         }
+        let library = self.lib.as_ref().and_then(|lib| lib.root.canonicalize().ok());
         let mut known = Vec::new();
         for path in paths {
-            if book::format_of(path).is_some() {
-                known.push(path.clone());
-                continue;
-            }
-            let mut unread = Vec::new();
-            let books = if path.is_dir() { books_in(path, &mut unread) } else { Vec::new() };
-            if books.is_empty() && unread.is_empty() {
+            let mut missed = Vec::new();
+            let books = if path.is_dir() {
+                books_in(path, library.as_deref(), &mut missed)
+            } else {
+                book::format_of(path).map(|_| path.clone()).into_iter().collect()
+            };
+            if books.is_empty() && missed.is_empty() {
                 self.miss(file_name(path), "Ribbon opens EPUB, MOBI, AZW3 and FB2 files.");
             }
-            for (folder, e) in unread {
-                self.miss(self.tilde(&folder), &format!("Could not read the folder: {e}. Let Ribbon open it, or drop the books themselves."));
+            for (folder, why) in missed {
+                self.miss(self.tilde(&folder), &why);
             }
             known.extend(books);
         }
@@ -1198,24 +1199,35 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// The books in a folder and in the folders inside it. A hidden name is not a book: on some disks, macOS puts a `._` file beside each file.
-fn books_in(folder: &Path, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Vec<PathBuf> {
+/// The books in a folder and in the folders inside it. The folders that Ribbon passes over go in `missed`, each with the reason.
+fn books_in(folder: &Path, library: Option<&Path>, missed: &mut Vec<(PathBuf, String)>) -> Vec<PathBuf> {
     let mut books = Vec::new();
     let mut folders = vec![folder.to_path_buf()];
     while let Some(folder) = folders.pop() {
+        let real = folder.canonicalize().unwrap_or_default();
+        if library.is_some_and(|library| real == library || real.parent() == Some(library)) {
+            missed.push((folder, "This is a folder of your library, so its books are in Ribbon already.".into()));
+            continue;
+        }
+        if folder.join("META-INF/container.xml").exists() {
+            missed.push((folder, "This EPUB is a folder and not a file, so Ribbon cannot open it.".into()));
+            continue;
+        }
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
             Err(e) => {
-                unread.push((folder, e));
+                missed.push((folder, format!("Could not read the folder: {e}. Let Ribbon open it, or drop the books themselves.")));
                 continue;
             }
         };
-        for entry in entries.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')) {
-            let path = entry.path();
-            if book::format_of(&path).is_some() {
+        for entry in entries.flatten() {
+            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if !name.starts_with('.') {
+                    folders.push(path);
+                }
+            } else if book::format_of(&path).is_some() && !book::is_mac_shadow(&name) {
                 books.push(path);
-            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                folders.push(path);
             }
         }
     }
@@ -1549,18 +1561,25 @@ mod tests {
     #[test]
     fn a_dropped_folder_gives_the_books_of_each_folder_inside_it() {
         let home = scratch("deep");
-        for folder in ["Eliot/Early", ".git"] {
+        let mut app = app(&home);
+        app.create_library();
+        for folder in ["Eliot/Early", ".git", "Emma.epub", "Books/Ribbon/Sea"] {
             std::fs::create_dir_all(home.join(folder)).unwrap();
         }
-        for file in ["top.epub", "Eliot/Middlemarch.EPUB", "Eliot/._Middlemarch.epub", "Eliot/Early/Romola.fb2", "Eliot/cover.jpg", ".git/a.epub"] {
+        for file in ["top.epub", "Eliot/Middlemarch.EPUB", "Eliot/._Middlemarch.epub", "Eliot/Early/Romola.fb2", "Eliot/cover.jpg", ".git/a.epub", "Emma.epub/Emma.epub", "Books/.hack.fb2", "Books/Ribbon/a.fb2", "Books/Ribbon/Sea/b.fb2"] {
             std::fs::write(home.join(file), "").unwrap();
         }
         std::os::unix::fs::symlink(&home, home.join("Eliot/loop")).unwrap();
-        let mut app = app(&home);
         app.take_in(std::slice::from_ref(&home));
         let mut found: Vec<_> = app.incoming.iter().map(|(book, _)| book.strip_prefix(&home).unwrap().display().to_string()).collect();
         found.sort();
-        assert_eq!((found, app.notice), (vec!["Eliot/Early/Romola.fb2".to_string(), "Eliot/Middlemarch.EPUB".into(), "top.epub".into()], None));
+        assert_eq!(found, ["Books/.hack.fb2", "Eliot/Early/Romola.fb2", "Eliot/Middlemarch.EPUB", "Emma.epub/Emma.epub", "top.epub"]);
+        assert!(app.notice.take().is_some_and(|n| n.starts_with("~/Books/Ribbon: ")), "the books of the library get no copy");
+        app.incoming.clear();
+        std::fs::create_dir_all(home.join("Emma.epub/META-INF")).unwrap();
+        std::fs::write(home.join("Emma.epub/META-INF/container.xml"), "").unwrap();
+        app.take_in(&[home.join("Emma.epub"), home.join("Books/Ribbon/Sea")]);
+        assert!(app.incoming.is_empty() && app.notice.is_some_and(|n| n.contains("~/Emma.epub: ") && n.contains("~/Books/Ribbon/Sea: ")));
         let _ = std::fs::remove_dir_all(&home);
     }
 
