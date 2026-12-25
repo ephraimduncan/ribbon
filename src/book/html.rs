@@ -580,6 +580,7 @@ enum Size {
 enum Display {
     Inherit,
     Inline,
+    InlineBlock,
     Block,
     /// A block that floats at the start of a paragraph: a drop cap, or a note beside the text.
     Float,
@@ -989,8 +990,9 @@ fn declared(body: &str) -> Declared {
                 style.display = match value {
                     "none" => Some(Display::None),
                     "inherit" => Some(Display::Inherit),
-                    "initial" | "unset" | "contents" => Some(Display::Inline),
-                    value if value.contains("inline") || value.starts_with("ruby") => Some(Display::Inline),
+                    "inline" | "initial" | "unset" | "contents" => Some(Display::Inline),
+                    value if value.contains("inline") => Some(Display::InlineBlock),
+                    value if value.starts_with("ruby") => Some(Display::Inline),
                     value if BLOCKS.iter().any(|kind| value.starts_with(kind)) => Some(Display::Block),
                     _ => style.display,
                 }
@@ -1409,7 +1411,8 @@ impl<'a, 's> Builder<'a, 's> {
         if style.display == Some(Display::Inherit) {
             style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
         }
-        let block = is_block(name);
+        let in_line = style.display == Some(Display::Inline) && style.float != Some(true);
+        let block = is_block(name) && !in_line;
         let shown = self.hidden == 0 && style.display != Some(Display::None);
         let picture = if shown && matches!(name, "img" | "image") {
             let src = attrs.src.or(attrs.xlink_href).or(attrs.l_href).or(attrs.href).and_then(decode_attr).map(Cow::into_owned);
@@ -1481,6 +1484,9 @@ impl<'a, 's> Builder<'a, 's> {
             // Many sheets take `sup` back to the baseline and then lift it with `top`.
             if (style.raised, style.lowered) == (Some(false), Some(false)) {
                 (style.raised, style.lowered) = (own.raised, own.lowered);
+            }
+            if in_line && is_heading(name) {
+                style = Style { bold: Some(true), ..Style::default() }.over(style);
             }
             if style.display == Some(Display::Block) && style.float == Some(true) && !self.text.contains(char::is_alphanumeric) {
                 style.display = Some(Display::Float);
@@ -2511,6 +2517,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_block_shown_inline_stays_in_its_line() {
+        let read = |css: &str, page: &str| blocks_with(page, &Styles::parse(css), |name| name).blocks.into_iter().map(|b| (b.kind, b.text)).collect::<Vec<_>>();
+        let para = |text: &str| (Kind::Para, text.to_string());
+        let run_in = "<div><h4>Run in.</h4><p> Then text.</p></div>";
+        assert_eq!(read("h4, p { display: inline }", run_in), [para("Run in. Then text.")]);
+        assert_eq!(blocks_with(run_in, &Styles::parse("h4, p { display: inline }"), |name| name).blocks[0].marks, [Mark { range: 0..7, italic: false, bold: true }]);
+        assert_eq!(read("h4 { display: inline }", run_in), [para("Run in."), para("Then text.")]);
+        for css in ["h4, p { display: inline-block }", "h4, p { display: inline; float: left }"] {
+            assert_eq!(read(css, run_in), [(Kind::Heading(4), "Run in.".into()), para("Then text.")], "{css}");
+        }
+        assert_eq!(read("li { display: inline }", "<ul><li>a</li> <li>b</li></ul><p>c</p>"), [para("a b"), para("c")]);
+    }
 
 
     #[test]
