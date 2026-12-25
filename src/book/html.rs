@@ -12,6 +12,7 @@ pub enum Token<'a> {
     Literal(&'a str),
 }
 
+#[derive(Clone)]
 pub struct Tag<'a> {
     pub name: Cow<'a, str>,
     pub close: bool,
@@ -22,6 +23,11 @@ pub struct Tag<'a> {
 }
 
 impl<'a> Tag<'a> {
+    /// The name with no prefix, as `mi` for `m:mi`.
+    fn own_name(&self) -> &str {
+        self.name.rsplit(':').next().unwrap_or_default()
+    }
+
     pub fn attr_raw(&self, name: &str) -> Option<&'a str> {
         if self.attrs.is_empty() {
             return None;
@@ -1383,7 +1389,8 @@ impl<'a, 's> Builder<'a, 's> {
 
     fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>, rest: Tokens<'a>) {
         self.at = tag.at;
-        let name_cow = if name_cow.ends_with(":math") { Cow::Borrowed("math") } else { name_cow };
+        let known = ["math", "svg", "image", "case"].into_iter().find(|known| name_cow.strip_suffix(known).is_some_and(|prefix| prefix.ends_with(':')));
+        let name_cow = known.map_or(name_cow, Cow::Borrowed);
         let name = name_cow.as_ref();
         if tag.close {
             return self.close(name);
@@ -1414,7 +1421,8 @@ impl<'a, 's> Builder<'a, 's> {
             style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
         }
         let in_line = style.display == Some(Display::Inline) && style.float != Some(true);
-        let block = if name == "math" { style.display == Some(Display::Block) } else { is_block(name) && !in_line } && self.skip == 0;
+        let drawn = matches!(name, "math" | "svg");
+        let block = self.skip == 0 && if drawn { style.display == Some(Display::Block) } else { is_block(name) && !in_line };
         let shown = self.hidden == 0 && style.display != Some(Display::None);
         let picture = if shown && matches!(name, "img" | "image") {
             let src = attrs.src.or(attrs.xlink_href).or(attrs.l_href).or(attrs.href).and_then(decode_attr).map(Cow::into_owned);
@@ -1453,7 +1461,7 @@ impl<'a, 's> Builder<'a, 's> {
             _ if block && self.grouped => self.push_raw('\n'),
             _ if block => {
                 self.kind = heading;
-                self.in_para = matches!(name, "p" | "blockquote");
+                self.in_para = matches!(name, "p" | "blockquote") || (drawn && self.in_para);
                 match name.as_bytes() {
                     [b'h', level @ b'1'..=b'6'] if !tag.empty => self.kind = Some(Kind::Heading(level - b'0')),
                     b"li" => {
@@ -1503,7 +1511,8 @@ impl<'a, 's> Builder<'a, 's> {
                     self.text(&formula(tag, rest), true);
                     self.skip += 1;
                 }
-                "head" | "svg" | "guide" => self.skip += 1,
+                // The other half of an `epub:switch` is for readers that show no formulas.
+                "head" | "svg" | "guide" | "case" => self.skip += 1,
                 "title" => self.in_title = true,
                 "blockquote" => self.quote += 1,
                 "hgroup" => self.grouped = true,
@@ -1596,7 +1605,7 @@ impl<'a, 's> Builder<'a, 's> {
                 _ => {}
             }
             match closed.name.as_ref() {
-                "head" | "svg" | "math" | "guide" => self.skip = self.skip.saturating_sub(1),
+                "head" | "svg" | "math" | "guide" | "case" => self.skip = self.skip.saturating_sub(1),
                 "blockquote" => self.quote = self.quote.saturating_sub(1),
                 "ul" | "ol" => {
                     if let Some(list) = self.lists.pop() {
@@ -2075,13 +2084,13 @@ impl<'a, 's> Builder<'a, 's> {
 fn formula<'a>(math: &Tag<'a>, rest: Tokens<'a>) -> String {
     let alt = math.attr("alttext").unwrap_or_default();
     // Many tools store TeX there.
-    if !alt.trim().is_empty() && !alt.contains(['\\', '{']) {
+    if !alt.trim().is_empty() && !alt.contains(['\\', '{', '$']) {
         return alt;
     }
-    let mut open = vec![(String::from("math"), Vec::new())];
-    let up = |open: &mut Vec<(String, Vec<String>)>| {
-        let (name, parts) = open.pop().expect("an element is open");
-        open.last_mut().expect("the formula is open").1.push(on_one_line(&name, &parts));
+    let mut open = vec![(math.clone(), Vec::new())];
+    let up = |open: &mut Vec<(Tag<'a>, Vec<String>)>| {
+        let (tag, parts) = open.pop().expect("an element is open");
+        open.last_mut().expect("the formula is open").1.push(on_one_line(&tag, &parts));
     };
     for token in rest {
         let (raw, tag) = match token {
@@ -2090,24 +2099,24 @@ fn formula<'a>(math: &Tag<'a>, rest: Tokens<'a>) -> String {
             Token::Tag(tag) => (Cow::Borrowed(""), Some(tag)),
         };
         let Some(tag) = tag else {
-            let (name, parts) = open.last_mut().expect("the formula is open");
-            let text = if name == "mtext" { &raw } else { raw.trim() };
+            let (tag, parts) = open.last_mut().expect("the formula is open");
+            let text = if tag.own_name() == "mtext" { &raw } else { raw.trim() };
             if !text.is_empty() {
                 parts.push(text.to_string());
             }
             continue;
         };
-        let name = tag.name.rsplit(':').next().unwrap_or_default();
         if tag.close {
-            let Some(at) = open.iter().rposition(|(open, _)| open == name).filter(|at| *at > 0) else { break };
+            let Some(at) = open.iter().rposition(|(open, _)| open.own_name() == tag.own_name()).filter(|at| *at > 0) else { break };
             while open.len() > at {
                 up(&mut open);
             }
-        } else if name == "math" {
+        } else if tag.own_name() == "math" {
             break;
         } else {
-            open.push((name.to_string(), Vec::new()));
-            if tag.empty {
+            let empty = tag.empty;
+            open.push((tag, Vec::new()));
+            if empty {
                 up(&mut open);
             }
         }
@@ -2116,25 +2125,35 @@ fn formula<'a>(math: &Tag<'a>, rest: Tokens<'a>) -> String {
         up(&mut open);
     }
     // The marks for a function, a product, a list and a sum that a formula does not show.
-    let text = on_one_line("math", &open[0].1).replace("\u{2061}(", "(").replace(['\u{2061}', '\u{2064}'], " ").replace(['\u{2062}', '\u{2063}'], "");
+    let text = on_one_line(math, &open[0].1).replace("\u{2061}(", "(").replace(['\u{2061}', '\u{2064}'], " ").replace(['\u{2062}', '\u{2063}'], "");
     if text.trim().is_empty() { alt } else { text }
 }
 
-fn on_one_line(name: &str, parts: &[String]) -> String {
-    match (name, parts) {
+fn on_one_line(tag: &Tag<'_>, parts: &[String]) -> String {
+    match (tag.own_name(), parts) {
         ("annotation" | "annotation-xml" | "mphantom", _) => String::new(),
         ("mspace", _) => " ".into(),
         ("msup" | "mover", [base, high]) => format!("{base}{}", script(high, '^')),
         ("msub" | "munder", [base, low]) => format!("{base}{}", script(low, '_')),
         ("msubsup" | "munderover", [base, low, high]) => format!("{base}{}{}", script(low, '_'), script(high, '^')),
+        ("mfrac", [over, under]) if tag.attr("linethickness").is_some_and(|line| line.trim_end_matches(|c: char| !c.is_ascii_digit()).trim().parse() == Ok(0.0)) => format!("{over} {under}"),
         ("mfrac", [over, under]) => format!("{}/{}", grouped(over), grouped(under)),
         ("msqrt", _) => format!("√{}", grouped(&parts.concat())),
         ("mroot", [inner, root]) => format!("{}√{}", script(root, '^'), grouped(inner)),
-        ("mfenced", _) => format!("({})", parts.join(",")),
+        ("mfenced", _) => {
+            let mark = |name: &str, usual: &str| tag.attr(name).map_or_else(|| usual.to_string(), |mark| squash(&mark));
+            let between: Vec<char> = mark("separators", ",").chars().filter(|c| *c != ' ').collect();
+            let mut line = mark("open", "(");
+            for (i, part) in parts.iter().enumerate() {
+                line.extend(i.checked_sub(1).and_then(|i| between.get(i).or(between.last())));
+                line += part;
+            }
+            line + &mark("close", ")")
+        }
         ("mtr" | "mtable", _) => parts.join(" "),
         _ => parts.iter().fold(String::new(), |line, part| {
             let numbers = line.ends_with(|c: char| c.is_ascii_digit()) && part.starts_with(|c: char| c.is_ascii_digit());
-            let after_mark = line.ends_with(char::is_alphanumeric) && part.starts_with(char::is_alphanumeric) && line.rsplit(' ').next().is_some_and(|word| word.contains(['^', '_']));
+            let after_mark = line.ends_with(char::is_alphanumeric) && part.starts_with(char::is_alphanumeric) && line.rsplit(' ').next().is_some_and(|word| word.contains(['^', '_', '/']));
             let apart = numbers || after_mark;
             line + if apart { " " } else { "" } + part
         }),
@@ -2612,7 +2631,14 @@ mod tests {
         let read = |math: &str| blocks(&format!("<p>So {math} holds.</p>")).blocks.iter().map(|b| b.text.clone()).collect::<Vec<_>>();
         assert_eq!(read(r#"<math alttext="v &lt; 1" display="inline"><mi>v</mi></math>"#), ["So v < 1 holds."]);
         assert_eq!(read(r#"<math display="block"><mi>E</mi><mo>=</mo><mn>1</mn></math>"#), ["So", "E=1", "holds."]);
-        assert_eq!(read("Press <svg><path/></svg> and"), ["So Press and holds."]);
+        for (part, line) in [
+            ("<svg><path/></svg>", "So holds."),
+            ("<svg:svg><svg:text>no</svg:text></svg:svg>", "So holds."),
+            ("<epub:switch><epub:case><math><mi>x</mi></math></epub:case><epub:default>x</epub:default></epub:switch>", "So x holds."),
+            (r#"<math alttext="$x^2$"><msup><mi>x</mi><mn>2</mn></msup></math>"#, "So x² holds."),
+        ] {
+            assert_eq!(read(part), [line]);
+        }
         for (math, line) in [
             ("<msup><mi>c</mi><mn>2</mn></msup>", "c²"),
             ("<msubsup><mi>x</mi><mi>i</mi><mrow><mo>−</mo><mn>1</mn></mrow></msubsup><mi>y</mi>", "x_i⁻¹ y"),
@@ -2620,12 +2646,19 @@ mod tests {
             ("<mn>1</mn><mfrac><mn>1</mn><mn>2</mn></mfrac>", "1 1/2"),
             ("<mfrac><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow><msqrt><mn>2</mn><mi>a</mi></msqrt></mfrac>", "(a+b)/(√(2a))"),
             ("<mi>f</mi><mo>&#x2061;</mo><mfenced><mi>x</mi><mi>y</mi></mfenced><mtext> if </mtext><mi>sin</mi><mo>&#x2061;</mo><mi>x</mi>", "f(x,y) if sin x"),
+            ("<mfenced open='|' close='|'><mi>x</mi></mfenced><mfenced open='[' separators=' ; '><mi>a</mi><mi>b</mi></mfenced>", "|x|[a;b)"),
+            ("<mfrac linethickness='0pt'><mi>n</mi><mi>k</mi></mfrac><mo>,</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><mi>x</mi>", "n k,1/2 x"),
             ("<semantics><mi>v</mi><annotation>\\vec v</annotation></semantics>", "v"),
         ] {
             let line = [format!("So {line} holds.")];
             assert_eq!(read(&format!("<math>{math}</math>")), line);
             assert_eq!(read(&format!(r#"<math alttext="{{\alpha}}">{math}</math>"#)), line);
             assert_eq!(read(&format!("<m:math>{}</m:math>", math.replace("</", "\0").replace('<', "<m:").replace('\0', "</m:"))), line);
+        }
+        for shape in ["<math display='block'><mi>x</mi></math>", "<svg style='display: block'><path/></svg>"] {
+            let page = blocks(&format!("<p>One {shape} two</p><p>Three</p>")).blocks;
+            assert_eq!(page.iter().filter(|b| b.text != "x").map(|b| b.text.as_str()).collect::<Vec<_>>(), ["One", "two", "Three"], "{shape}");
+            assert!(page.iter().all(|b| b.paragraph), "{shape}");
         }
         assert_eq!(blocks("<p>A <math><mi>x</p><p>B</p>").blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["A x", "B"]);
     }
