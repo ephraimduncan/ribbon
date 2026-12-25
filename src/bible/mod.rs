@@ -192,15 +192,18 @@ impl Bible {
         self.save(db);
     }
 
+    /// A chapter that a version does not have gives no runs. When only its first verses are missing, their run has no text.
     pub fn runs(&self) -> Vec<Run<'_>> {
         let chapter = self.text.as_ref().and_then(|text| text[self.place.book].get(usize::from(self.place.chapter) - 1));
         let mut runs: Vec<Run> = Vec::new();
         for (verse, text) in (1..).zip(chapter.into_iter().flatten()) {
-            if !text.is_empty() {
-                runs.push(Run { first: verse, last: verse, text });
-            } else if let Some(run) = runs.last_mut() {
-                run.last = verse;
+            match runs.last_mut() {
+                Some(run) if text.is_empty() => run.last = verse,
+                _ => runs.push(Run { first: verse, last: verse, text }),
             }
+        }
+        if runs.iter().all(|run| run.text.is_empty()) {
+            runs.clear();
         }
         runs
     }
@@ -256,6 +259,22 @@ mod tests {
         bible.go(&db, reference::find("John 14:12").unwrap());
         let run = bible.runs().into_iter().find(|run| run.holds(12)).unwrap();
         assert_eq!((run.first, run.last), (11, 14));
+    }
+
+    fn open(db: &Db, version: &str, place: &str) -> Bible {
+        let mut bible = Bible::new(db);
+        bible.set_version(db, VERSIONS.iter().position(|v| v.id == version).unwrap());
+        bible.go(db, reference::find(place).unwrap());
+        bible
+    }
+
+    #[test]
+    fn a_missing_first_verse_keeps_its_place() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let runs = |version, place| open(&db, version, place).runs().iter().map(|run| (run.first, run.last, run.text.is_empty())).collect::<Vec<_>>();
+        assert_eq!(runs("gnt", "1 Samuel 13")[..2], [(1, 1, true), (2, 2, false)]);
+        assert!(runs("tpt", "Ezekiel 28").is_empty());
+        assert!(runs("nabre", "Joel 3").is_empty());
     }
 
     #[test]

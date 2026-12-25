@@ -195,6 +195,7 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
     let underline = mark.filter(|mark| mark.1 == Stroke::Underline).map(|(tint, _)| Span::new(0, all).underline(theme::tint(tint).1));
     let words = rich(run.text, underline.into_iter().collect()).font(font).color(p.ink).grow(1.0).min_w(0.0).wrap().selectable(true).selection_color(p.selection()).key("words");
     let words = match mark {
+        _ if run.text.is_empty() => text("This version has no text here.").font(italic(font.size, font.line_height)).color(p.label).grow(1.0).min_w(0.0).wrap().key("words"),
         Some((tint, Stroke::Marker)) => words.text_highlights([TextHighlight::new(0..all, theme::tint(tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)]),
         Some((tint, Stroke::Strike)) => words.strike(0, all, Some(theme::tint(tint).1)),
         _ => words,
