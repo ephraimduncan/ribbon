@@ -675,7 +675,7 @@ impl App {
 
     /// Draws the books again after a cover that could not be read, so that the title shows in its place.
     pub fn cover_news(&mut self) -> bool {
-        let news = self.covers.borrow().failures.swap(false, Ordering::Relaxed);
+        let news = self.covers.borrow().failures.swap(false, Ordering::Acquire);
         self.data_rev += u64::from(news);
         news
     }
@@ -1123,7 +1123,7 @@ fn spawn_cover_workers(db_path: PathBuf, failures: Arc<AtomicBool>, waker: Waker
                     .flatten();
                 let Some(img) = bytes.and_then(|bytes| image::load_from_memory(&bytes).ok()) else {
                     target.failed.store(true, Ordering::Relaxed);
-                    failures.store(true, Ordering::Relaxed);
+                    failures.store(true, Ordering::Release);
                     waker();
                     continue;
                 };
