@@ -626,6 +626,8 @@ pub struct Style {
     list: Option<Marker>,
     quotes: Option<bool>,
     struck: Option<bool>,
+    /// Whether the text is code, where a full stop can stand in a name.
+    code: Option<bool>,
     inherit: u8,
 }
 
@@ -710,6 +712,7 @@ impl Style {
             list: later.list.or(self.list.filter(|_| kept(LIST))),
             quotes: later.quotes.or(self.quotes.filter(|_| kept(QUOTES))),
             struck: later.struck.or(self.struck),
+            code: later.code.or(self.code),
             inherit: self.inherit | later.inherit,
         }
     }
@@ -1071,8 +1074,10 @@ fn declared(body: &str) -> Declared {
             "font" => {
                 if let Some((italic, bold, size)) = font(value) {
                     (style.italic, style.bold, style.size) = (Some(italic), Some(bold), size.or(style.size));
+                    style.code = fixed_width(value).or(style.code);
                 }
             }
+            "font-family" => style.code = fixed_width(value).or(style.code),
             "font-style" => style.italic = slanted(value).or(style.italic),
             "font-weight" => style.bold = heavy(value).or(style.bold),
             "text-align" => {
@@ -1261,6 +1266,11 @@ fn heavy(value: &str) -> Option<bool> {
         "bold" | "bolder" => Some(true),
         _ => value.parse::<f32>().ok().map(|weight| weight >= 600.0),
     }
+}
+
+/// The font of a typewriter, which books use for code.
+fn fixed_width(fonts: &str) -> Option<bool> {
+    ["monospace", "courier", "consolas"].iter().any(|name| fonts.contains(name)).then_some(true)
 }
 
 /// The `font` shorthand: the slant and the weight stand before the size, and both reset if it does not name them.
@@ -1494,6 +1504,8 @@ struct Builder<'a, 's> {
     marks: Vec<Mark>,
     struck: Vec<Range<usize>>,
     kind: Option<Kind>,
+    /// Where the code around the text starts.
+    code: usize,
     /// Where the tag that is read now stands.
     at: usize,
     /// Where the last block ended. A link to a place after that leads to the next block.
@@ -1558,6 +1570,7 @@ impl<'a, 's> Builder<'a, 's> {
             marks: Vec::new(),
             struck: Vec::new(),
             kind: None,
+            code: 0,
             at: 0,
             start: 0,
             size_single: None,
@@ -1638,6 +1651,7 @@ impl<'a, 's> Builder<'a, 's> {
             "del" | "s" | "strike" => Style { struck: Some(true), ..Style::default() },
             "center" => Style { align: Some(Align::Center), ..Style::default() },
             "math" if tag.attr_raw("display").is_some_and(|display| display.eq_ignore_ascii_case("block")) => Style { display: Some(Display::Block), align: Some(Align::Center), ..Style::default() },
+            "code" | "tt" | "kbd" | "samp" | "pre" => Style { code: Some(true), align, ..Style::default() },
             // Old Mobipocket files size their headings with `<font size="5">`.
             "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
             "img" | "image" => Style { wide: Some(attrs.width == Some("100%")), ..Style::default() },
@@ -1795,6 +1809,9 @@ impl<'a, 's> Builder<'a, 's> {
             }
             if struck_changed {
                 self.close_struck();
+            }
+            if computed.code == Some(true) && outer.code != Some(true) {
+                self.code = self.text.len();
             }
             self.open.push(Open {
                 name: name_cow,
@@ -2059,57 +2076,32 @@ impl<'a, 's> Builder<'a, 's> {
         let decoded = decode();
         let s = decoded.as_ref();
 
-        if !upper && !raised && !lowered {
+        let script = raised || lowered;
+        if !upper && !script {
             let bytes = s.as_bytes();
             let len = bytes.len();
             let mut i = 0usize;
             let before_len = self.text.len();
             let mut marker_added = 0usize;
             let mut had_non_ws = false;
-            if let Some(&last) = self.text.as_bytes().last()
-                && (matches!(last, b'.' | b'!' | b'?' | b'"' | b'\'' | b')' | b'A'..=b'Z') || last >= 0x80)
-            {
-                let mut steps = 0usize;
-                while i < len && steps < 3 {
-                    let b = bytes[i];
-                    if b <= b' ' && b.is_ascii_whitespace() {
-                        if !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
-                            if self.text.as_bytes().last().is_some_and(|&l| l.is_ascii_uppercase() || l >= 0x80) {
-                                self.mend(' ');
-                            }
-                            self.text.push(' ');
-                        }
-                        i += 1;
-                        while i < len && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        break;
-                    }
-                    let c = s[i..].chars().next().unwrap();
-                    i += c.len_utf8();
-                    if c == '\u{ad}' {
-                        continue;
-                    }
-                    if self.text.as_bytes().last().is_some_and(|&l| l.is_ascii_uppercase() || l >= 0x80) {
-                        self.mend(c);
-                    }
+            while i < len && self.can_mend() {
+                let c = s[i..].chars().next().unwrap();
+                if c != '\u{ad}' {
+                    self.mend(&s[i..]);
                     if c.is_whitespace() {
-                        if !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
-                            self.text.push(' ');
-                        }
                         break;
                     }
                     self.text.push(c);
                     had_non_ws = true;
-                    steps += 1;
                 }
+                i += c.len_utf8();
             }
             while i < len {
                 let b = bytes[i];
                 if b <= b' ' && b.is_ascii_whitespace() {
                     if !self.text.is_empty() && !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
                         if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
-                            self.mend(' ');
+                            self.mend(" ");
                         }
                         self.text.push(' ');
                     }
@@ -2129,7 +2121,7 @@ impl<'a, 's> Builder<'a, 's> {
                     if c.is_whitespace() {
                         if !self.text.is_empty() && !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
                             if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
-                                self.mend(c);
+                                self.mend(" ");
                             }
                             self.text.push(' ');
                         }
@@ -2141,13 +2133,7 @@ impl<'a, 's> Builder<'a, 's> {
                 had_non_ws = true;
                 if self.text.is_empty() {
                     self.text.reserve(len - i);
-                    if !self.marker.is_empty() {
-                        let marker = std::mem::take(&mut self.marker);
-                        self.text.push_str(&marker);
-                        self.shift(0, marker.len());
-                        self.marked = marker.len();
-                        marker_added = marker.len();
-                    }
+                    marker_added = self.start_item();
                 }
                 let run_start = i;
                 while i < len {
@@ -2176,7 +2162,7 @@ impl<'a, 's> Builder<'a, 's> {
                         }
                         if matches!(cur, b'.' | b'!' | b'?') && i + 1 < len {
                             let next = bytes[i + 1];
-                            if next.is_ascii_uppercase() || matches!(next, b'"' | b'\'' | b')') || (next == 0xE2 && i + 3 < len && bytes[i + 2] == 0x80 && bytes[i + 3] == 0x99) {
+                            if next.is_ascii_uppercase() || matches!(next, b'"' | b'\'' | b')') || next >= 0x80 {
                                 i += 1;
                                 break;
                             }
@@ -2197,7 +2183,7 @@ impl<'a, 's> Builder<'a, 's> {
                         }
                         if b1 == 0x80 && b2 == 0x9D {
                             i += 3;
-                            if i < len && bytes[i] != b' ' && !bytes[i].is_ascii_whitespace() {
+                            if i < len && !bytes[i].is_ascii_whitespace() {
                                 break;
                             }
                             continue;
@@ -2213,35 +2199,19 @@ impl<'a, 's> Builder<'a, 's> {
                     self.text.push_str(&s[run_start..i]);
                 }
                 if i < len && !bytes[i].is_ascii_whitespace() {
-                    let prev_byte = self.text.as_bytes().last().copied().unwrap_or(0);
-                    let mut look = i;
-                    if matches!(prev_byte, b'.' | b'!' | b'?') {
-                        if matches!(bytes[look], b'"' | b'\'' | b')') {
-                            self.text.push(bytes[look] as char);
-                            look += 1;
-                        } else if bytes[look] == 0xE2 && look + 2 < len && bytes[look + 1] == 0x80 && bytes[look + 2] == 0x99 {
-                            self.text.push_str(&s[look..look + 3]);
-                            look += 3;
+                    let next = |at: usize| s[at..].char_indices().find(|(_, c)| *c != '\u{ad}').map(|(skipped, c)| (c, at + skipped + c.len_utf8()));
+                    if self.text.ends_with(['.', '!', '?']) {
+                        if let Some((c, after)) = next(i).filter(|(c, _)| matches!(c, '"' | '\'' | ')' | '’')) {
+                            self.text.push(c);
+                            i = after;
                         }
-                        if look < len {
-                            let c = s[look..].chars().next().unwrap();
-                            if c.is_uppercase() {
-                                self.text.push(c);
-                                look += c.len_utf8();
-                                if look < len {
-                                    let after = s[look..].chars().next().unwrap();
-                                    if after != '\u{ad}' {
-                                        self.mend(after);
-                                    }
-                                }
-                            }
+                        if let Some((c, after)) = next(i).filter(|(c, _)| c.is_uppercase()) {
+                            self.text.push(c);
+                            i = after;
+                            self.mend(&s[i..]);
                         }
-                        i = look;
-                    } else if prev_byte == 0x9D && self.text.ends_with('”') {
-                        let next_c = s[i..].chars().next().unwrap();
-                        if next_c != '\u{ad}' {
-                            self.mend(next_c);
-                        }
+                    } else if self.text.ends_with('”') {
+                        self.mend(&s[i..]);
                     }
                 }
             }
@@ -2254,23 +2224,18 @@ impl<'a, 's> Builder<'a, 's> {
         if trimmed_len > 0 {
             self.record_size(style.scale(), trimmed_len);
         }
-        for c in s.chars().filter(|c| *c != '\u{ad}') {
-            if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
-                self.mend(c);
+        for (at, c) in s.char_indices().filter(|(_, c)| *c != '\u{ad}') {
+            if !script && self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
+                self.mend(&s[at..]);
             }
             if c.is_whitespace() {
+                self.padded |= c == '\u{a0}' && self.text.is_empty();
                 if !self.text.is_empty() && !self.text.ends_with([' ', '\n']) {
                     self.text.push(' ');
                 }
-                self.padded |= c == '\u{a0}' && self.text.is_empty();
                 continue;
             }
-            if self.text.is_empty() && !self.marker.is_empty() {
-                let marker = std::mem::take(&mut self.marker);
-                self.text.push_str(&marker);
-                self.shift(0, marker.len());
-                self.marked = marker.len();
-            }
+            self.start_item();
             match c {
                 '0'..='9' if raised => self.text.push(SUPERSCRIPTS[(c as u8 - b'0') as usize]),
                 '0'..='9' if lowered => self.text.push(SUBSCRIPTS[(c as u8 - b'0') as usize]),
@@ -2280,31 +2245,80 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    fn mend(&mut self, next: char) {
-        if self.text.ends_with('”') && next.is_alphanumeric() {
-            let at = self.text.len();
-            self.text.push(' ');
-            self.shift(at, 1);
+    /// Puts the marker of a list item before its first word. Returns the length of the marker.
+    fn start_item(&mut self) -> usize {
+        if self.marker.is_empty() || !self.text.is_empty() {
+            return 0;
+        }
+        let marker = std::mem::take(&mut self.marker);
+        self.text.insert_str(0, &marker);
+        self.shift(0, marker.len());
+        self.marked = marker.len();
+        marker.len()
+    }
+
+    /// Whether the end of the text can be part of a place where a space was lost.
+    #[inline]
+    fn can_mend(&self) -> bool {
+        self.text.chars().next_back().is_some_and(|c| matches!(c, '.' | '!' | '?' | '"' | '\'' | ')' | '’' | '”') || c.is_uppercase())
+    }
+
+    /// Puts back the space that some files lose between two sentences. `rest` is the text that comes next.
+    fn mend(&mut self, rest: &str) {
+        let mut rest = rest.chars().filter(|c| *c != '\u{ad}');
+        let Some(next) = rest.next() else { return };
+        let at = if self.text.ends_with('”') {
+            if !next.is_alphabetic() || !self.quote_ends(next) {
+                return;
+            }
+            self.text.len()
+        } else {
+            let mut back = self.text.chars().rev();
+            let Some(capital) = back.next().filter(|c| c.is_uppercase()) else { return };
+            if !next.is_lowercase() && !(next.is_whitespace() && matches!(capital, 'A' | 'I')) {
+                return;
+            }
+            let mut before = back.next();
+            if matches!(before, Some('’' | '"' | '\'' | ')')) {
+                before = back.next();
+            }
+            let sentence_ends = matches!(before, Some('.' | '!' | '?')) && back.next().is_some_and(char::is_lowercase);
+            if !sentence_ends {
+                return;
+            }
+            let word = self.text.rsplit([' ', '\n']).next().unwrap_or_default();
+            if word.contains(['/', '@']) || word.starts_with("www.") {
+                return;
+            }
+            // `fmt.Println(x)` and `Example.Com.au` are names.
+            if next.is_lowercase() {
+                let mut rest = rest.skip_while(|c| c.is_alphanumeric());
+                match rest.next() {
+                    Some('(' | '/' | '_' | '@') => return,
+                    Some('.') if rest.next().is_some_and(char::is_lowercase) => return,
+                    _ => {}
+                }
+            }
+            self.text.len() - capital.len_utf8()
+        };
+        if at > self.code && self.open.last().is_some_and(|open| open.computed.code == Some(true)) {
             return;
         }
-        let mut back = self.text.chars().rev();
-        let Some(capital) = back.next().filter(|c| c.is_uppercase()) else { return };
-        if !next.is_lowercase() && !(next.is_whitespace() && matches!(capital, 'A' | 'I')) {
-            return;
+        self.text.insert(at, ' ');
+        self.shift(at, 1);
+    }
+
+    /// Whether the `”` at the end of the text ends the words of a person. It can also start them, as in Swedish, or end a name: `“i”s`.
+    fn quote_ends(&self, next: char) -> bool {
+        let quoted = self.text.strip_suffix('”').unwrap_or_default();
+        let stops = quoted.ends_with(['.', '!', '?', ',', '…']);
+        if !stops && !next.is_uppercase() {
+            return false;
         }
-        let mut before = back.next();
-        if matches!(before, Some('’' | '"' | '\'' | ')')) {
-            before = back.next();
-        }
-        let sentence_ends = matches!(before, Some('.' | '!' | '?')) && back.next().is_some_and(char::is_lowercase);
-        if !sentence_ends {
-            return;
-        }
-        let word = self.text.rsplit([' ', '\n']).next().unwrap_or_default();
-        if !word.contains(['/', '@']) && !word.starts_with("www.") {
-            let at = self.text.len() - capital.len_utf8();
-            self.text.insert(at, ' ');
-            self.shift(at, 1);
+        match quoted.rfind(['“', '„', '”']) {
+            Some(at) if quoted[at..].starts_with('”') => quoted[..at].chars().next_back().is_none_or(char::is_whitespace),
+            Some(_) => true,
+            None => stops,
         }
     }
 
@@ -2371,6 +2385,7 @@ impl<'a, 's> Builder<'a, 's> {
             self.emit();
             self.start = self.at;
         }
+        self.code = 0;
         self.open_mark();
         self.open_struck();
         self.href = href.map(|href| (0, href));
@@ -2887,6 +2902,18 @@ mod tests {
         for (page, text) in [("Il a fini.<b>É</b>coute-moi.", "Il a fini. Écoute-moi."), ("Er kam an.<i>&Uuml;</i>ber Nacht.", "Er kam an. Über Nacht."), ("Он ушёл.О<a id='p'></a>на осталась.", "Он ушёл. Она осталась.")] {
             assert_eq!(blocks(&format!("<p>{page}</p>")).blocks[0].text, text);
         }
+        for (page, text) in [
+            ("C’est fini.École fermée. Он ушёл.Она осталась. It ended.\u{ad}The next.", "C’est fini. École fermée. Он ушёл. Она осталась. It ended. The next."),
+            ("”Hej”, sade han. ”God dag.” ”<i>Hej!</i>”Sedan gick han.", "”Hej”, sade han. ”God dag.” ”Hej!” Sedan gick han."),
+            ("Dot your “i”s. “Yes,”he said. “Hello”<i>World</i>", "Dot your “i”s. “Yes,” he said. “Hello” World"),
+            ("“Hello.”<sup>12</sup> Then “bye”<a>3</a>.", "“Hello.”¹² Then “bye”3."),
+            ("<code>fmt.Println</code> and <tt><b>list</b>.<b>Add</b></tt> end.<code>List</code> is", "fmt.Println and list.Add end. List is"),
+            ("fmt.Println(x) is at Example.Com.au", "fmt.Println(x) is at Example.Com.au"),
+        ] {
+            assert_eq!(blocks(&format!("<p>{page}</p>")).blocks[0].text, text);
+        }
+        let css = Styles::parse(".c { font-family: 'Courier New', monospace }");
+        assert_eq!(blocks_with("<p><span class='c'>list.Add x</span></p>", &css, |name| name).blocks[0].text, "list.Add x");
     }
 
     #[test]
