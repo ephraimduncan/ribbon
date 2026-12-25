@@ -1420,7 +1420,8 @@ impl<'a, 's> Builder<'a, 's> {
         if style.display == Some(Display::Inherit) {
             style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
         }
-        let in_line = style.display == Some(Display::Inline) && style.float != Some(true);
+        // A sheet that sets terms in a line ends the line with `dd:after`, which is not read here.
+        let in_line = style.display == Some(Display::Inline) && style.float != Some(true) && !matches!(name, "dt" | "dd");
         let drawn = matches!(name, "math" | "svg");
         let block = self.skip == 0 && if drawn { style.display == Some(Display::Block) } else { is_block(name) && !in_line };
         let shown = self.hidden == 0 && style.display != Some(Display::None);
@@ -1459,6 +1460,8 @@ impl<'a, 's> Builder<'a, 's> {
             }
             "hgroup" if !tag.empty => self.kind = Some(Kind::Heading(2)),
             _ if block && self.grouped => self.push_raw('\n'),
+            "p" if in_line => self.in_para = true,
+            "li" | "td" | "th" if in_line => self.text(" ", true),
             _ if block => {
                 self.kind = heading;
                 self.in_para = matches!(name, "p" | "blockquote") || (drawn && self.in_para);
@@ -2693,7 +2696,9 @@ mod tests {
         for css in ["h4, p { display: inline-block }", "h4, p { display: inline; float: left }"] {
             assert_eq!(read(css, run_in), [(Kind::Heading(4), "Run in.".into()), para("Then text.")], "{css}");
         }
-        assert_eq!(read("li { display: inline }", "<ul><li>a</li> <li>b</li></ul><p>c</p>"), [para("a b"), para("c")]);
+        assert!(blocks_with(run_in, &Styles::parse("h4, p { display: inline }"), |name| name).blocks[0].paragraph);
+        assert_eq!(read("dt, dd { display: inline } dd:after { content: '\\A'; white-space: pre }", "<dl><dt>a</dt><dd>b</dd><dt>c</dt><dd>d</dd></dl>"), ["a", "b", "c", "d"].map(para));
+        assert_eq!(read("li { display: inline }", "<ul><li>a</li><li>b</li> <li>c</li></ul><p>d</p>"), [para("a b c"), para("d")]);
     }
 
     #[test]
