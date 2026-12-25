@@ -121,9 +121,15 @@ pub fn day(seconds: i64) -> String {
 pub fn stamp(seconds: i64, now: i64) -> String {
     match (local(seconds), local(now)) {
         (Some(then), Some(now)) if then.date_naive() == now.date_naive() => then.format("%H:%M").to_string(),
-        (Some(then), _) => then.format("%-d %b").to_string(),
+        (Some(then), Some(now)) => short_day(then.date_naive(), now.date_naive()),
         _ => String::new(),
     }
+}
+
+/// The day, with its year if that is not the year of today.
+fn short_day(day: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    day.format(if day.year() == today.year() { "%-d %b" } else { "%-d %b %Y" }).to_string()
 }
 
 pub fn time_left(minutes: u32) -> String {

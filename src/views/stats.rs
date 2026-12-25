@@ -1,4 +1,4 @@
-use super::cover;
+use super::{cover, short_day};
 use crate::actions;
 use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Read, day_of};
@@ -90,8 +90,9 @@ pub fn hours_from_seconds(seconds: i64) -> String {
     }
 }
 
-fn date(day: i32) -> String {
-    chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format("%-d %b").to_string()).unwrap_or_default()
+fn date(day: i32, today: i32) -> String {
+    let at = chrono::NaiveDate::from_num_days_from_ce_opt;
+    at(day).zip(at(today)).map(|(day, today)| short_day(day, today)).unwrap_or_default()
 }
 
 fn grouped(n: i64) -> String {
@@ -176,7 +177,7 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         let cell = row().grow(1.0).min_w(0.0).h(14.0);
         match DAYS - 1 - i {
             0 => cell.justify_end().child(text("Today").font(small).color(p.ink).nowrap()),
-            ago if ago % 7 == 0 => cell.justify_center().child(text(date(day_of(i))).font(small).color(p.label).nowrap()),
+            ago if ago % 7 == 0 => cell.justify_center().child(text(date(day_of(i), today)).font(small).color(p.label).nowrap()),
             _ => cell,
         }
     });
@@ -269,7 +270,7 @@ fn stats_row(s: &App, i: usize, today: i32) -> El {
     let id = book.id;
     memo(format!("stats-{id}"), st.rev, || {
         let speed = (stat.seconds >= 60 && stat.words > 0).then(|| stat.words * 60 / stat.seconds);
-        let values = [span(stat.seconds), dash(speed), grouped(stat.words), stat.days.to_string(), format!("{:.0}%", book.progress * 100.0), stat.last_day.map(date).unwrap_or_default()];
+        let values = [span(stat.seconds), dash(speed), grouped(stat.words), stat.days.to_string(), format!("{:.0}%", book.progress * 100.0), stat.last_day.map(|day| date(day, today)).unwrap_or_default()];
         let cells = COLUMNS.into_iter().zip(values).map(|((_, width, least), value)| text(value).font(tabular(face(13.0, 400.0, 16.0))).color(p.label).w(width).shrink().min_w(least));
         row().key(format!("stats-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).hover_fill(p.hover())
             .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y()
@@ -293,7 +294,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label))
             .child(text(format!("{:.0}% read", book.progress * 100.0)).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
     let left = read.speed().filter(|_| book.reading.minutes_left > 0).map(|speed| span(i64::from(book.reading.minutes_left) * i64::from(WORDS_A_MINUTE) * 60 / speed.max(1)));
-    let days = |day: Option<&i32>| dash(day.map(|day| date(*day)));
+    let days = |day: Option<&i32>| dash(day.map(|day| date(*day, today)));
     let figures = row().w_full().flex_wrap().gaps(28.0, 24.0)
         .child(figure("Time read", span(read.seconds), &p))
         .child(figure("Words a minute", dash(read.speed()), &p))
@@ -318,6 +319,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Datelike;
 
     #[test]
     fn a_book_takes_its_words_at_the_readers_own_pace() {
@@ -328,6 +330,8 @@ mod tests {
         assert_eq!(pace.time_to_read(&book(2, Some(26_600))).as_deref(), Some("1 h 40 min"));
         assert_eq!(pace.time_to_read(&book(3, None)), None);
         assert_eq!(Pace::of(&[]).time_to_read(&book(3, Some(15_000))).as_deref(), Some("1 h 0 min"));
+        let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().num_days_from_ce();
+        assert_eq!([date(day(2026, 12, 12), day(2027, 12, 12)), date(day(2027, 1, 3), day(2027, 12, 12))], ["12 Dec 2026", "3 Jan"]);
         assert_eq!(grouped(-100), "-100");
         assert_eq!(grouped(-1000), "-1,000");
         assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");
