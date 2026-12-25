@@ -1137,4 +1137,44 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    #[test]
+    fn edit_note_in_the_side_panel_takes_the_keys() {
+        for layout in [Layout::Pages, Layout::Scroll] {
+            let (dir, mut rt) = reading("edit", layout);
+            rewrite(&mut rt, |_| "says that a whale is a large fish ".repeat(18));
+            open(&mut rt).show_panel(Some(crate::reader::Panel::Highlights));
+            settle(&mut rt);
+            let r = open(&mut rt);
+            let (column, height) = (r.column(0), r.spread().height);
+            let page = |block: usize, offset: usize| column.page_of(block, offset, 29.0, height);
+            let block = (0..60).find(|&block| page(block, 0) % 2 == 1 && page(block, 600) == page(block, 0) + 1).unwrap();
+            let place = |chapter, block, offset| Place { chapter, block, offset };
+            // The first mark goes on after its spread. The second is of an older version, which made one mark for two chapters.
+            for (start, end) in [(place(0, block, 0), place(0, block, 600)), (place(0, 199, 0), place(1, 0, 10))] {
+                show_mark(&mut rt, start, Place { offset: 5, ..start }, false);
+                let r = open(&mut rt);
+                let id = r.marked.take().unwrap();
+                r.highlights.iter_mut().find(|mark| mark.id == id).unwrap().end = end;
+                r.go(place(0, 100, 0));
+                settle(&mut rt);
+                let (x, y) = rt.find(&format!("mark-{id}")).unwrap();
+                rt.secondary_down(x, y);
+                rt.secondary_up(x, y);
+                rt.frame(0.02);
+                rt.resolve_popup(Some("note")).unwrap();
+                (0..3).for_each(|_| settle(&mut rt));
+                let before = open(&mut rt).place;
+                for typed in ["h", " ", "x"] {
+                    press(&mut rt, Key::Text(typed.into()), false);
+                }
+                let r = open(&mut rt);
+                assert_eq!((r.note.as_ref().unwrap().edit.text.as_str(), r.place), ("h x", before), "{layout:?}");
+                let [_, y, _, h] = rect(&rt, "note-field");
+                assert!(y >= 52.0 && y + h <= 900.0, "{layout:?} {y}");
+                open(&mut rt).note = None;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

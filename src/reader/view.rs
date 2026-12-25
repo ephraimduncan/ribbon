@@ -333,7 +333,7 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
         let page_of = |y: f32| ((y + 0.5) / spread.height) as usize;
         let last_shown = number - number % spread.pages + spread.pages - 1;
         let from = if start.chapter == chapter { column.line_at(start, line)? } else { 0.0 };
-        let to = column.line_at(end, line).filter(|_| end.chapter == chapter)?;
+        let to = if end.chapter == chapter { column.line_at(end, line)? } else { column.height - line };
         // The words can go on after this spread. Then the menu is below its last page.
         let here = page_of(from) <= number && page_of(to).min(last_shown).min(column.pages(spread.height) - 1) == number;
         here.then(|| ((to + line).min(bottom) - top, false))
@@ -1086,7 +1086,7 @@ fn marked(r: &Reader, p: &Palette) -> El {
                         let colours = Tint::ALL.into_iter().fold(PopupMenu::new(), |menu, t| menu.item(PopupItem::new(format!("tint:{}", t as u8), t.name()).checked(t == pen.0)));
                         let strokes = Stroke::ALL.into_iter().fold(PopupMenu::new(), |menu, st| menu.item(PopupItem::new(format!("stroke:{}", st as u8), st.name()).checked(st == pen.1)));
                         let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).submenu("Colour", colours).submenu("Style", strokes).separator().item(PopupItem::new("remove", "Remove highlight"));
-                        tx.popup_menu(menu, press, move |s: &mut App, picked, _| keep(s, |r, lib, _| match picked.as_deref().map(|picked| picked.split_once(':').unwrap_or((picked, ""))) {
+                        tx.popup_menu(menu, press, move |s: &mut App, picked, tx: &mut Tx| keep(s, |r, lib, _| match picked.as_deref().map(|picked| picked.split_once(':').unwrap_or((picked, ""))) {
                             Some(("remove", _)) => r.remove_highlights(lib, &[id]),
                             Some(("tint", n)) => r.repen(lib, id, (n.parse().ok().and_then(|n: usize| Tint::ALL.get(n).copied()).unwrap_or(pen.0), pen.1)),
                             Some(("stroke", n)) => r.repen(lib, id, (pen.0, n.parse().ok().and_then(|n: usize| Stroke::ALL.get(n).copied()).unwrap_or(pen.1))),
@@ -1095,6 +1095,7 @@ fn marked(r: &Reader, p: &Palette) -> El {
                                     r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new(mark.note.clone()) });
                                     let start = mark.start;
                                     r.go(start);
+                                    tx.focus_when_shown("note", false);
                                 }
                                 Ok(())
                             }
