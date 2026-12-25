@@ -78,7 +78,7 @@ Select a reference in a book, for example `John 14:12` or `Luke 22:28, 29`. The 
 
 The name of the chapter at the top of the Bible opens a panel with three lists: **Book**, **Chapter** and **Verse**. The two arrows go to the chapter before and to the chapter after. The short name of the version opens the list of the 31 versions. Ribbon remembers the version and the chapter.
 
-Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
+Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. **Copy** puts the reference and the version below the words, for example `John 14:12 KJV`. Cmd-C copies only the words. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
 
 ## Statistics
 
