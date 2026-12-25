@@ -49,6 +49,21 @@ fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(r) = &mut s.reader else { return false };
+    if matches!(event.key, Key::Up | Key::Down) && event.mods == Default::default() {
+        if r.note.is_some() || r.zoomed.is_some() {
+            return false;
+        }
+        let down = matches!(event.key, Key::Down);
+        if r.look.pages() {
+            view::turn(s, down, tx);
+        } else {
+            r.pause();
+            let line = r.look.line();
+            let offset = r.scroll.get() + if down { line } else { -line };
+            tx.scroll_to_instant("page", 0.0, offset.max(0.0));
+        }
+        return true;
+    }
     let space = matches!(&event.key, Key::Text(t) if t == " ");
     if r.look.layout == Layout::AutoScroll && (r.auto || space) {
         r.auto = space && !r.auto;
