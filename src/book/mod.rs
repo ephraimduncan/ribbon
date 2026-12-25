@@ -334,13 +334,20 @@ pub fn label_of(heading: &str) -> (&str, &str) {
 pub fn numbers_a_part(line: &str) -> bool {
     const PARTS: [&str; 10] = ["chapter", "part", "book", "volume", "section", "act", "scene", "canto", "letter", "appendix"];
     const ALONE: [&str; 7] = ["prologue", "epilogue", "introduction", "preface", "foreword", "afterword", "interlude"];
-    const SPELLED: [&str; 20] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+    const SPELLED: [&str; 19] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+    const TENS: [&str; 8] = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
     let line = line.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-    let number = |word: &str| word.parse::<u32>().is_ok() || roman(word).is_some() || SPELLED.contains(&word);
+    let number = |words: &[&str]| {
+        let word = words.join("-");
+        match word.split_once(['-', '\u{2010}', '\u{2011}']) {
+            Some((ten, one)) => TENS.contains(&ten) && SPELLED[..9].contains(&one),
+            None => word.parse::<u32>().is_ok() || roman(&word).is_some() || SPELLED.contains(&word.as_str()) || TENS.contains(&word.as_str()),
+        }
+    };
     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-        [word] => number(word) || ALONE.contains(word),
-        [part, word] => PARTS.contains(part) && (number(word) || word.len() == 1),
-        _ => false,
+        [word] if ALONE.contains(word) => true,
+        [part, words @ ..] if PARTS.contains(part) => number(words) || matches!(words, [word] if word.len() == 1),
+        words => number(words),
     }
 }
 
@@ -561,5 +568,11 @@ mod tests {
         assert_eq!(label_of("10 Rules\nfor Life"), ("", "10 Rules\nfor Life"));
         assert_eq!(label_of("Avinash K. Dixit\nBarry J. Nalebuff"), ("", "Avinash K. Dixit\nBarry J. Nalebuff"));
         assert_eq!(label_of("Loomings"), ("", "Loomings"));
+        for number in ["Chapter Twenty", "Chapter Twenty-One", "CHAPTER THIRTY TWO.", "Part Forty\u{2011}Three", "Thirty", "Ninety Nine", "Chapter C"] {
+            assert_eq!(label_of(&format!("{number}\nThe Storm")), (number, "The Storm"));
+        }
+        for name in ["Twenty Tales", "Twenty-Ten", "One Two", "Forty Thieves"] {
+            assert_eq!(label_of(&format!("{name}\nThe Storm")).0, "", "{name}");
+        }
     }
 }
