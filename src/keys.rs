@@ -1078,4 +1078,27 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The texts of the elements with this in their path.
+    fn texts(rt: &Runtime<App>, path: &str) -> Vec<String> {
+        rt.elements().into_iter().filter(|e| !e.exiting && e.path.contains(path)).filter_map(|e| e.text).collect()
+    }
+
+    #[test]
+    fn a_number_is_one_time_in_the_contents() {
+        let block = |i| Block { kind: Kind::Para, text: format!("Paragraph {i}"), paragraph: true, ..Block::default() };
+        let rows = |titles: &[&str]| {
+            let toc = titles.iter().enumerate().map(|(i, title)| crate::book::TocEntry { title: title.to_string(), chapter: 0, block: i, depth: 0 }).collect();
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks: (0..100).map(block).collect() }], toc, ..Book::default() };
+            let (dir, mut rt) = opened("numbers", book, Layout::Pages);
+            open(&mut rt).show_panel(Some(crate::reader::Panel::Contents));
+            rt.invalidate();
+            rt.frame(0.2);
+            let rows: Vec<Vec<String>> = (0..titles.len()).map(|i| texts(&rt, &format!("/toc-{i}/"))).collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            rows
+        };
+        assert_eq!(rows(&["1", "Chapter 2", "III."]), [["1", "1"], ["Chapter 2", "1"], ["III.", "1"]]);
+        assert_eq!(rows(&["Prologue", "1", "2. The Storm"]), [["", "Prologue", "1"], ["", "1", "1"], ["2", "The Storm", "1"]]);
+    }
 }

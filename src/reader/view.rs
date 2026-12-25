@@ -1006,7 +1006,7 @@ fn contents(r: &Reader, p: &Palette) -> El {
                 let page = is_laid.then(|| r.page_number(place));
                 memo(format!("toc-{i}"), (r.row.id, page, here, p), || {
                     let (number, parsed_name) = &r.toc_parsed[i];
-                    let number = r.toc_has_numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
+                    let number = r.toc_has_numbers.then(|| number.filter(|_| !parsed_name.is_empty()).map(|n| n.to_string()).unwrap_or_default());
                     let part = r.book.toc.get(i + 1).is_some_and(|next| next.depth > entry.depth);
                     // The row of a part has no column for the number.
                     let name = if part || parsed_name.is_empty() { entry.title.as_str() } else { parsed_name.as_str() };

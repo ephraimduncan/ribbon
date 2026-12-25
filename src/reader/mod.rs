@@ -446,7 +446,7 @@ impl Reader {
             chapter_words_after.push(b_words);
         }
         let toc_parsed: Vec<(Option<u32>, String)> = numbered_toc(&book.toc);
-        let toc_has_numbers = toc_parsed.iter().any(|(n, _)| n.is_some());
+        let toc_has_numbers = toc_parsed.iter().any(|(n, name)| n.is_some() && !name.is_empty());
         let toc_labels: Vec<String> = toc_parsed.iter().map(label).collect();
         let toc_sorted = book.toc.windows(2).all(|w| (w[0].chapter, w[0].block) <= (w[1].chapter, w[1].block));
         let pen = lib.db.setting("pen").and_then(|pen| {
