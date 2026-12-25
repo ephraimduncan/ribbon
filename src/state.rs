@@ -13,6 +13,7 @@ use rune::{Pixels, TextEdit, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::Hasher;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -273,7 +274,7 @@ pub struct App {
     keeping: Arc<AtomicBool>,
     ask_backup: Option<std::sync::mpsc::Sender<()>>,
     backup_seen: Backup,
-    restoring: Option<Receiver<Result<PathBuf, String>>>,
+    restoring: Option<Receiver<Opened>>,
     indexer: Option<Indexer>,
     pub text: Option<TextSearch>,
     pub waker: Option<Waker>,
@@ -293,6 +294,15 @@ fn index_file(root: &Path) -> Option<PathBuf> {
     let mut hasher = crate::hash::FastHasher::default();
     hasher.write(root.as_os_str().as_encoded_bytes());
     Some(rune::dirs::AppDirs::new("Ribbon")?.cache().join("search").join(format!("{:016x}.db", hasher.finish())))
+}
+
+/// A library that is level with its folder, and the trouble to tell the user about.
+type Opened = Result<(Library, Option<String>), String>;
+
+fn open(root: &Path, now: i64) -> Opened {
+    let lib = Library::open(root)?;
+    let trouble = if backup::waits(&lib)? { backup::fill(&lib, now)? } else { lib.sync(now).err() };
+    Ok((lib, trouble))
 }
 
 impl App {
@@ -358,12 +368,14 @@ impl App {
     }
 
     pub fn open_library(&mut self, root: &Path) {
-        let from_backup = !root.join(crate::library::DB_NAME).exists() && root.join(backup::RECORDS).exists();
-        match Library::open(root) {
-            Ok(lib) => {
-                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(()) });
-                if let Err(e) = read {
-                    self.notice = Some(e);
+        self.show_library(open(root, self.time()));
+    }
+
+    fn show_library(&mut self, opened: Opened) {
+        match opened {
+            Ok((lib, trouble)) => {
+                if trouble.is_some() {
+                    self.notice = trouble;
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
@@ -390,13 +402,18 @@ impl App {
 
     pub fn create_library(&mut self) {
         let root = self.location.clone();
-        self.open_library(&root);
-        if self.lib.is_none() || self.demo {
-            return;
+        if root.exists() {
+            return self.open_apart(format!("Opening {}…", self.tilde(&root)), |_| Ok(()));
         }
+        self.open_library(&root);
+        self.remember_library();
+    }
+
+    fn remember_library(&mut self) {
+        let Some(lib) = self.lib.as_ref().filter(|_| !self.demo) else { return };
         let saved = config_file().and_then(|file| {
             std::fs::create_dir_all(file.parent()?).ok()?;
-            std::fs::write(file, serde_json::json!({ "library": root }).to_string()).ok()
+            std::fs::write(file, serde_json::json!({ "library": lib.root }).to_string()).ok()
         });
         if saved.is_none() {
             self.notice = Some("Ribbon could not remember where the library is.".into());
@@ -490,29 +507,34 @@ impl App {
     }
 
     pub fn restore(&mut self, repository: String, books_only: bool) {
+        self.open_apart(format!("Fetching {repository} from GitHub…"), move |into| backup::restore(&repository, into, books_only));
+    }
+
+    /// Opens the library on a thread of its own, because a folder that is new to Ribbon can take long to read.
+    fn open_apart(&mut self, notice: String, fetch: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
         let (send, done) = std::sync::mpsc::channel();
-        let (into, waker) = (self.location.clone(), self.waker.clone());
-        self.notice = Some(format!("Fetching {repository} from GitHub…"));
+        let (root, waker) = (self.location.clone(), self.waker.clone());
+        self.notice = Some(notice);
         self.restoring = Some(done);
         std::thread::spawn(move || {
-            let _ = send.send(backup::restore(&repository, &into, books_only).map(|()| into));
+            let opened = catch_unwind(AssertUnwindSafe(|| fetch(&root).and_then(|()| open(&root, now()))));
+            let _ = send.send(opened.unwrap_or_else(|_| Err("Ribbon could not open the library.".into())));
             if let Some(wake) = waker {
                 wake();
             }
         });
     }
 
+    pub fn is_restoring(&self) -> bool {
+        self.restoring.is_some()
+    }
+
     pub fn finish_restore(&mut self) -> bool {
-        let Some(fetched) = self.restoring.as_ref().and_then(|done| done.try_recv().ok()) else { return false };
+        let Some(opened) = self.restoring.as_ref().and_then(|done| done.try_recv().ok()) else { return false };
         self.restoring = None;
-        match fetched {
-            Ok(root) => {
-                self.notice = None;
-                self.location = root;
-                self.create_library();
-            }
-            Err(e) => self.notice = Some(e),
-        }
+        self.notice = None;
+        self.show_library(opened);
+        self.remember_library();
         true
     }
 

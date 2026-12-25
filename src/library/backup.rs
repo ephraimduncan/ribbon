@@ -1,5 +1,6 @@
 use super::{DB_NAME, Library};
 use crate::hash::{FastMap, FastSet};
+use rusqlite::ErrorCode;
 use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -424,15 +425,19 @@ impl<'de> Deserialize<'de> for JsonSql {
 struct ImportRow(Vec<(Cow<'static, str>, Sql)>);
 
 impl ImportRow {
+    fn get(&self, key: &str) -> Option<&Sql> {
+        self.0.iter().find(|(k, _)| k.as_ref() == key).map(|(_, v)| v)
+    }
+
     fn get_str(&self, key: &str) -> Option<&str> {
-        self.0.iter().find(|(k, _)| k.as_ref() == key).and_then(|(_, v)| match v {
-            Sql::Text(s) => Some(s.as_str()),
+        match self.get(key) {
+            Some(Sql::Text(s)) => Some(s.as_str()),
             _ => None,
-        })
+        }
     }
 
     fn get_ref(&self, key: &str) -> ToSqlOutput<'_> {
-        self.0.iter().find(|(k, _)| k.as_ref() == key).map_or(ToSqlOutput::Borrowed(ValueRef::Null), |(_, v)| sql_ref(v))
+        self.get(key).map_or(ToSqlOutput::Borrowed(ValueRef::Null), sql_ref)
     }
 }
 
@@ -517,9 +522,40 @@ fn sql_ref(v: &Sql) -> ToSqlOutput<'_> {
     })
 }
 
-pub fn import(lib: &Library) -> Result<(), String> {
-    let text = fs::read_to_string(lib.root.join(RECORDS)).map_err(fail)?;
-    let records: ImportRecords = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
+/// Whether the folder has the records of a backup that the database did not take in.
+pub fn waits(lib: &Library) -> Result<bool, String> {
+    Ok(lib.root.join(RECORDS).exists() && lib.db.is_empty().map_err(fail)?)
+}
+
+/// Fills the empty database of a backup, and gives back what is wrong with the records. The library then has only what its books tell.
+pub fn fill(lib: &Library, now: i64) -> Result<Option<String>, String> {
+    let trouble = import(lib, now)?;
+    if trouble.is_some() {
+        let whole = lib.db.conn.unchecked_transaction().map_err(fail)?;
+        lib.sync(now)?;
+        whole.commit().map_err(fail)?;
+    }
+    Ok(trouble)
+}
+
+/// The path and the size of each book whose cover and fields are all in the backup.
+fn described<'a>(records: &'a ImportRecords, covers: &FastSet<String>) -> FastMap<&'a str, u64> {
+    let whole = |book: &&ImportRow| ABOUT_A_BOOK.iter().chain(&["format", "size", "words"]).all(|field| book.get(field).is_some());
+    let sized = |book: &'a ImportRow| {
+        let (Some(path), Some(Sql::Integer(size))) = (book.get_str("path"), book.get("size")) else { return None };
+        covers.contains(&cover_file(path)).then_some((path, *size as u64))
+    };
+    records.books.iter().filter(whole).filter_map(sized).collect()
+}
+
+/// Puts the books and the records in the database, or gives back what is wrong with the records.
+/// It is one transaction. After a stop in the middle the database is still empty, so the next opening does it again.
+fn import(lib: &Library, now: i64) -> Result<Option<String>, String> {
+    let text = fs::read_to_string(lib.root.join(RECORDS)).map_err(fail);
+    let records: ImportRecords = match text.and_then(|text| serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))) {
+        Ok(records) => records,
+        Err(why) => return Ok(Some(why)),
+    };
     let conn = &lib.db.conn;
     let known = |table: &str| -> rusqlite::Result<BTreeSet<String>> {
         conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |row| row.get(0))?.collect()
@@ -716,12 +752,14 @@ pub fn import(lib: &Library) -> Result<(), String> {
         }
         Ok(())
     };
-    conn.execute_batch("BEGIN").map_err(fail)?;
+    let whole = conn.unchecked_transaction().map_err(fail)?;
+    lib.sync_described(&described(&records, &cover_files), now)?;
     match write() {
-        Ok(()) => conn.execute_batch("COMMIT").map_err(fail),
+        Ok(()) => whole.commit().map(|()| None).map_err(fail),
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(format!("Could not read {RECORDS}: {e}"))
+            let why = format!("Could not read {RECORDS}: {e}");
+            // Any other error is not about the records, and the user can try again.
+            if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) { Ok(Some(why)) } else { Err(why) }
         }
     }
 }
@@ -827,7 +865,7 @@ fn only_books(root: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::book::Meta;
-    use crate::library::db::{Highlight, Place, Read, Status};
+    use crate::library::db::{Bookmark, Highlight, Place, Read, Status};
     use serde_json::{Value, json};
 
     const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
@@ -862,8 +900,7 @@ mod tests {
         run(&scratch, "git", &["clone", "-q", &remote.to_string_lossy(), "second"]).unwrap();
         assert!(!second.join(DB_NAME).exists());
         let copy = Library::open(&second).unwrap();
-        copy.sync(30).unwrap();
-        import(&copy).unwrap();
+        assert_eq!(fill(&copy, 30).unwrap(), None);
         let books = copy.db.books().unwrap();
         assert_eq!((books[0].path.as_str(), books[0].added, books[0].has_cover), ("Sea stories/heart.fb2", 10, true));
         assert_eq!(books[0].custom.values().next().map(String::as_str), Some("Gutenberg"));
@@ -899,10 +936,111 @@ mod tests {
         records["cells"] = json!([{"book": "A/B.fb2", "col": "Missing", "value": "x"}]);
         records["tags"] = json!([{"book": "A/B.fb2", "tag": "sea"}]);
         fs::write(scratch.join(RECORDS), serde_json::to_string(&records).unwrap()).unwrap();
-        import(&lib).unwrap();
+        assert_eq!(import(&lib, 10).unwrap(), None);
         let b = lib.db.books().unwrap().into_iter().find(|b| b.path == "A/B.fb2").unwrap();
         assert_eq!(b.tags, ["sea"]);
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// Two books with covers, with all that a reader adds to them, and their backup in the folder.
+    fn backed_up(name: &str) -> (Library, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("ribbon-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lib = Library::open(&root).unwrap();
+        let mut cover = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(200, 300, |x, y| image::Rgb([(x * y) as u8, (x ^ y) as u8, (x * 7 + y * 13) as u8])).write_to(&mut cover, image::ImageFormat::Jpeg).unwrap();
+        let cover = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, cover.into_inner());
+        for file in ["heart.fb2", "lord.fb2"] {
+            let with_cover = BOOK.replace("</title-info>", "<coverpage><image l:href=\"#c\"/></coverpage></title-info>").replace("</FictionBook>", &format!("<binary id=\"c\" content-type=\"image/jpeg\">{cover}</binary></FictionBook>"));
+            fs::write(root.join(file), with_cover).unwrap();
+        }
+        lib.sync(10).unwrap();
+        let place = Place { chapter: 0, block: 0, offset: 4 };
+        let column = lib.db.add_column("Source").unwrap();
+        for book in lib.db.books().unwrap() {
+            assert!(book.has_cover && book.words.is_some());
+            lib.db.set_meta(book.id, &Meta { title: format!("My {}", book.path), tags: vec!["sea".into()], ..Meta::default() }).unwrap();
+            lib.db.save_place(book.id, place, 0.5, &Default::default(), 20).unwrap();
+            lib.db.add_highlight(&Highlight { book: book.id, start: place, end: place, text: "Nellie".into(), note: "A yawl. ".repeat(5_000), created: 20, ..Highlight::default() }).unwrap();
+            lib.db.add_bookmark(&Bookmark { book: book.id, place, created: 20, ..Bookmark::default() }).unwrap();
+            lib.db.add_reading(Read { book: book.id, day: 739_000, seconds: 600, words: 2_400 }).unwrap();
+            lib.db.set_cell(book.id, column, "Gutenberg").unwrap();
+        }
+        lib.db.save_search("Sea", "tag:sea").unwrap();
+        lib.db.set_setting("layout", "table").unwrap();
+        export(&lib).unwrap();
+        (lib, root)
+    }
+
+    fn without_database(lib: Library) -> Library {
+        let root = lib.root.clone();
+        drop(lib);
+        fs::remove_file(root.join(DB_NAME)).unwrap();
+        Library::open(&root).unwrap()
+    }
+
+    fn rows(lib: &Library) -> Vec<String> {
+        let dump = |table: &str| {
+            let mut all = lib.db.conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2")).unwrap();
+            let width = all.column_count();
+            all.query_map([], |row| (0..width).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<Sql>>>()).unwrap().map(|row| format!("{table} {:?}", row.unwrap())).collect::<Vec<_>>()
+        };
+        ["books", "tags", "columns", "cells", "highlights", "bookmarks", "reading", "searches", "settings"].into_iter().flat_map(dump).collect()
+    }
+
+    #[test]
+    fn a_restored_library_has_the_rows_that_it_had() {
+        let (lib, root) = backed_up("same-rows");
+        let before = rows(&lib);
+        let copy = without_database(lib);
+        assert_eq!(fill(&copy, 30).unwrap(), None);
+        assert!(rows(&copy) == before);
+
+        // What a backup does not tell comes from the book.
+        fs::remove_file(root.join(COVERS).join("heart.fb2.jpg")).unwrap();
+        let mut records: Value = serde_json::from_str(&fs::read_to_string(root.join(RECORDS)).unwrap()).unwrap();
+        records["books"][1].as_object_mut().unwrap().remove("words");
+        fs::write(root.join(RECORDS), records.to_string()).unwrap();
+        let copy = without_database(copy);
+        assert_eq!(fill(&copy, 30).unwrap(), None);
+        assert!(rows(&copy) == before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restore_that_stopped_is_whole_after_the_next_opening() {
+        let (lib, root) = backed_up("stopped");
+        let before = rows(&lib);
+        let copy = without_database(lib);
+        for pages in (1..).step_by(4) {
+            // A full disk stops the work a little later each time.
+            let used: i64 = copy.db.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            copy.db.conn.query_row(&format!("PRAGMA max_page_count = {}", used + pages), [], |_| Ok(())).unwrap();
+            assert!(waits(&copy).unwrap());
+            if fill(&copy, 30).is_ok() {
+                assert!(pages > 1);
+                break;
+            }
+            assert!(copy.db.books().unwrap().is_empty());
+        }
+        assert!(!waits(&copy).unwrap());
+        assert!(rows(&copy) == before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn broken_records_leave_the_books_of_the_folder() {
+        let (lib, root) = backed_up("broken-records");
+        let mut records: Value = serde_json::from_str(&fs::read_to_string(root.join(RECORDS)).unwrap()).unwrap();
+        records["books"][1]["title"] = Value::Null;
+        fs::write(root.join(RECORDS), records.to_string()).unwrap();
+        let copy = without_database(lib);
+        assert!(fill(&copy, 30).unwrap().is_some_and(|why| why.starts_with("Could not read library.json")));
+        let books = copy.db.books().unwrap();
+        assert_eq!(books.len(), 2);
+        assert!(books.iter().all(|b| b.title == "Heart of Darkness" && b.has_cover && b.words.is_some()));
+        assert!(!waits(&copy).unwrap());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -931,8 +1069,7 @@ mod tests {
 
         assert!(!second.join(".git").exists(), "the copy must not go to the first reader's GitHub");
         let copy = Library::open(&second).unwrap();
-        copy.sync(30).unwrap();
-        import(&copy).unwrap();
+        assert_eq!(fill(&copy, 30).unwrap(), None);
         let books = copy.db.books().unwrap();
         assert_eq!((books[0].title.as_str(), books[0].tags.as_slice(), books[0].has_cover), ("Heart of Darkness (1899)", ["sea".to_string()].as_slice(), true));
         assert_eq!((books[0].status, books[0].rating, books[0].added), (Status::None, 0, 30));
