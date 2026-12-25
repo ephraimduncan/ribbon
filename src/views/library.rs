@@ -352,7 +352,7 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
     let titles = col().gap(6.0)
         .child(text(&book.title).font(tracked(face(34.0, 400.0, 40.0), -0.015)).color(p.ink).w_full().wrap().max_lines(2))
-        .child(text(&book.author).font(face(15.0, 400.0, 22.0)).color(p.label));
+        .child(text(&book.author).font(face(15.0, 400.0, 22.0)).color(p.label).w_full().truncate());
     let bar = row().w_full().h(2.0).fill(p.hairline).child(el().w_frac(book.progress.clamp(0.0, 1.0) as f32).min_w(2.0).h(2.0).fill(theme::ribbon()));
     let r = &book.reading;
     let pages = if r.pages == 0 { String::new() } else { [format!("Page {} of {}", r.page, r.pages), time_left(r.minutes_left)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ") };
@@ -520,7 +520,7 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
     let time_str = s.index.pace.time_to_read(book).unwrap_or_default();
     let mut line = ui::focusable(row().key(format!("row-{id}")).role("row")).focus_ring(2.0, -2.0, p.ink).h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(row().key("check").role("checkbox").label(book.title.clone()).checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
-        .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
+        .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate().a11y_hidden()))
         .child(narrows(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink())))
         .child(narrows(row().w(170.0).pr(12.0).child(muted(&series, 13.0, p, true).shrink())))
         .child(narrows(row().w(160.0).pr(12.0).child(muted(&book.tags.join(", "), 12.0, p, false).shrink())))
@@ -615,7 +615,7 @@ fn quote(h: &Highlight, p: &Palette) -> El {
         parts.push(format!("page {}", h.page));
     }
     parts.push(day(h.created));
-    let mut block = ui::focusable(col().key(format!("highlight-{}", h.id)).role("link")).radius(theme::RADIUS_CONTROL).focus_ring(2.0, 6.0, p.ink).gap(8.0)
+    let mut block = ui::focusable(col().key(format!("highlight-{}", h.id)).role("link")).press_on_return().radius(theme::RADIUS_CONTROL).focus_ring(2.0, 6.0, p.ink).gap(8.0)
         .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap());
     if !h.note.is_empty() {
         let note = format!("Note. {}", h.note);
