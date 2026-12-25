@@ -16,7 +16,7 @@ pub const OPEN_LIBRARY: &str = "Open Library";
 pub const LIBGEN: &str = "Library Genesis";
 /// Library Genesis mirrors come and go.
 const LIBGEN_SITE: &str = "https://libgen.li";
-const AGENT: &str = "Ribbon/0.1 (ebook reader)";
+pub const AGENT: &str = concat!("Ribbon/", env!("CARGO_PKG_VERSION"), " (ebook reader)");
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Match {

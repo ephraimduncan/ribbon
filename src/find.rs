@@ -1,4 +1,5 @@
 use crate::book::html::{self, Token};
+use crate::fetch::AGENT;
 use crate::state::{App, Nav};
 use crate::theme::{Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
 use crate::ui;
@@ -8,7 +9,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 pub const SOURCE: &str = "Project Gutenberg";
 const SITE: &str = "https://www.gutenberg.org";
-const AGENT: &str = "Ribbon/0.1 (ebook reader)";
 const EPUB: &str = "application/epub+zip";
 
 #[derive(Clone, Debug, Default, PartialEq)]
