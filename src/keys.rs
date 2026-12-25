@@ -1150,12 +1150,14 @@ mod tests {
             let page = |block: usize, offset: usize| column.page_of(block, offset, 29.0, height);
             let block = (0..60).find(|&block| page(block, 0) % 2 == 1 && page(block, 600) == page(block, 0) + 1).unwrap();
             let place = |chapter, block, offset| Place { chapter, block, offset };
-            // The first mark goes on after its spread. The second is of an older version, which made one mark for two chapters.
-            for (start, end) in [(place(0, block, 0), place(0, block, 600)), (place(0, 199, 0), place(1, 0, 10))] {
-                show_mark(&mut rt, start, Place { offset: 5, ..start }, false);
+            // The first mark goes on after its spread. The others are of an older version, which made one mark for two chapters
+            // and read more text.
+            for (start, end) in [(place(0, block, 0), place(0, block, 600)), (place(0, 199, 0), place(1, 0, 10)), (place(1, 40, 0), place(1, 40, 10))] {
+                show_mark(&mut rt, Place::default(), place(0, 0, 5), false);
                 let r = open(&mut rt);
                 let id = r.marked.take().unwrap();
-                r.highlights.iter_mut().find(|mark| mark.id == id).unwrap().end = end;
+                let mark = r.highlights.iter_mut().find(|mark| mark.id == id).unwrap();
+                (mark.start, mark.end) = (start, end);
                 r.go(place(0, 100, 0));
                 settle(&mut rt);
                 let (x, y) = rt.find(&format!("mark-{id}")).unwrap();

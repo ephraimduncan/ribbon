@@ -377,6 +377,8 @@ fn selectable(e: El, r: &Reader) -> El {
 fn floating(r: &Reader, last: impl Fn(Place, Place) -> Option<(f32, bool)>) -> Vec<El> {
     let mark = r.note.as_ref().map(|draft| draft.highlight).or(r.marked).and_then(|id| r.highlights.iter().find(|h| h.id == id));
     let Some((start, end)) = mark.map(|mark| (mark.start, mark.end)).or(r.picked.as_ref().map(|picked| (picked.start, picked.end))) else { return Vec::new() };
+    // A mark of an older version of Ribbon can be after the end of the text.
+    let (start, end) = (r.clamp_place(start), r.clamp_place(end));
     let Some((bottom, held)) = last(start, Place { offset: end.offset.saturating_sub(1), ..end }) else { return Vec::new() };
     let menu = match &r.note {
         Some(draft) if mark.is_some() => note_field(draft),
