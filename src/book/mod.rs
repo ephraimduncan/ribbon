@@ -6,7 +6,6 @@ mod sheets;
 
 pub use html::{Block, Kind, Mark};
 use crate::hash::FastMap;
-use base64::Engine;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -194,8 +193,10 @@ impl ImageStore {
                     let mut raw = vec![0u8; take];
                     f.read_exact(&mut raw).ok()?;
                     raw.retain(|b| *b > b' ');
-                    let dec_len = if take < size { raw.len() & !3 } else { raw.len() };
-                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&raw[..dec_len])
+                    if take < size {
+                        raw.truncate(raw.len() & !3);
+                    }
+                    if let Some(decoded) = fb2::decode_base64(&raw)
                         && let Some(dims) = dimensions_from_bytes(&decoded)
                     {
                         return Some(dims);
@@ -493,6 +494,7 @@ pub fn count_words(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use image::{ImageFormat, RgbaImage};
 
     #[test]

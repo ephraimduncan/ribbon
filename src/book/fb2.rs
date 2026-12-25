@@ -2,6 +2,8 @@ use super::html::{self, Token};
 use super::{Book, Chapter, ImageStore, Meta, read_parts, unread, year};
 use crate::hash::FastMap;
 use base64::Engine;
+use base64::alphabet::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use std::borrow::Cow;
 
 pub fn read(bytes: &[u8]) -> Result<Book, String> {
@@ -64,11 +66,14 @@ fn picture(bytes: &[u8], binaries: &Binaries, id: &str) -> Option<Vec<u8>> {
     decode_base64(bytes.get(start as usize..start as usize + len)?).filter(|picture| !picture.is_empty())
 }
 
+/// Some files leave out the `=` signs at the end.
+const BASE64: GeneralPurpose = GeneralPurpose::new(&STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent).with_decode_allow_trailing_bits(true));
+
 /// Reads base64 with spaces in it, or with the zero bytes that UTF-16 puts between the letters.
 pub(super) fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
     let mut packed = Vec::with_capacity(raw.len());
     packed.extend(raw.iter().copied().filter(|b| *b > b' '));
-    base64::engine::general_purpose::STANDARD.decode(&packed).ok()
+    BASE64.decode(&packed).ok()
 }
 
 type Binaries = FastMap<String, (u64, usize)>;
@@ -496,6 +501,13 @@ mod tests {
             assert_eq!(texts(&bytes), ["One."]);
             let pictures = ["a", "b"].map(|id| picture(&bytes, &split(&bytes).1, id));
             assert_eq!(pictures, [Some(b"hello".to_vec()), Some(b"world".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn a_picture_opens_without_the_signs_at_the_end_of_its_base64() {
+        for (letters, bytes) in [("aGVsbG8=", "hello"), ("aGVsbG8", "hello"), ("aGVs\nbA", "hell"), ("aGVsbG8h", "hello!")] {
+            assert_eq!(decode_base64(letters.as_bytes()).as_deref(), Some(bytes.as_bytes()), "{letters}");
         }
     }
 }
