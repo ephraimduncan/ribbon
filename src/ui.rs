@@ -183,9 +183,9 @@ pub fn search_field(key: &'static str, edit: &TextEdit, hint: &'static str, widt
     field
 }
 
-pub fn field(key: impl Into<String>, edit: &TextEdit, hint: &str, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
+pub fn field(key: impl Into<String>, name: &str, edit: &TextEdit, hint: &str, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
     let p = Palette::day();
-    let input = text_input(edit, face(13.0, 400.0, 16.0)).key(key).label(hint).placeholder(hint, p.label).color(p.ink).grow(1.0).min_w(0.0).single_line().on_edit(bind);
+    let input = text_input(edit, face(13.0, 400.0, 16.0)).key(key).label(name).placeholder(hint, p.label).color(p.ink).grow(1.0).min_w(0.0).single_line().on_edit(bind);
     row().grow(1.0).h(32.0).px(12.0).center_y().radius(RADIUS_CONTROL).fill(p.wall).box_shadow(theme::inner_edge(p.field_edge())).focus_within_ring(2.0, 2.0, p.ink).child(input)
 }
 

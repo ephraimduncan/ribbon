@@ -63,7 +63,7 @@ fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
         _ => None,
     };
     let about = about.map(|words| text(words).font(face(13.0, 400.0, 19.0)).color(Palette::day().ink).w_full().wrap());
-    let field = ui::field("name", edit, hint, |s: &mut App| match &mut s.sheet {
+    let field = ui::field("name", hint, edit, hint, |s: &mut App| match &mut s.sheet {
         Some(Sheet::Name(_, edit)) => edit,
         _ => &mut s.search,
     });
@@ -84,7 +84,7 @@ fn edit(s: &App, f: &EditForm) -> El {
     let hint = if many { "Leave as it is" } else { "" };
     macro_rules! field {
         ($key:literal, $name:literal, $field:ident) => {
-            ui::form_row($name, ui::field($key, &f.$field, hint, |s: &mut App| match &mut s.sheet {
+            ui::form_row($name, ui::field($key, $name, &f.$field, hint, |s: &mut App| match &mut s.sheet {
                 Some(Sheet::Edit(form)) => &mut form.$field,
                 _ => &mut s.search,
             }))
@@ -116,7 +116,7 @@ fn edit(s: &App, f: &EditForm) -> El {
         .child(ui::form_row("Rating", rating))
         .child(ui::form_row("Status", status));
     for (i, (id, name, edit)) in f.columns.iter().enumerate() {
-        let field = ui::field(format!("edit-column-{id}"), edit, hint, move |s: &mut App| match &mut s.sheet {
+        let field = ui::field(format!("edit-column-{id}"), name, edit, hint, move |s: &mut App| match &mut s.sheet {
             Some(Sheet::Edit(form)) if i < form.columns.len() => &mut form.columns[i].2,
             _ => &mut s.search,
         });
