@@ -528,7 +528,7 @@ fn toc_links_at(text: &str, mut toc_at: usize) -> Vec<(String, usize)> {
             }
             Token::Text(raw) | Token::Literal(raw) => {
                 if let Some((_, title)) = &mut link {
-                    title.push_str(&html_escape::decode_html_entities(raw));
+                    title.push_str(&html::decoded(raw));
                 }
             }
             _ => {}

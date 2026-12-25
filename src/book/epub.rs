@@ -190,7 +190,7 @@ impl Package {
                 },
                 Token::Text(raw) | Token::Literal(raw) => {
                     let Some((name, refines)) = &field else { continue };
-                    let value = html::squash(&html_escape::decode_html_entities(raw));
+                    let value = html::squash(&html::decoded(raw));
                     if value.is_empty() {
                         continue;
                     }
@@ -286,7 +286,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
             },
             Token::Text(raw) => {
                 if let Some(label) = &mut label {
-                    label.push_str(&html_escape::decode_html_entities(raw));
+                    label.push_str(&html::decoded(raw));
                 }
             }
             Token::Literal(text) => {

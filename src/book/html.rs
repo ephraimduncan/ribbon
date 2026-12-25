@@ -52,14 +52,73 @@ impl<'a> Tag<'a> {
     }
 }
 
+/// The words of a book with their entities read as a browser reads them. The `;` can be missing, and 128 to 159 are characters of Windows.
+pub fn decoded(raw: &str) -> Cow<'_, str> {
+    decode(raw, true)
+}
+
 #[inline]
 fn decode_attr(value: &str) -> Option<Cow<'_, str>> {
-    if find_byte(value.as_bytes(), b'&').is_some() {
-        Some(html_escape::decode_html_entities(value))
-    } else {
-        Some(Cow::Borrowed(value))
-    }
+    Some(decode(value, false))
 }
+
+#[inline]
+fn decode(raw: &str, in_text: bool) -> Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    let Some(first) = find_byte(bytes, b'&') else { return Cow::Borrowed(raw) };
+    let mut out = String::with_capacity(raw.len());
+    let (mut done, mut next) = (0, Some(first));
+    while let Some(at) = next {
+        out.push_str(&raw[done..at]);
+        let len = entity(&raw[at + 1..], in_text, &mut out);
+        done = at + len.map_or(0, |len| len + 1);
+        let from = done.max(at + 1);
+        next = find_byte(&bytes[from..], b'&').map(|rel| from + rel);
+    }
+    out.push_str(&raw[done..]);
+    Cow::Owned(out)
+}
+
+/// Writes what the entity after an `&` stands for, and gives its length.
+fn entity(rest: &str, in_text: bool, out: &mut String) -> Option<usize> {
+    if let Some(number) = rest.strip_prefix('#') {
+        let (digits, radix) = number.strip_prefix(['x', 'X']).map_or((number, 10), |hex| (hex, 16));
+        let after = digits.trim_start_matches(|c: char| c.is_digit(radix));
+        let code = u32::from_str_radix(&digits[..digits.len() - after.len()], radix).ok()?;
+        match char::from_u32(code)? {
+            '\u{80}'..='\u{9f}' => out.push_str(&encoding_rs::WINDOWS_1252.decode_without_bom_handling(&[code as u8]).0),
+            c if c >= ' ' || c.is_ascii_whitespace() => out.push(c),
+            _ => return None,
+        }
+        return Some(rest.len() - after.strip_prefix(';').unwrap_or(after).len());
+    }
+    let after = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    let name = &rest[..rest.len() - after.len()];
+    let named = |name: &str| html_escape::NAMED_ENTITIES.binary_search_by(|(known, _)| (*known).cmp(name.as_bytes())).ok().map(|at| html_escape::NAMED_ENTITIES[at].1);
+    if after.starts_with(';')
+        && let Some(text) = named(name)
+    {
+        out.push_str(text);
+        return Some(name.len() + 1);
+    }
+    // In an address, `&copy=2` is a name and its value.
+    if after.starts_with('=') {
+        return None;
+    }
+    let shortest = if in_text { 2 } else { name.len().max(2) };
+    let len = (shortest..=name.len().min(6)).rev().find(|len| BARE_ENTITIES.contains(&&name[..*len]))?;
+    out.push_str(named(&name[..len])?);
+    Some(len)
+}
+
+/// The entities that HTML also reads with no `;`.
+const BARE_ENTITIES: [&str; 106] = [
+    "AElig", "AMP", "Aacute", "Acirc", "Agrave", "Aring", "Atilde", "Auml", "COPY", "Ccedil", "ETH", "Eacute", "Ecirc", "Egrave", "Euml", "GT", "Iacute", "Icirc", "Igrave", "Iuml", "LT",
+    "Ntilde", "Oacute", "Ocirc", "Ograve", "Oslash", "Otilde", "Ouml", "QUOT", "REG", "THORN", "Uacute", "Ucirc", "Ugrave", "Uuml", "Yacute", "aacute", "acirc", "acute", "aelig", "agrave", "amp",
+    "aring", "atilde", "auml", "brvbar", "ccedil", "cedil", "cent", "copy", "curren", "deg", "divide", "eacute", "ecirc", "egrave", "eth", "euml", "frac12", "frac14", "frac34", "gt", "iacute",
+    "icirc", "iexcl", "igrave", "iquest", "iuml", "laquo", "lt", "macr", "micro", "middot", "nbsp", "not", "ntilde", "oacute", "ocirc", "ograve", "ordf", "ordm", "oslash", "otilde", "ouml",
+    "para", "plusmn", "pound", "quot", "raquo", "reg", "sect", "shy", "sup1", "sup2", "sup3", "szlig", "thorn", "times", "uacute", "ucirc", "ugrave", "uml", "uuml", "yacute", "yen", "yuml",
+];
 
 #[inline]
 fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> bool) {
@@ -1720,7 +1779,7 @@ impl<'a, 's> Builder<'a, 's> {
     fn quote_marks(&self, rest: Tokens<'a>) -> Option<(&'static str, char)> {
         let (marks, typed) = if self.open.iter().all(|open| open.name != "q") { (("“", '”'), ['“', '„', '«', '»', '"']) } else { (("‘", '’'), ['‘', '‚', '‹', '›', '\'']) };
         let first = rest.map_while(|token| match token {
-            Token::Text(text) => Some(html_escape::decode_html_entities(text)),
+            Token::Text(text) => Some(decoded(text)),
             Token::Literal(text) => Some(Cow::Borrowed(text)),
             Token::Tag(tag) => (tag.name != "q").then_some(Cow::Borrowed("")),
         }).find(|text| !text.trim().is_empty());
@@ -1915,7 +1974,7 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     fn text(&mut self, raw: &str, literal: bool) {
-        let decode = || if !literal && find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
+        let decode = || if literal { Cow::Borrowed(raw) } else { decoded(raw) };
         if self.in_title {
             let decoded = decode();
             let title = decoded.trim();
@@ -2340,7 +2399,7 @@ fn formula<'a>(math: &Tag<'a>, rest: Tokens<'a>) -> String {
     };
     for token in rest {
         let (raw, tag) = match token {
-            Token::Text(text) => (html_escape::decode_html_entities(text), None),
+            Token::Text(text) => (decoded(text), None),
             Token::Literal(text) => (Cow::Borrowed(text), None),
             Token::Tag(tag) => (Cow::Borrowed(""), Some(tag)),
         };
@@ -3049,6 +3108,23 @@ mod tests {
         }
         let texts: Vec<_> = blocks("<ol><li/><li>x</li><li/></ol><p>y</p>").blocks.into_iter().map(|b| b.text).collect();
         assert_eq!(texts, ["2. x", "y"]);
+    }
+
+    #[test]
+    fn entities_read_as_in_a_browser() {
+        for (raw, text, value) in [
+            ("&#147;Don&#146;t&#x94; &#151; he said&#133;", "“Don’t” — he said…", "“Don’t” — he said…"),
+            ("&#8220;x&#8221 &#xe9t&#129;", "“x” ét\u{81}", "“x” ét\u{81}"),
+            ("Smith &amp Sons, caf&eacute au lait&nbsp", "Smith & Sons, café au lait\u{a0}", "Smith & Sons, café au lait\u{a0}"),
+            ("&eacutet&eacute;, &notit; &notin; &copy2", "été, ¬it; ∉ ©2", "&eacutet\u{e9}, &notit; ∉ &copy2"),
+            ("?a=1&copy=2&section=3&amp;x&lt", "?a=1&copy=2&section=3&x<", "?a=1&copy=2&section=3&x<"),
+            ("&amp;nbsp &amp;#146;", "&nbsp &#146;", "&nbsp &#146;"),
+            ("R&D && &; &# &#; &#x; &#0; &#1; &#99999999999; &hellip &é&", "R&D && &; &# &#; &#x; &#0; &#1; &#99999999999; &hellip &é&", "R&D && &; &# &#; &#x; &#0; &#1; &#99999999999; &hellip &é&"),
+        ] {
+            assert_eq!((decoded(raw).as_ref(), decode_attr(raw).as_deref()), (text, Some(value)), "{raw}");
+        }
+        let p = blocks("<title>Bob&#146;s</title><p>Wait&#133;what</p><p>&nbsp</p><p>x</p>");
+        assert_eq!((p.title.as_deref(), p.blocks.len(), p.blocks[0].text.as_str()), (Some("Bob’s"), 2, "Wait…what"));
     }
 
     #[test]
