@@ -57,12 +57,19 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
         .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
 }
 
+const ELSEWHERE: &str = "There are places in other books. Choose “All books” in the menu beside the field to see them.";
+
 fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
     let shelved = |book: BookId| s.book(book).filter(|row| t.shelf.as_deref().is_none_or(|shelf| row.shelf() == shelf));
+    let elsewhere = found.books().into_iter().any(|book| s.book(book).is_some());
+    let here = if t.shelf.as_deref() == Some("") { "outside the shelves" } else { "on this shelf" };
     let (head, groups): (El, Vec<El>) = match found {
         Found::Places(books) => {
             let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
             let places: usize = books.iter().map(|(_, b)| b.count).sum();
+            if books.is_empty() && elsewhere {
+                return nothing(&format!("No paragraph {here} has all of these words."), ELSEWHERE, p);
+            }
             if books.is_empty() {
                 return nothing("No paragraph has all of these words.", "Try fewer words. Put words in quotation marks only when they must be in that order.", p);
             }
@@ -79,6 +86,9 @@ fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
         Found::Quotes(passage, books) => {
             let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
             let label = passage.label();
+            if books.is_empty() && elsewhere {
+                return nothing(&format!("No book {here} quotes {label}."), ELSEWHERE, p);
+            }
             if books.is_empty() {
                 return nothing(&format!("No book quotes {label}."), "Ribbon looks for a reference with a chapter and a verse, such as John 14:12, in the text of each book.", p);
             }
