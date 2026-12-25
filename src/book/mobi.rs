@@ -39,6 +39,7 @@ struct File<'a> {
     huff: (usize, usize),
     fragments: usize,
     skeletons: usize,
+    language: usize,
     trailers: usize,
     name: String,
     exth: Vec<(u32, &'a [u8])>,
@@ -81,6 +82,7 @@ impl<'a> File<'a> {
             huff: (word(112).unwrap_or(0), word(116).unwrap_or(0)),
             fragments: word(248).unwrap_or(NO_RECORD),
             skeletons: word(252).unwrap_or(NO_RECORD),
+            language: word(92).unwrap_or(0) & 0xFF,
             trailers: if length >= 0xE4 { be16(head, 0xF2).unwrap_or(0) } else { 0 },
             starts,
             name,
@@ -391,7 +393,11 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         author: file.exth(EXTH_AUTHOR).collect::<Vec<_>>().join(", "),
         description: html::squash(&html::blocks(&first(EXTH_DESCRIPTION)).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
         published: year(&first(EXTH_DATE)),
-        language: first(EXTH_LANGUAGE),
+        language: match file.language {
+            // The low byte of a Windows locale. A language that is not English must not be hyphenated as English.
+            locale if locale != 0 && first(EXTH_LANGUAGE).is_empty() => if locale == 9 { "en" } else { "und" }.to_string(),
+            _ => first(EXTH_LANGUAGE),
+        },
         tags: file.exth(EXTH_SUBJECT).collect(),
         ..Meta::default()
     };
@@ -936,5 +942,20 @@ mod tests {
     fn a_position_before_the_first_block_opens_that_block() {
         let body = "<html><body><div><p><a filepos=0000000006>Go</a></p></div></body></html>";
         assert_eq!(read(mobi(&[body.as_bytes()], 0, 65001)).unwrap().chapters[0].blocks[0].links[0].to, Some((0, 0)));
+    }
+
+    #[test]
+    fn the_year_and_the_language_come_from_the_header() {
+        let about = |exth: &[(u32, &[u8])], locale: u8| {
+            let mut file = mobi_about(&[b"<p>One</p>"], 0, 65001, b"Title", exth);
+            let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
+            file[head + 94..head + 96].copy_from_slice(&[4, locale]);
+            read(file).unwrap().meta
+        };
+        for date in ["2010-03-15T00:00:00+00:00", "15 March 2010", "03/15/2010", "March 2010"] {
+            assert_eq!(about(&[(EXTH_DATE, date.as_bytes())], 0).published, "2010", "{date}");
+        }
+        assert_eq!(about(&[(EXTH_LANGUAGE, b"fr")], 9).language, "fr");
+        assert_eq!([0, 9, 12].map(|locale| about(&[(EXTH_LANGUAGE, b"")], locale).language), ["", "en", "und"]);
     }
 }
