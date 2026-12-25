@@ -905,7 +905,7 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
         Some(Panel::Bookmarks) => bookmarks(r, p),
         Some(Panel::Highlights) => marked(r, p),
         Some(Panel::Search) => found(r),
-        _ => contents(r),
+        _ => contents(r, p),
     };
     let mut side = col().key("side").w(SIDE).h_full().px(12.0).pt(16.0).gap(12.0).border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
     if r.panel != Some(Panel::Search) {
@@ -982,7 +982,10 @@ fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
         .child(page)
 }
 
-fn contents(r: &Reader) -> El {
+fn contents(r: &Reader, p: &Palette) -> El {
+    if r.book.toc.is_empty() {
+        return col().w_full().child(empty_list("This book has no contents list.", p));
+    }
     let list = col()
         .key("contents")
         .w_full()
