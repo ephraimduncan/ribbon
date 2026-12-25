@@ -1,4 +1,4 @@
-use super::{cover, plural};
+use super::{cover, notice, plural};
 use crate::library::db::{BookId, BookRow};
 use crate::library::text::{Hit, Progress};
 use crate::state::App;
@@ -21,7 +21,7 @@ const BEST: usize = 3;
 
 pub(super) fn page(s: &App, p: &Palette) -> El {
     let Some(t) = &s.text else {
-        return super::library::main("text", 28.0).child(words("Ribbon reads the text of the books when the library opens.", p));
+        return super::library::main("text", 28.0).children(notice(s)).child(words("Ribbon reads the text of the books when the library opens.", p));
     };
     let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of);
     let toolbar = row().key("toolbar").h(32.0).center_y().gap(12.0).window_drag().child(field).child(shelf_choice(t, p));
@@ -31,7 +31,7 @@ pub(super) fn page(s: &App, p: &Palette) -> El {
         Some(found) => results(s, t, found, p),
     };
     let key = format!("text-results-{:?}-{}", t.shelf, t.answered);
-    super::library::main("text", 28.0).child(toolbar).child(col().key(key).w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
+    super::library::main("text", 28.0).child(col().gap(12.0).child(toolbar).children(notice(s))).child(col().key(key).w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
 }
 
 fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {

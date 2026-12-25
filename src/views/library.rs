@@ -1,4 +1,4 @@
-use super::{cover, day, megabytes, notice, plural, time_left};
+use super::{copying, cover, day, megabytes, notice, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookRow, Highlight, Status};
 use crate::state::{App, Backup, Nav, Sheet, Sort, SortBy};
@@ -167,11 +167,10 @@ fn shelf_filter(s: &App, p: &Palette) -> El {
 }
 
 fn add_books(s: &App) -> El {
-    if s.incoming.is_empty() {
-        return ui::button("add", "Add books", s).on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx));
+    match copying(s) {
+        Some(words) => ui::primary("add", words).opacity(0.55).inert(),
+        None => ui::button("add", "Add books", s).on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx)),
     }
-    let done = s.incoming_total - s.incoming.len() + 1;
-    ui::primary("add", format!("Copying {done} of {}…", s.incoming_total)).opacity(0.55).inert()
 }
 
 fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> El {
@@ -584,7 +583,9 @@ fn highlights(s: &App, p: &Palette) -> El {
     let export = ui::button("export", "Export…", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::export_highlights(s, tx));
     let search = ui::search_field("search", &s.highlight_search, "Search highlights and notes", 320.0, |s| &mut s.highlight_search);
     main("highlights", 28.0)
-        .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
+        .child(col().gap(12.0)
+            .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
+            .children(notice(s)))
         .child(col().grow(1.0).min_h(0.0).child(head).child(col().key(format!("highlight-list-{}", s.highlight_search.text)).w_full().grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
 }
 

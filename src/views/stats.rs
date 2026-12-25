@@ -1,4 +1,4 @@
-use super::{cover, short_day};
+use super::{cover, notice, short_day};
 use crate::actions;
 use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Read, day_of};
@@ -234,7 +234,9 @@ pub fn page(s: &App, p: &Palette) -> El {
     // A window too narrow for the table scrolls the page sideways.
     let sheet = col().grow(1.0).min_w(TABLE).h_full().child(list).scroll(ScrollSpec::default());
     super::library::main("stats", 28.0)
-        .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)))
+        .child(col().gap(12.0)
+            .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)))
+            .children(notice(s)))
         .child(row().key("stats-scroll").w_full().grow(1.0).min_h(0.0).scroll_x().child(sheet))
 }
 

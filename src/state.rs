@@ -272,6 +272,8 @@ pub struct App {
     /// The books to add, each with the shelf that was open when the user gave it.
     pub incoming: VecDeque<(PathBuf, String)>,
     pub incoming_total: usize,
+    /// The books that came in since the queue was empty.
+    pub added: Vec<BookId>,
     /// What Ribbon did not add since the queue was empty, each with the reason.
     missed: Vec<(String, String)>,
     /// The files in the library folder that are not books of the library, with their sizes: the new ones, and those that Ribbon cannot read.
@@ -340,6 +342,7 @@ impl App {
             find: None,
             incoming: VecDeque::new(),
             incoming_total: 0,
+            added: Vec::new(),
             missed: Vec::new(),
             strays: FastMap::default(),
             wake: 0,
@@ -1062,6 +1065,7 @@ impl App {
     pub fn take_in(&mut self, paths: &[PathBuf]) {
         if self.incoming.is_empty() {
             self.incoming_total = 0;
+            self.added.clear();
             self.missed.clear();
         }
         let library = self.lib.as_ref().and_then(|lib| lib.root.canonicalize().ok());
@@ -1104,10 +1108,12 @@ impl App {
         let Some(lib) = &self.lib else { return false };
         let Some((path, shelf)) = self.incoming.pop_front() else { return false };
         let added = if self.strays.contains_key(&path) { lib.take(&path, self.time()) } else { lib.add(&path, &shelf, self.time()) };
-        if let Err(e) = added {
-            self.miss(file_name(&path), &e);
-        } else {
-            self.strays.remove(&path);
+        match added {
+            Ok(id) => {
+                self.added.push(id);
+                self.strays.remove(&path);
+            }
+            Err(e) => self.miss(file_name(&path), &e),
         }
         if self.incoming.is_empty() {
             self.refresh();
@@ -1627,6 +1633,7 @@ mod tests {
         app.take_in(&batch);
         assert_eq!(app.incoming.len(), 3);
         while app.take_in_next() {}
+        assert_eq!(app.added, [app.data.books[0].id]);
         let notice = app.notice.take().unwrap();
         assert!(notice.contains(" 3 files") && ["notes.pdf: ", "bad1.epub, bad2.epub: "].iter().all(|names| notice.contains(names)), "{notice}");
         app.take_in(&[good, home.join("bad1.epub")]);

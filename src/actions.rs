@@ -42,6 +42,7 @@ pub fn open_at(s: &mut App, id: BookId, place: Place) {
         Ok(parsed) => {
             s.reader = Some(Reader::new(lib, row.clone(), parsed, place, s.waker.clone()));
             s.screen = Screen::Reader;
+            s.added.clear();
         }
         Err(e) => s.notice = Some(format!("{}: {e}", row.title)),
     }
