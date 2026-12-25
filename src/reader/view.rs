@@ -459,6 +459,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 });
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
+        Shape::Missing { words } => el().key(key).w(width).h(laid.height).pt(ty.line).child(text(words).font(ty.caption()).color(p.label).w_full().wrap().align(Align::Center)),
         Shape::Opening { label, title, italic, hang } => {
             memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p), || {
                 let placed = |words: El| match laid.align {

@@ -80,6 +80,7 @@ pub enum Shape {
     Text { quote: bool },
     Gap,
     Picture { name: String, width: f32, height: f32 },
+    Missing { words: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1119,7 +1120,7 @@ impl Flow {
             let page = ty.page;
             for (ch, slot) in self.columns.iter_mut().enumerate() {
                 let Some(col_rc) = slot else { continue };
-                let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. }));
+                let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. } | Shape::Missing { .. }));
                 let page_mode_changed = old.page.is_some() != ty.page.is_some();
                 if line_changed && (has_opening_or_pic || (page_mode_changed && labels_next(book, ch))) {
                     *slot = None;
@@ -1156,7 +1157,7 @@ impl Flow {
                                     laid.air = apart;
                                 }
                             }
-                            Shape::Opening { .. } | Shape::Picture { .. } => {}
+                            Shape::Opening { .. } | Shape::Picture { .. } | Shape::Missing { .. } => {}
                         }
                     }
                     apply_spacing(chapter_blocks, &mut blocks, self.indented, apart_space);
@@ -1424,7 +1425,10 @@ impl Flow {
                             new_blocks.push(MeasuredBlock::Other);
                         }
                         let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
-                        self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?))), block.wide, caption)
+                        match block.image.as_deref().and_then(|name| Some((name, size(name)?))) {
+                            Some((name, found)) => self.picture(name, found, block.wide, caption),
+                            None => self.missing_picture(&block.text, caption, ts),
+                        }
                     }
                     Kind::Quote => {
                         lay_text_block(
@@ -1498,17 +1502,32 @@ impl Flow {
         if self.ty.page.is_some() { self.ty.line } else { (self.ty.line * 0.6).round() }
     }
 
-    fn picture(&self, found: Option<(&str, (f32, f32))>, wide: bool, caption: bool) -> Laid {
+    fn picture(&self, name: &str, (width, height): (f32, f32), wide: bool, caption: bool) -> Laid {
         let ty = self.ty;
-        let Some((name, (width, height))) = found.filter(|(_, (w, h))| *w >= 1.0 && *h >= 1.0) else { return Laid::bare(Shape::Gap, 0.0) };
         let air = if caption { ty.line } else { 2.0 * ty.line };
         let spans = wide || width >= ty.column * 0.5;
         let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
         let scale = widest.min((ty.tallest - air).max(1.0) / height).clamp(0.0, 2.0);
         let (width, height) = ((width * scale).round(), (height * scale).round());
-        let inked = (height / ty.line).ceil() * ty.line;
-        Laid { air: inked + air - ty.line - height, ..Laid::bare(Shape::Picture { name: name.to_string(), width, height }, inked + air) }
+        framed(Shape::Picture { name: name.to_string(), width, height }, height, air, ty.line)
     }
+
+    fn missing_picture(&self, alt: &str, caption: bool, ts: &mut TextSystem) -> Laid {
+        let ty = self.ty;
+        let mut words = "Ribbon cannot show this picture".to_string();
+        for (i, word) in alt.split_whitespace().enumerate() {
+            words.push_str(if i == 0 { ": " } else { " " });
+            words.push_str(word);
+        }
+        let height = ts.layout_rich(&words, &[], ty.caption(), 1.0, Some(ty.column)).height();
+        framed(Shape::Missing { words }, height, if caption { ty.line } else { 2.0 * ty.line }, ty.line)
+    }
+}
+
+/// A block with one line of space above what it shows, and the rest of `air` below.
+fn framed(shape: Shape, shown: f32, air: f32, line: f32) -> Laid {
+    let height = (shown / line).ceil() * line + air;
+    Laid { air: height - line - shown, ..Laid::bare(shape, height) }
 }
 
 fn link_target(link: &crate::book::html::Link) -> Option<String> {
@@ -1943,7 +1962,7 @@ fn stack_blocks(blocks: Vec<Laid>, page: Option<f32>) -> Column {
     let mut top: f32 = 0.0;
     let mut height: f32 = 0.0;
     for laid in &blocks {
-        let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Opening { .. });
+        let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Missing { .. } | Shape::Opening { .. });
         if let Some(page) = page {
             let used = top % page;
             if whole && used > 0.5 && used + laid.height > page + 0.5 {
@@ -2240,6 +2259,21 @@ mod tests {
         }
         assert_eq!(rune::text::add_font(embedded), ["Newsreadex"]);
         assert_eq!(lines("Newsreadex"), newsreader);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_leaves_a_message() {
+        let picture = |alt: &str| Block { kind: Kind::Image, text: alt.into(), image: Some("map.svg".into()), ..Block::default() };
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![picture("A map\n of the island"), picture("")] }], ..Book::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: None, tallest: 667.0 };
+        let mut flow = Flow::new(ty, &book);
+        for ty in [ty, Type { line: 40.0, ..ty }] {
+            flow.retype(ty, &book);
+            let column = flow.column(&book, 0, &mut |_| None);
+            assert_eq!(column.blocks[0].shape, Shape::Missing { words: "Ribbon cannot show this picture: A map of the island".into() });
+            assert_eq!(column.blocks[1].shape, Shape::Missing { words: "Ribbon cannot show this picture".into() });
+            assert_eq!(column.blocks[0].height, 3.0 * ty.line);
+        }
     }
 
     #[test]
