@@ -8,7 +8,12 @@ use std::sync::OnceLock;
 
 pub fn pressable(e: El) -> El {
     let curve = Curve::tween(0.15, Easing::EASE_OUT);
-    e.press_scale(0.97).press_motion(curve, curve).focusable(true)
+    focusable(e.press_scale(0.97).press_motion(curve, curve))
+}
+
+/// Only the keyboard moves the focus here. After a click, Space must still turn the page of the book.
+pub fn focusable(e: El) -> El {
+    e.focusable(true).keyboard_focus_only()
 }
 
 fn focus_ring(e: El, p: &Palette) -> El {
@@ -55,7 +60,7 @@ pub fn segments<const N: usize>(key: &'static str, titles: [&'static str; N], ch
             item = theme::raised(false).into_iter().fold(item.fill(p.wall), El::box_shadow);
         }
         let ink = if i == chosen { p.ink } else { p.label };
-        track = track.child(focus_ring(item.focusable(true).on_press(move |s: &mut App| pick(s, i)).child(label(title, &p).color(ink)), &p));
+        track = track.child(focus_ring(focusable(item).on_press(move |s: &mut App| pick(s, i)).child(label(title, &p).color(ink)), &p));
     }
     track
 }
@@ -121,7 +126,7 @@ pub fn nav_row(key: String, name: &str, count: String, here: bool, p: &Palette) 
         .child(leader(p))
         .child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label));
     let e = if here { theme::raised(false).into_iter().fold(e.fill(p.segment), El::box_shadow).child(tick()) } else { e.hover_fill(p.hover()) };
-    e.focusable(true).focus_ring(2.0, -2.0, p.ink)
+    focusable(e).focus_ring(2.0, -2.0, p.ink)
 }
 
 fn cached_path(slot: &'static OnceLock<Path>, svg: &str) -> &'static Path {

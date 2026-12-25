@@ -692,7 +692,7 @@ fn side_panel(r: &Reader, p: &Palette) -> El {
 }
 
 pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) -> El {
-    let cell = row().key(key).role("tab").checked(on).focusable(true).w_frac(1.0 / 3.0).h(28.0).center().radius(4.0).child(ui::label(name, p).color(if on { p.ink } else { p.label }));
+    let cell = ui::focusable(row().key(key).role("tab").checked(on)).w_frac(1.0 / 3.0).h(28.0).center().radius(4.0).child(ui::label(name, p).color(if on { p.ink } else { p.label }));
     if on { cell.fill(p.segment) } else { cell }
 }
 
@@ -918,7 +918,7 @@ fn appearance(r: &Reader, p: &Palette) -> El {
         if offered { tile.on_press(move |s: &mut App| restyle(s, |r| r.look.font = font)) } else { tile.opacity(0.4).inert().help("This book has no typeface of its own") }
     }));
     let share = (look.size - SIZES.0) / (SIZES.1 - SIZES.0);
-    let track = row().key("size").role("slider").label("Type size").range_value(f64::from(look.size), f64::from(SIZES.0), f64::from(SIZES.1)).grow(1.0).h(24.0).center_y().focusable(true)
+    let track = ui::focusable(row().key("size").role("slider").label("Type size").range_value(f64::from(look.size), f64::from(SIZES.0), f64::from(SIZES.1)).grow(1.0).h(24.0).center_y())
         .child(el().w_frac((share * 0.98).min(0.935)).h(2.0).fill(p.ink))
         .child(el().size(14.0, 14.0).radius(7.0).fill(p.ink))
         .child(el().grow(1.0).h(2.0).fill(p.segment))
@@ -938,7 +938,7 @@ fn appearance(r: &Reader, p: &Palette) -> El {
     let step_at = |step: Step| steps.iter().position(|s| *s == step).unwrap_or(1);
     let layouts = [Layout::Pages, Layout::Scroll, Layout::AutoScroll];
     let switch = |key: &'static str, name: &'static str, on: bool| {
-        row().key(key).role("switch").label(name).checked(on).focusable(true).w(34.0).h(20.0).padding(2.0).radius(10.0)
+        ui::focusable(row().key(key).role("switch").label(name).checked(on)).w(34.0).h(20.0).padding(2.0).radius(10.0)
             .fill(if on { p.ink } else { p.leader })
             .child(el().size(16.0, 16.0).radius(8.0).fill(p.wall).ml(if on { 14.0 } else { 0.0 }))
     };
@@ -983,7 +983,7 @@ pub(crate) fn float_panel(panel: El, p: &Palette) -> El {
 fn choices(key: &'static str, names: [&'static str; 3], chosen: usize, p: &Palette, pick: impl Fn(&mut Reader, usize) + Copy + 'static) -> El {
     row().key(key).role("radiogroup").padding(2.0).radius(6.0).fill(p.track).children(names.into_iter().enumerate().map(|(i, name)| {
         let on = i == chosen;
-        let item = row().key(name).role("radio").checked(on).focusable(true).h(28.0).px(10.0).center_y().radius(4.0)
+        let item = ui::focusable(row().key(name).role("radio").checked(on)).h(28.0).px(10.0).center_y().radius(4.0)
             .child(text(name).font(face(12.0, 500.0, 16.0)).color(if on { p.ink } else { p.label }))
             .on_press(move |s: &mut App| restyle(s, |r| pick(r, i)));
         if on { item.fill(p.segment) } else { item }

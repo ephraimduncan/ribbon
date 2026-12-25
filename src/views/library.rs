@@ -113,7 +113,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .child(ui::name("Backup", p))
             .child(ui::leader(p))
             .child(text(stands).font(tabular(face(12.0, 400.0, 16.0))).color(colour))
-            .focusable(true).focus_ring(2.0, -2.0, p.ink)
+            .focus_ring(2.0, -2.0, p.ink)
             .on_press(|s: &mut App| match s.backup() {
                 Backup::Off => actions::ask_backup(s),
                 Backup::Failed(why) => s.sheet = Some(Sheet::BackupFailed(why)),
