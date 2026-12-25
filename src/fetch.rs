@@ -250,14 +250,19 @@ fn apply(s: &mut App, all: bool) {
     if let Err(e) = result {
         s.notice = Some(e);
     }
-    if all {
-        for job in s.fetch.iter().flat_map(|f| &f.jobs) {
-            s.drop_cover(job.book.id);
-        }
-        leave(s);
-    } else {
-        next(s);
+    if !all {
+        return next(s);
     }
+    let Some(fetch) = &mut s.fetch else { return };
+    let (searching, done) = std::mem::take(&mut fetch.jobs).into_iter().partition::<Vec<_>, _>(|job| matches!(job.search, Search::Searching));
+    (fetch.jobs, fetch.at) = (searching, 0);
+    if fetch.jobs.is_empty() {
+        s.fetch = None;
+    }
+    for job in done {
+        s.drop_cover(job.book.id);
+    }
+    s.refresh();
 }
 
 pub fn view(s: &App) -> Option<El> {
@@ -716,6 +721,43 @@ mod tests {
         }));
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert!(CLOSED.load(SeqCst) < 40);
+    }
+
+    #[test]
+    fn apply_to_all_keeps_the_books_that_still_search() {
+        let root = std::env::temp_dir().join(format!("ribbon-check-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::blank(root.clone());
+        let lib = crate::library::Library::open(&root.join("Books")).unwrap();
+        for title in ["one", "two", "three"] {
+            lib.db.add_book(&format!("{title}.epub"), "epub", &Meta { title: title.into(), ..Meta::default() }, (1, 1), None, 0).unwrap();
+        }
+        let books = lib.db.books().unwrap();
+        let id = |title: &str| books.iter().find(|b| b.title == title).unwrap().id;
+        let (one, two) = (id("one"), id("two"));
+        app.lib = Some(lib);
+        app.refresh();
+        let (send, answers) = channel();
+        app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 1, answers });
+        let titled = |title: &str| Ok((vec![Match { title: title.into(), ..Match::default() }], vec![None]));
+
+        send.send((one, titled("New one"))).unwrap();
+        assert!(poll(&mut app));
+        apply(&mut app, true);
+        assert!(app.data.books.iter().any(|b| b.title == "New one"));
+        let fetch = app.fetch.as_ref().expect("the dialog stays open");
+        assert_eq!((fetch.jobs.len(), fetch.at), (2, 0));
+
+        send.send((two, titled("New two"))).unwrap();
+        assert!(poll(&mut app));
+        apply(&mut app, true);
+        app.fetch.as_mut().unwrap().jobs[0].search = Search::Failed("no".into());
+        apply(&mut app, true);
+        assert!(app.fetch.is_none());
+        let mut titles: Vec<&str> = app.data.books.iter().map(|b| b.title.as_str()).collect();
+        titles.sort();
+        assert_eq!(titles, ["New one", "New two", "three"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
