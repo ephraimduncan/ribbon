@@ -15,6 +15,7 @@ use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering::{Equal, Greater, Less};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -142,6 +143,13 @@ pub struct Found {
     pub marks: Vec<Range<usize>>,
 }
 
+/// What Cmd-Z takes back.
+pub enum Undo {
+    Highlights(Vec<i64>),
+    /// The marks of the Bible before the change.
+    Verses(BTreeMap<(usize, u16, u16), Pen>),
+}
+
 /// The words that a search of the library found in the block where the book opened.
 pub struct Sought {
     pub asked: String,
@@ -188,7 +196,7 @@ pub struct Reader {
     pub ended: bool,
     pub zoomed: Option<String>,
     pub zen: bool,
-    pub undo: Vec<Vec<i64>>,
+    pub undo: Vec<Undo>,
     pub find: TextEdit,
     pub found: Vec<Found>,
     pub sought: Option<Sought>,
@@ -894,7 +902,7 @@ impl Reader {
         let last = ids.last().copied();
         self.highlights.extend(marks);
         self.highlights.sort_by_key(|h| (h.start, h.end));
-        self.undo.push(ids);
+        self.undo.push(Undo::Highlights(ids));
         Ok(last)
     }
 
@@ -915,15 +923,38 @@ impl Reader {
         lib.db.transaction(|db| ids.iter().try_for_each(|id| db.delete_highlight(*id)))?;
         self.marked = None;
         self.highlights.retain(|h| !ids.contains(&h.id));
-        self.undo.retain_mut(|made| {
-            made.retain(|id| !ids.contains(id));
-            !made.is_empty()
+        self.undo.retain_mut(|undo| match undo {
+            Undo::Highlights(made) => {
+                made.retain(|id| !ids.contains(id));
+                !made.is_empty()
+            }
+            Undo::Verses(_) => true,
         });
         Ok(())
     }
 
+    pub fn mark_verses(&mut self, lib: &Library, pen: Option<Pen>) -> rusqlite::Result<()> {
+        let before = self.bible.marks.clone();
+        self.bible.mark(&lib.db, pen)?;
+        if self.bible.marks != before {
+            self.undo.push(Undo::Verses(before));
+        }
+        Ok(())
+    }
+
     pub fn undo(&mut self, lib: &Library) -> rusqlite::Result<()> {
-        self.undo.last().cloned().map_or(Ok(()), |ids| self.remove_highlights(lib, &ids))
+        match self.undo.last() {
+            Some(Undo::Highlights(ids)) => {
+                let ids = ids.clone();
+                self.remove_highlights(lib, &ids)
+            }
+            Some(Undo::Verses(before)) => {
+                self.bible.set_marks(&lib.db, before.clone())?;
+                self.undo.pop();
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     pub fn save_note(&mut self, lib: &Library) -> rusqlite::Result<()> {

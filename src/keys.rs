@@ -362,6 +362,33 @@ mod tests {
     }
 
     #[test]
+    fn command_z_takes_back_a_mark_in_the_bible_first() {
+        let (dir, mut rt) = reading("undo", Layout::Scroll);
+        settle(&mut rt);
+        let block = open(&mut rt).place.block + 1;
+        select(&mut rt, &format!("b0-{block}"), &format!("b0-{block}"));
+        tap(&mut rt, "tint-Green");
+        assert_eq!(open(&mut rt).highlights.len(), 1);
+        rt.update(crate::bible::view::toggle);
+        for tint in ["tint-Yellow", "tint-Green"] {
+            open(&mut rt).bible.picked = Some(crate::bible::Picked { first: 2, last: 3, text: String::new() });
+            rt.invalidate();
+            rt.frame(0.2);
+            tap(&mut rt, tint);
+        }
+        let marks = |rt: &mut Runtime<App>| (open(rt).highlights.len(), open(rt).bible.marks.values().map(|pen| pen.0.name()).collect::<Vec<_>>());
+        assert_eq!(marks(&mut rt), (1, vec!["Green", "Green"]));
+        press(&mut rt, Key::Command('z'), false);
+        assert_eq!(marks(&mut rt), (1, vec!["Yellow", "Yellow"]));
+        press(&mut rt, Key::Command('z'), false);
+        assert_eq!(marks(&mut rt), (1, vec![]));
+        assert!(crate::bible::Bible::new(&rt.state.lib.as_ref().unwrap().db).marks.is_empty());
+        press(&mut rt, Key::Command('z'), false);
+        assert_eq!(marks(&mut rt), (0, vec![]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn return_in_the_search_panel_keeps_the_places_of_the_library_search() {
         use crate::library::text::{Listed, TextIndex};
         use crate::text_search::{TextSearch, open_place, poll, set_words};

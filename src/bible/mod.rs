@@ -165,11 +165,9 @@ impl Bible {
         }
     }
 
-    fn save_marks(&self, db: &Db) {
+    fn save_marks(&self, db: &Db) -> rusqlite::Result<()> {
         let marks: Vec<(&str, u16, u16, usize, usize)> = self.marks.iter().map(|(&(book, chapter, verse), &(tint, stroke))| (BOOKS[book].code, chapter, verse, tint as usize, stroke as usize)).collect();
-        if let Ok(json) = serde_json::to_string(&marks) {
-            let _ = db.set_setting("verse-marks", &json);
-        }
+        db.set_setting("verse-marks", &serde_json::to_string(&marks).expect("marks are JSON"))
     }
 
     pub fn go(&mut self, db: &Db, passage: Passage) {
@@ -218,7 +216,8 @@ impl Bible {
         self.picked_verses().into_iter().any(|verse| self.mark_on(verse).is_some())
     }
 
-    pub fn mark(&mut self, db: &Db, pen: Option<Pen>) {
+    pub fn mark(&mut self, db: &Db, pen: Option<Pen>) -> rusqlite::Result<()> {
+        let before = self.marks.clone();
         for verse in self.picked_verses() {
             let key = (self.place.book, self.place.chapter, verse);
             if let Some(pen) = pen {
@@ -228,7 +227,12 @@ impl Bible {
             }
         }
         self.picked = None;
-        self.save_marks(db);
+        self.save_marks(db).inspect_err(|_| self.marks = before)
+    }
+
+    pub fn set_marks(&mut self, db: &Db, marks: BTreeMap<(usize, u16, u16), Pen>) -> rusqlite::Result<()> {
+        let before = std::mem::replace(&mut self.marks, marks);
+        self.save_marks(db).inspect_err(|_| self.marks = before)
     }
 }
 
@@ -266,9 +270,9 @@ mod tests {
         bible.on = true;
         bible.go(&db, reference::find("Luke 22:19").unwrap());
         bible.picked = Some(Picked { first: 19, last: 20, text: String::new() });
-        bible.mark(&db, Some((Tint::Blue, Stroke::Underline)));
+        bible.mark(&db, Some((Tint::Blue, Stroke::Underline))).unwrap();
         bible.picked = Some(Picked { first: 20, last: 20, text: String::new() });
-        bible.mark(&db, None);
+        bible.mark(&db, None).unwrap();
 
         let again = Bible::new(&db);
         assert!(again.on && !again.open);
