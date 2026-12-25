@@ -15,12 +15,13 @@ const VERSION: i64 = 1;
 /// The rowid of a block holds the id of its book in the high bits, so that the blocks of one book are one range of rowids.
 const BOOK_BITS: u32 = 24;
 
+/// A citation has a row in `verses` for each unbroken run of its verses. `quote` is the block with its quotation, when that is not its own block.
 const SCHEMA: &str = "
 CREATE TABLE books (id INTEGER PRIMARY KEY, size INTEGER NOT NULL);
 CREATE TABLE heads (book INTEGER NOT NULL, chapter INTEGER NOT NULL, block INTEGER NOT NULL, title TEXT NOT NULL);
 CREATE INDEX heads_at ON heads(book, chapter, block);
 CREATE VIRTUAL TABLE blocks USING fts5(text, chapter UNINDEXED, block UNINDEXED, through UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2');
-CREATE TABLE verses (row INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, bible INTEGER NOT NULL, chapter INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL);
+CREATE TABLE verses (row INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, quote INTEGER, bible INTEGER NOT NULL, chapter INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL);
 CREATE INDEX verses_of ON verses(bible, chapter);
 CREATE INDEX verses_row ON verses(row);
 ";
@@ -101,11 +102,12 @@ impl TextIndex {
         let tx = self.conn.unchecked_transaction()?;
         self.forget(listed.id)?;
         let mut put = self.conn.prepare_cached("INSERT INTO blocks (rowid, text, chapter, block, through) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-        let mut cite = self.conn.prepare_cached("INSERT INTO verses (row, start, end, bible, chapter, first, last) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+        let mut cite = self.conn.prepare_cached("INSERT INTO verses (row, start, end, quote, bible, chapter, first, last) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
         let total = book.words().max(1);
         let mut words = 0;
         let mut row = listed.id << BOOK_BITS;
         for (chapter, c) in book.chapters.iter().enumerate() {
+            let mut above = None;
             for (block, b) in c.blocks.iter().enumerate() {
                 let through = words * 1000 / total;
                 words += count_words(&b.text);
@@ -113,10 +115,14 @@ impl TextIndex {
                     continue;
                 }
                 put.execute(params![row, b.text, chapter as i64, block as i64, through as i64])?;
+                let heading = matches!(b.kind, Kind::Heading(_));
                 for (at, passage) in reference::all(&b.text).filter(|(at, passage)| cites_verses(&b.text[at.start..], passage)) {
-                    let (first, last) = (passage.verses.iter().min(), passage.verses.iter().max());
-                    cite.execute(params![row, at.start as i64, at.end as i64, passage.book as i64, passage.chapter, first, last])?;
+                    let quote = above.filter(|_| !heading && quotes_alone(&b.text, at.clone()));
+                    for (first, last) in passage.runs() {
+                        cite.execute(params![row, at.start as i64, at.end as i64, quote, passage.book as i64, passage.chapter, first, last])?;
+                    }
                 }
+                above = (!heading).then_some(row);
                 row += 1;
             }
         }
@@ -172,28 +178,31 @@ impl TextIndex {
 
     /// The places in the books that cite the passage, or any verse of its chapter when the passage has no verse.
     pub fn citing(&self, passage: &Passage) -> rusqlite::Result<Vec<Cite>> {
-        let low = passage.verses.iter().min().copied().unwrap_or(0);
-        let high = passage.verses.iter().max().copied().unwrap_or(u16::MAX);
+        let _read = self.conn.unchecked_transaction()?;
         let mut find = self.conn.prepare_cached(
-            "SELECT v.row, v.start, v.end, v.first, v.last, b.chapter, b.block, b.through, b.text FROM verses v JOIN blocks b ON b.rowid = v.row
-             WHERE v.bible = ?1 AND v.chapter = ?2 AND v.last >= ?3 AND v.first <= ?4 ORDER BY v.row, v.start",
+            "SELECT v.row, v.start, v.end, v.quote, v.first, v.last, b.chapter, b.block, b.through, b.text FROM verses v JOIN blocks b ON b.rowid = v.row
+             WHERE v.bible = ?1 AND v.chapter = ?2 ORDER BY v.row, v.start, v.rowid",
         )?;
-        type Row = (i64, usize, usize, u16, u16, i64, i64, i64, String);
+        type Row = (i64, usize, usize, Option<i64>, u16, u16, i64, i64, i64, String);
         let rows: Vec<Row> = find
-            .query_map(params![passage.book as i64, passage.chapter, low, high], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
+            .query_map(params![passage.book as i64, passage.chapter], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut cites = Vec::with_capacity(rows.len());
-        for (row, start, end, first, last, chapter, block, through, text) in rows {
+        let mut cites = Vec::new();
+        for runs in rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let verses: Vec<u16> = runs.iter().flat_map(|run| run.4..=run.5).collect();
+            if !passage.verses.is_empty() && !passage.verses.iter().any(|verse| verses.contains(verse)) {
+                continue;
+            }
+            let &(row, start, end, quote, _, _, chapter, block, through, ref text) = &runs[0];
             let book = row >> BOOK_BITS;
             let place = Place { chapter: chapter as usize, block: block as usize, offset: start };
-            let quote = if quotes_alone(&text, start..end) { self.before(row)? } else { None };
             let found: Vec<Range<usize>> = std::iter::once(start..end).collect();
             let (text, marks) = match quote {
-                Some(quote) => clip(&quote, &[]),
-                None => clip(&text, &found),
+                Some(quote) => clip(&self.text(quote)?, &[]),
+                None => clip(text, &found),
             };
             let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found };
-            cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses: (first..=last).collect() }, hit });
+            cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses }, hit });
         }
         Ok(cites)
     }
@@ -240,11 +249,8 @@ impl TextIndex {
         Ok(title.unwrap_or_default())
     }
 
-    fn before(&self, row: i64) -> rusqlite::Result<Option<String>> {
-        if row & ((1 << BOOK_BITS) - 1) == 0 {
-            return Ok(None);
-        }
-        self.conn.prepare_cached("SELECT text FROM blocks WHERE rowid = ?1")?.query_row([row - 1], |r| r.get(0)).optional()
+    fn text(&self, row: i64) -> rusqlite::Result<String> {
+        self.conn.prepare_cached("SELECT text FROM blocks WHERE rowid = ?1")?.query_row([row], |r| r.get(0))
     }
 
     /// The books that the index does not have in their present size.
@@ -642,6 +648,29 @@ mod tests {
             }
         });
         assert!(index.search("faith", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_list_of_verses_keeps_its_gaps() {
+        let index = index("gaps");
+        index.add(&listed(1), &book(&[("One", &["Read 1 Kings 1:5, 7 again, and then John 3:20 in the evening."])])).unwrap();
+        let labels = |words: &str| -> Vec<String> { index.citing(&reference::whole(words).unwrap()).unwrap().iter().map(|c| c.passage.label()).collect() };
+        for words in ["1 Kings 1", "1 Kings 1:5", "1 Kings 1:7", "1 Kings 1:6-9", "John 3:20"] {
+            assert_eq!(labels(words).len(), 1, "{words}");
+        }
+        assert_eq!(labels("1 Kings 1:7"), ["1 Kings 1:5, 7"]);
+        assert!(labels("1 Kings 1:6").is_empty() && labels("John 3:16, 36").is_empty());
+        assert_eq!(index.quoted(reference::find("1 Kings 1").unwrap().book, 1).unwrap(), [(5, 1), (7, 1)]);
+    }
+
+    #[test]
+    fn a_heading_has_no_quotation_and_is_none() {
+        let index = index("headings");
+        let mut book = book(&[("One", &["He went home."]), ("Two", &["John 3:16", "John 3:17", "For God sent not his Son to condemn.", "John 3:18"])]);
+        book.chapters[1].blocks[0].kind = Kind::Heading(2);
+        index.add(&listed(1), &book).unwrap();
+        let cites = index.citing(&reference::find("John 3").unwrap()).unwrap();
+        assert_eq!(cites.iter().map(|c| (c.hit.text.as_str(), c.hit.marks.len())).collect::<Vec<_>>(), [("John 3:16", 1), ("John 3:17", 1), ("For God sent not his Son to condemn.", 0)]);
     }
 
     #[test]
