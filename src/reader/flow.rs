@@ -4,6 +4,7 @@ use super::lines::Line;
 use crate::book::html::Align;
 use crate::book::{Block, Book, Chapter, Kind, Mark, label_of, numbers_a_part};
 use crate::hash::{FastMap, FastSet};
+use crate::library::db::Place;
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use rune::text::{Run, TextSystem};
 use rune::{Family, TextStyle};
@@ -242,6 +243,11 @@ impl Column {
             return 1;
         }
         ((self.height / page).ceil() as usize).max(1)
+    }
+
+    /// The top of the line of a place, which must be in this chapter.
+    pub fn line_at(&self, place: Place, line: f32) -> Option<f32> {
+        Some(self.tops.get(place.block)? + self.blocks.get(place.block)?.line_top(place.offset, line))
     }
 
     pub fn page_of(&self, block: usize, offset: usize, line: f32, page: f32) -> usize {

@@ -6,7 +6,7 @@ use crate::reader::{BAR_HEIGHT, Reader};
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, small_caps, tabular, tracked};
 use crate::ui;
-use rune::{Align, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
+use rune::{Align, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Side, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
 
 const INSET: f32 = 46.0;
 const CELL: f32 = 39.0;
@@ -209,7 +209,7 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
         .child(text(number).font(figures).color(if named { p.ink } else { p.label }).min_w(28.0).mt(4.0).align(Align::End))
         .child(words);
     let cell = if named { cell.fill(p.plinth) } else { cell };
-    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().pin(Some(0.0), None, Some(0.0), Some(-36.0)).justify_center().raise().child(pen_menu(r)));
+    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().anchored(format!("verse-{}", run.first), Side::Bottom, Align::Center, 2.0).anchored_in("verses").raise().child(pen_menu(r)));
     cell.children(menu)
 }
 

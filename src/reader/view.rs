@@ -12,7 +12,7 @@ use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, ol
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
-use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Key, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Key, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Side as Edge, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
@@ -297,6 +297,7 @@ fn swipe(s: &mut App, wheel: rune::WheelEvent, tx: &mut Tx) -> bool {
 
 fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize, prefix: &'static str) -> El {
     let spread = r.spread();
+    let line = r.look.line();
     let top = number as f32 * spread.height;
     let bottom = top + spread.height;
     let first_block = column.tops.partition_point(|&y| y <= top).saturating_sub(1);
@@ -320,14 +321,15 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
     } else {
         leaf.child(lines(spread.height, prefix).key("lines"))
     };
-    if let Some(float) = floating(r, chapter, |block, offset| {
-        let y = column.tops.get(block)? + column.blocks.get(block)?.line_top(offset, r.look.line()) - top;
-        (0.0..spread.height).contains(&y).then_some(y)
-    }) {
-        leaf = leaf.child(float);
-    }
-    leaf
-
+    leaf.children(floating(r, |start, end| {
+        let page_of = |y: f32| ((y + 0.5) / spread.height) as usize;
+        let last_shown = number - number % spread.pages + spread.pages - 1;
+        let from = if start.chapter == chapter { column.line_at(start, line)? } else { 0.0 };
+        let to = column.line_at(end, line).filter(|_| end.chapter == chapter)?;
+        // The words can go on after this spread. Then the menu is below its last page.
+        let here = page_of(from) <= number && page_of(to).min(last_shown).min(column.pages(spread.height) - 1) == number;
+        here.then(|| ((to + line).min(bottom) - top, false))
+    }))
 }
 
 fn selectable(e: El, r: &Reader) -> El {
@@ -355,21 +357,22 @@ fn selectable(e: El, r: &Reader) -> El {
         })
 }
 
-fn floating(r: &Reader, chapter: usize, line_top: impl Fn(usize, usize) -> Option<f32>) -> Option<El> {
-    let line = r.look.line();
-    let width = r.spread().column;
-    if let Some(draft) = &r.note {
-        let mark = r.highlights.iter().find(|h| h.id == draft.highlight)?;
-        let y = (mark.start.chapter == chapter).then(|| line_top(mark.end.block, mark.end.offset)).flatten()?;
-        return Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(note_field(draft)));
-    }
-    if let Some(mark) = r.marked.and_then(|id| r.highlights.iter().find(|h| h.id == id)) {
-        let y = (mark.end.chapter == chapter).then(|| line_top(mark.end.block, mark.end.offset.saturating_sub(1))).flatten()?;
-        return Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(pen_menu(r, Some(mark))));
-    }
-    let picked = r.picked.as_ref().filter(|picked| picked.end.chapter == chapter)?;
-    let y = line_top(picked.end.block, picked.end.offset.saturating_sub(1))?;
-    Some(row().absolute(0.0, y + line + 2.0).w(width).justify_center().raise().child(pen_menu(r, None)))
+/// The menu or the note field of the marked or selected words. `last` gives the bottom of their last line in the element
+/// that shows the menu, and tells if the line stays in the view when it is outside.
+fn floating(r: &Reader, last: impl Fn(Place, Place) -> Option<(f32, bool)>) -> Vec<El> {
+    let mark = r.note.as_ref().map(|draft| draft.highlight).or(r.marked).and_then(|id| r.highlights.iter().find(|h| h.id == id));
+    let Some((start, end)) = mark.map(|mark| (mark.start, mark.end)).or(r.picked.as_ref().map(|picked| (picked.start, picked.end))) else { return Vec::new() };
+    let Some((bottom, held)) = last(start, Place { offset: end.offset.saturating_sub(1), ..end }) else { return Vec::new() };
+    let menu = match &r.note {
+        Some(draft) if mark.is_some() => note_field(draft),
+        _ => pen_menu(r, mark),
+    };
+    let (width, line) = (r.spread().column, r.look.line());
+    let words = el().key("last-line").absolute(0.0, bottom - line).size(if held { 0.0 } else { width }, line);
+    // Rune keeps an element beside its anchor in the view, but not one below it.
+    let shown = held.then(|| el().key("shown-line").size(width, line).anchored("last-line", Edge::Right, Align::Start, 0.0).anchored_in("page"));
+    let menu = row().anchored(if held { "shown-line" } else { "last-line" }, Edge::Bottom, Align::Center, 2.0).anchored_in("page").raise().child(menu);
+    [words].into_iter().chain(shown).chain([menu]).collect()
 }
 
 fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
@@ -746,8 +749,9 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
                 r.place = Place { chapter, block, offset: 0 };
                 kept = kept.and(r.keep_moving(lib, now));
             }
+            let floats = r.picked.is_some() || r.marked.is_some() || r.note.is_some();
+            let changed = before != r.standing_key() || floats && r.bottom != visible.end;
             r.bottom = visible.end;
-            let changed = before != r.standing_key();
             if let Err(e) = kept {
                 s.notice = Some(not_kept(&e));
                 return true;
@@ -803,9 +807,13 @@ fn scroll_row(s: &App, i: usize) -> El {
             cell = cell.child(note);
         }
     }
-    if let Some(float) = floating(r, chapter, |block, offset| (block == index).then(|| laid.line_top(offset, line))) {
-        cell = cell.child(float);
-    }
+    cell = cell.children(floating(r, |start, end| {
+        let (first, last) = (r.row_of(start.chapter, start.block), r.row_of(end.chapter, end.block));
+        // The words can go on below the window. Then the last row that shows has the menu.
+        let seen = r.bottom.saturating_sub(1);
+        let held = (first..=last).contains(&seen);
+        (i == if held { seen } else { last }).then(|| (if i == last { laid.line_top(end.offset, line) + line } else { laid.height }, held))
+    }));
     row().w_full().pt(r.lead(chapter, index)).justify_center().child(cell)
 }
 

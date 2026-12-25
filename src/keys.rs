@@ -742,4 +742,121 @@ mod tests {
         assert_eq!(selects(&[left, below, right]), [(1, 1), (6, 1)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Marks some words and opens the menu of the mark, or its note.
+    fn show_mark(rt: &mut Runtime<App>, start: Place, end: Place, note: bool) {
+        let App { lib, reader, .. } = &mut rt.state;
+        let reader = reader.as_mut().unwrap();
+        reader.note = None;
+        reader.picked = Some(Picked { start, end, text: "words".into() });
+        let highlight = reader.highlight(lib.as_ref().unwrap(), 1).unwrap().unwrap();
+        (reader.marked, reader.note) = if note { (None, Some(NoteDraft { highlight, edit: TextEdit::new("") })) } else { (Some(highlight), None) };
+        rt.invalidate();
+        settle(rt);
+    }
+
+    #[test]
+    fn the_menu_of_the_words_is_in_the_window() {
+        let (dir, mut rt) = reading("menu", Layout::Scroll);
+        rewrite(&mut rt, |_| "says that a whale is a large fish ".repeat(20));
+        settle(&mut rt);
+        let shown = |rt: &Runtime<App>, key: &str| {
+            let [_, y, _, h] = rect(rt, key);
+            assert!(y >= 52.0 && y + h <= 900.0, "{key} at {y}");
+            (y, y + h)
+        };
+        // The last line of the selection is at the end of the window, then partly below it.
+        let block = open(&mut rt).place.block;
+        let key = format!("text-b0-{}", block + 1);
+        for bottom in [898.0, 912.0] {
+            let end = line(&rt, &key, 4).1 + 14.5;
+            rt.wheel(700.0, 500.0, bottom - end);
+            rt.frame(0.2);
+            let (from, to) = (line(&rt, &key, 4), line(&rt, &key, 4));
+            drag(&mut rt, &[(from.0, from.1 - 5.0), (to.0 + 200.0, to.1 - 5.0)]);
+            let (_, menu) = shown(&rt, "selection-menu");
+            assert!((0.0..=22.0).contains(&(bottom - 29.0 - menu)), "{menu} {bottom}");
+        }
+        // The mark goes on below the window.
+        let place = |block, offset| Place { block, offset, ..Place::default() };
+        for (start, end) in [(place(block, 10), place(block + 1, 600)), (place(block, 10), place(block + 9, 600))] {
+            show_mark(&mut rt, start, end, false);
+            shown(&rt, "highlight-menu");
+            show_mark(&mut rt, start, end, true);
+            shown(&rt, "note-field");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_menu_of_a_mark_is_on_the_spread_that_shows_a_part_of_it() {
+        let (dir, mut rt) = reading("marks", Layout::Pages);
+        open(&mut rt).place = Place::default();
+        rewrite(&mut rt, |_| "says that a whale is a large fish ".repeat(18));
+        settle(&mut rt);
+        let r = open(&mut rt);
+        let (column, height) = (r.column(0), r.spread().height);
+        let page = |block: usize, offset: usize| column.page_of(block, offset, 29.0, height);
+        let block = (0..20).find(|&block| page(block, 0) == 1 && page(block, 600) == 2).unwrap();
+        let next = Place { block: block + 1, ..Place::default() };
+        for note in [false, true] {
+            let key = if note { "note-field" } else { "highlight-menu" };
+            let place = |block, offset| Place { block, offset, ..Place::default() };
+            for (start, end, side, bottom) in [
+                (place(block, 0), place(block, 600), 768.0, 808.0),
+                (place(0, 0), place(block, 600), 768.0, 808.0),
+                (place(0, 0), place(0, 10), 152.0, 112.0 + 29.0),
+            ] {
+                open(&mut rt).place = Place::default();
+                show_mark(&mut rt, start, end, note);
+                let menus: Vec<[f32; 4]> = rt.elements().iter().filter(|e| e.key.as_deref() == Some(key)).map(|e| e.rect).collect();
+                assert_eq!(menus.len(), 1);
+                let [x, y, w, _] = menus[0];
+                assert!((x + w / 2.0 - side - 260.0).abs() < 1.0 && (y - bottom - 2.0).abs() < 1.0, "{menus:?}");
+            }
+            open(&mut rt).place = next;
+            show_mark(&mut rt, place(0, 0), place(0, 10), note);
+            assert!(rt.find(key).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_opens_below_the_last_line_of_its_words() {
+        for layout in [Layout::Pages, Layout::Scroll] {
+            let (dir, mut rt) = reading("field", layout);
+            rewrite(&mut rt, |_| "extraordinarily unconventional whale ".repeat(20));
+            open(&mut rt).go(Place::default());
+            settle(&mut rt);
+            let laid = open(&mut rt).column(0);
+            let second = (1..300).find(|&at| laid.blocks[0].line_of(at) == 1).unwrap();
+            let place = |offset| Place { offset, ..Place::default() };
+            for note in [false, true] {
+                show_mark(&mut rt, place(0), place(second), note);
+                let top = rect(&rt, if layout == Layout::Pages { "left-b0-0" } else { "b0-0" })[1];
+                let field = rect(&rt, if note { "note-field" } else { "highlight-menu" })[1];
+                assert!((field - top - 31.0).abs() < 1.0, "{layout:?} {note} {field} {top}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_menu_of_a_verse_is_in_the_window() {
+        let (dir, mut rt) = reading("verse", Layout::Scroll);
+        rt.update(crate::bible::view::toggle);
+        settle(&mut rt);
+        for bottom in [600.0, 890.0, 910.0] {
+            let [_, y, _, h] = rect(&rt, "verse-20");
+            rt.wheel(1300.0, 500.0, bottom - y - h);
+            rt.frame(0.2);
+            let [x, y, w, h] = rect(&rt, "verse-20");
+            assert!((y + h - bottom).abs() < 1.0, "{y} {h} {bottom}");
+            drag(&mut rt, &[(x + 60.0, y + 10.0), (x + w - 40.0, y + 12.0)]);
+            let [_, menu, _, height] = rect(&rt, "verse-menu");
+            assert!(menu >= 52.0 && menu + height <= 900.0, "{menu} for {bottom}");
+            assert!(menu >= y + h || menu + height <= y, "{menu} is on the verse");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
