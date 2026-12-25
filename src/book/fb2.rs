@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta, read_parts, unread, year};
+use super::{Book, Chapter, ImageStore, Meta, nest, read_parts, unread, year};
 use crate::hash::FastMap;
 use base64::Engine;
 use base64::alphabet::STANDARD;
@@ -27,16 +27,23 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let cover = covers.iter().find_map(|id| picture(bytes, &binaries, id));
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
     let mut ids = FastMap::default();
+    let mut sections = Vec::new();
     for parsed in read_parts(&secs, parse_section) {
         let parsed = parsed.unwrap_or_else(unread);
         if parsed.blocks.is_empty() {
             continue;
         }
         ids.extend(parsed.anchors.into_iter().map(|(id, block)| (id, (book.chapters.len(), block))));
+        sections.push(parsed.sections);
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
     }
     for link in book.chapters.iter_mut().flat_map(|c| &mut c.blocks).flat_map(|b| &mut b.links) {
         link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).copied();
+    }
+    book.toc = book.headings();
+    // The title of the book stands beside its first section, not above it.
+    for chapter in book.toc.chunk_by_mut(|a, b| a.chapter == b.chapter) {
+        nest(chapter, |entry| sections[entry.chapter][entry.block].max(1));
     }
     Ok(book)
 }
@@ -502,6 +509,24 @@ mod tests {
             let pictures = ["a", "b"].map(|id| picture(&bytes, &split(&bytes).1, id));
             assert_eq!(pictures, [Some(b"hello".to_vec()), Some(b"world".to_vec())]);
         }
+    }
+
+    #[test]
+    fn the_contents_follow_the_sections() {
+        let contents = |body: &str| {
+            let book = read(format!("<FictionBook><body>{body}</body></FictionBook>").as_bytes()).unwrap();
+            book.toc.into_iter().map(|entry| (entry.title, entry.chapter, entry.depth)).collect::<Vec<_>>()
+        };
+        let entries = |list: &[(&str, usize, usize)]| list.iter().map(|(title, chapter, depth)| (title.to_string(), *chapter, *depth)).collect::<Vec<_>>();
+        let section = |title: &str, inner: &str| format!("<section><title><p>{title}</p></title>{inner}</section>");
+        let text = "<p>Text.</p>";
+        let part = section("Part One", &[section("Departure", &section("Night", text)), section("Arrival", text)].concat());
+        assert_eq!(
+            contents(&format!("<title><p>Book</p></title>{part}{}", section("Part Two", &section("Home", text)))),
+            entries(&[("Book", 0, 0), ("Part One", 0, 0), ("Departure", 0, 1), ("Night", 0, 2), ("Arrival", 0, 1), ("Part Two", 1, 0), ("Home", 1, 1)])
+        );
+        // A section with no title does not make a level.
+        assert_eq!(contents(&format!("<section>{}<section/>{}</section>", section("One", text), section("Two", text))), entries(&[("One", 0, 0), ("Two", 0, 0)]));
     }
 
     #[test]

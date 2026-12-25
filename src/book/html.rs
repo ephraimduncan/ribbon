@@ -868,6 +868,8 @@ pub struct Parsed {
     raw: Vec<Raw>,
     pub anchors: HashMap<String, usize>,
     pub starts: Vec<usize>,
+    /// How many `<section>` elements are open around each block.
+    pub sections: Vec<usize>,
     pub title: Option<String>,
 }
 
@@ -1751,6 +1753,7 @@ impl<'a, 's> Builder<'a, 's> {
             self.out.anchors.entry(id).or_insert(self.out.blocks.len());
         }
         self.out.starts.push(at);
+        self.out.sections.push(self.open.iter().filter(|open| open.name == "section").count());
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });
     }
