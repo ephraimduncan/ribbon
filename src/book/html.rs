@@ -531,6 +531,20 @@ pub struct Style {
     height: Option<f32>,
 }
 
+/// What a rule or a `style` attribute declares, with the `!important` part of it on its own.
+#[derive(Clone, Copy, Default)]
+struct Declared {
+    plain: Style,
+    important: Style,
+}
+
+impl Declared {
+    #[inline]
+    fn over(self, later: Declared) -> Declared {
+        Declared { plain: self.plain.over(later.plain), important: self.important.over(later.important) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Size {
     Times(f32),
@@ -604,14 +618,14 @@ impl Style {
 #[derive(Clone, Default)]
 pub struct Styles {
     rules: Vec<Rule>,
-    by_tag: FastMap<String, (Style, Vec<usize>)>,
+    by_tag: FastMap<String, (Declared, Vec<usize>)>,
     by_class: FastMap<String, Vec<usize>>,
 }
 
 #[derive(Clone)]
 struct Rule {
     steps: Vec<Step>,
-    style: Style,
+    style: Declared,
     weight: (usize, usize),
 }
 
@@ -706,13 +720,13 @@ impl Styles {
     }
 
     #[inline]
-    fn of(&self, tag: &str, classes: &str, open: &[Open<'_>], scratch: &mut Vec<usize>) -> Style {
+    fn of(&self, tag: &str, classes: &str, open: &[Open<'_>], scratch: &mut Vec<usize>) -> Declared {
         if self.by_tag.is_empty() && self.by_class.is_empty() {
-            return Style::default();
+            return Declared::default();
         }
         let (base, complex) = match self.by_tag.get(tag) {
             Some((s, list)) => (*s, list.as_slice()),
-            None => (Style::default(), &[][..]),
+            None => (Declared::default(), &[][..]),
         };
         if complex.is_empty() && (classes.is_empty() || self.by_class.is_empty()) {
             return base;
@@ -797,14 +811,18 @@ fn unwrapped(selectors: &str) -> &str {
     rest
 }
 
-fn declared(body: &str) -> Style {
-    let mut style = Style::default();
+fn declared(body: &str) -> Declared {
+    let mut all = Declared::default();
     if body.is_empty() {
-        return style;
+        return all;
     }
     for declaration in body.split(';') {
         let Some((name, value)) = declaration.split_once(':') else { continue };
-        let value = value.trim().trim_end_matches("!important").trim();
+        let (value, style) = match value.split_once('!') {
+            None => (value.trim(), &mut all.plain),
+            Some((value, mark)) if mark.trim().eq_ignore_ascii_case("important") => (value.trim(), &mut all.important),
+            Some(_) => continue,
+        };
         let value_cow: Cow<'_, str> = if value.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(value.to_ascii_lowercase())
         } else {
@@ -854,7 +872,7 @@ fn declared(body: &str) -> Style {
             _ => {}
         }
     }
-    style
+    all
 }
 
 const PAGE_WIDTH: f32 = 30.0;
@@ -1240,7 +1258,8 @@ impl<'a, 's> Builder<'a, 's> {
                 if let Some(src) = src {
                     self.flush();
                     let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
-                    let wide = self.styles.of(name, &classes, &self.open, &mut self.scratch).wide == Some(true) || attrs.width == Some("100%");
+                    let sheet = self.styles.of(name, &classes, &self.open, &mut self.scratch);
+                    let wide = sheet.plain.over(sheet.important).wide == Some(true) || attrs.width == Some("100%");
                     let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
                     self.place(tag.at, Block { kind: Kind::Image, text: alt, align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                     self.start = tag.at;
@@ -1287,8 +1306,9 @@ impl<'a, 's> Builder<'a, 's> {
                 _ => Style { align: attrs.align.filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
             };
             let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
-            let inline = attrs.style.and_then(decode_attr).map_or_else(Style::default, |s| declared(&s));
-            let style = own.over(self.styles.of(name, &classes, &self.open, &mut self.scratch)).over(inline);
+            let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
+            let sheet = self.styles.of(name, &classes, &self.open, &mut self.scratch);
+            let style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
             match style.display {
                 Some(Display::None) => self.hidden += 1,
                 Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
@@ -1904,7 +1924,7 @@ mod tests {
     #[test]
     fn the_font_shorthand_sets_slant_weight_and_size() {
         let read = |value: &str| {
-            let style = declared(&format!("font-style: italic; font: {value}"));
+            let style = declared(&format!("font-style: italic; font: {value}")).plain;
             (style.italic, style.bold, style.size)
         };
         assert_eq!(read("bold 1.6em/1.2 serif"), (Some(false), Some(true), Some(Size::Times(1.6))));
@@ -1913,6 +1933,14 @@ mod tests {
         assert_eq!(read("italic 8em serif"), (Some(true), Some(false), None));
         assert_eq!(read("inherit"), (Some(true), None, None));
         assert_eq!(read("caption"), (Some(true), None, None));
+    }
+
+    #[test]
+    fn an_important_declaration_wins() {
+        let styles = Styles::parse("p { text-align: center !important } p.x { text-align: right } .w { font-weight: bold ! important; font-weight: normal } .v { font-weight: bold !IMPORTANT } .n { font-weight: bold !ie } .h { display: none !important }");
+        let page = r#"<p class="x">Sheet.</p><p style="text-align: left">Inline.</p><p style="text-align: right !important">Both.</p><p class="w">Bold.</p><p class="v">Bold.</p><p class="n">Not bold.</p><p class="h" style="display: block">Gone.</p>"#;
+        let seen: Vec<_> = blocks_with(page, &styles, |name| name).blocks.iter().map(|b| (b.align, b.marks.len())).collect();
+        assert_eq!(seen, [(Align::Center, 0), (Align::Center, 0), (Align::End, 0), (Align::Center, 1), (Align::Center, 1), (Align::Center, 0)]);
     }
 
     #[test]
