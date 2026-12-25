@@ -5,7 +5,7 @@ use crate::hash::{FastMap, FastSet};
 use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
-use crate::library::search::{Context, Query, contains_ci};
+use crate::library::search::{Context, Query, contains_ci, fold};
 use crate::library::text::{Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
@@ -874,13 +874,14 @@ impl App {
                 };
             }
         }
-        let needle = self.highlight_search.text.trim().to_lowercase();
+        let needle = fold(self.highlight_search.text.trim());
         let ascii = needle.is_ascii();
+        let finds = |text: &str| contains_ci(&fold(text), &needle, ascii);
         let mut total_highlights = 0usize;
         let mut total_notes = 0usize;
         let mut by_book: FastMap<BookId, (i64, Vec<usize>)> = FastMap::default();
         for (i, h) in self.data.highlights.iter().enumerate() {
-            if !needle.is_empty() && !contains_ci(&h.text, &needle, ascii) && !contains_ci(&h.note, &needle, ascii) {
+            if !needle.is_empty() && !finds(&h.text) && !finds(&h.note) {
                 continue;
             }
             total_highlights += 1;
@@ -1454,6 +1455,17 @@ mod tests {
             assert_eq!((app.data.books[i].title.as_str(), shown[at]), ("Zorba", i));
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_typed_apostrophe_finds_the_curly_one_in_highlights_and_notes() {
+        let mut app = App::blank(PathBuf::new());
+        let mark = |text: &str, note: &str| Highlight { book: 1, text: text.into(), note: note.into(), ..Highlight::default() };
+        app.data.highlights = vec![mark("The Bird’s eye", ""), mark("x", "bird's"), mark("birds", "")];
+        for typed in ["bird's", "BIRD’S "] {
+            app.highlight_search = TextEdit::new(typed);
+            assert_eq!(app.highlights_view().total_highlights, 2, "{typed}");
+        }
     }
 
     #[test]

@@ -315,6 +315,11 @@ fn contains_ci_prepared(haystack: &str, needle: &str, needle_ascii: bool, has_i:
     haystack.to_lowercase().contains(needle)
 }
 
+/// The form of a text that the searches compare: small letters, and `’` finds `'`.
+pub fn fold(text: &str) -> String {
+    text.chars().map(|c| match c { '‘' | '’' | 'ʼ' => '\'', '“' | '”' | '„' => '"', c => c }).collect::<String>().to_lowercase()
+}
+
 pub fn contains_ci(haystack: &str, needle: &str, needle_ascii: bool) -> bool {
     if needle.is_empty() {
         return true;
