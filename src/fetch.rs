@@ -59,6 +59,8 @@ pub struct Job {
     covers: Vec<Option<Pixels>>,
     /// How many sources did not answer yet.
     waiting: usize,
+    /// The dialog showed a match of this book.
+    seen: bool,
     failures: Vec<String>,
 }
 
@@ -102,7 +104,7 @@ fn held(book: &BookRow, i: usize) -> String {
 
 impl Job {
     pub fn new(book: BookRow) -> Job {
-        Job { book, pick: 0, take: [true; 7], take_cover: true, matches: Vec::new(), covers: Vec::new(), waiting: SOURCES.len(), failures: Vec::new() }
+        Job { book, pick: 0, take: [true; 7], take_cover: true, matches: Vec::new(), covers: Vec::new(), waiting: SOURCES.len(), seen: false, failures: Vec::new() }
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -112,13 +114,15 @@ impl Job {
         self.waiting = 0;
     }
 
-    /// Adds the matches at the end, so that the match on the screen stays.
+    /// Keeps the matches in the order of `SOURCES`, but puts them last if the user saw one, so that its place stays.
     fn hear(&mut self, source: &str, answer: Result<Found, String>) {
         self.waiting -= 1;
         match answer {
             Ok((matches, covers)) => {
-                self.matches.extend(matches);
-                self.covers.extend(covers);
+                let rank = |name: &str| SOURCES.iter().position(|(source, _)| *source == name);
+                let at = if self.seen { self.matches.len() } else { self.matches.partition_point(|m| rank(m.source) < rank(source)) };
+                self.matches.splice(at..at, matches);
+                self.covers.splice(at..at, covers);
             }
             Err(e) => self.failures.push(format!("{source} ({e})")),
         }
@@ -162,6 +166,12 @@ impl Fetch {
         let answers = search_all(if demo { &[] } else { &books }, waker, SOURCES);
         Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, failed: false, answers }
     }
+
+    fn mark_seen(&mut self) {
+        if let Some(job) = self.jobs.get_mut(self.at) {
+            job.seen |= !job.matches.is_empty();
+        }
+    }
 }
 
 fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, Ask); 4]) -> Receiver<Answer> {
@@ -194,6 +204,7 @@ fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, 
 
 pub fn poll(s: &mut App) -> bool {
     let Some(fetch) = &mut s.fetch else { return false };
+    fetch.mark_seen();
     let mut changed = false;
     while let Ok((id, source, answer)) = fetch.answers.try_recv() {
         if let Some(job) = fetch.jobs.iter_mut().find(|j| j.book.id == id) {
@@ -303,6 +314,7 @@ pub fn view(s: &App) -> Option<El> {
             };
             ui::nav_row(format!("job-{}", job.book.id), &job.book.title, state, i == fetch.at, &p).on_press(move |s: &mut App| {
                 if let Some(fetch) = &mut s.fetch {
+                    fetch.mark_seen();
                     fetch.at = i;
                 }
             })
@@ -747,6 +759,15 @@ mod tests {
         job.hear(GOODREADS, titled("late"));
         job.hear(LIBGEN, Err("down".into()));
         assert_eq!((job.pick, job.matches.len(), job.covers.len(), job.waiting), (1, 3, 3, 0));
+
+        for (seen, order) in [(false, [APPLE_BOOKS, GOODREADS, LIBGEN]), (true, [LIBGEN, GOODREADS, APPLE_BOOKS])] {
+            let mut job = Job::new(BookRow::default());
+            for source in [LIBGEN, GOODREADS, APPLE_BOOKS] {
+                job.hear(source, Ok((vec![Match { source, ..Match::default() }], vec![None])));
+                job.seen = seen;
+            }
+            assert_eq!(job.matches.iter().map(|m| m.source).collect::<Vec<_>>(), order);
+        }
 
         let mut job = Job::new(BookRow::default());
         for (source, answer) in [(APPLE_BOOKS, none()), (GOODREADS, Err("down".into())), (OPEN_LIBRARY, none()), (LIBGEN, Err("down".into()))] {
