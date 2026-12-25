@@ -632,18 +632,33 @@ struct Rule {
 
 #[derive(Clone)]
 struct Step {
+    child: bool,
     tag: String,
     classes: Vec<String>,
 }
 
 impl Step {
-    fn parse(text: &str) -> Option<Step> {
+    /// The steps of a selector, from the outside in. A `child` stands directly inside the step before it.
+    fn all(selector: &str) -> Option<Vec<Step>> {
+        let mut steps = Vec::new();
+        let mut child = false;
+        for text in selector.replace('>', " > ").split_whitespace() {
+            if text != ">" {
+                steps.push(Step::parse(text, std::mem::take(&mut child))?);
+            } else if steps.is_empty() || std::mem::replace(&mut child, true) {
+                return None;
+            }
+        }
+        (!child).then_some(steps)
+    }
+
+    fn parse(text: &str, child: bool) -> Option<Step> {
         if text.contains(['#', '[', ':', '*', '@']) {
             return None;
         }
         let mut parts = text.split('.');
         let tag = parts.next()?.to_ascii_lowercase();
-        Some(Step { tag, classes: parts.map(String::from).collect() })
+        Some(Step { child, tag, classes: parts.map(String::from).collect() })
     }
 
     #[inline]
@@ -657,6 +672,20 @@ impl Step {
             many => many.iter().all(|class| classes.split_whitespace().any(|c| c == class)),
         }
     }
+}
+
+/// Whether the open elements fit the outer steps of a selector.
+/// Steps joined by `>` fit as one run, and the innermost place for a run leaves the most room for the steps outside it.
+fn surrounded(mut outer: &[Step], mut child: bool, mut open: &[Open<'_>]) -> bool {
+    while !outer.is_empty() {
+        let (rest, run) = outer.split_at(outer.iter().rposition(|step| !step.child).unwrap_or(0));
+        let Some(inmost) = open.len().checked_sub(run.len()) else { return false };
+        let lowest = if child { inmost } else { 0 };
+        let fits = |at: &usize| run.iter().zip(&open[*at..]).all(|(step, el)| step.fits(&el.name, &el.classes));
+        let Some(at) = (lowest..=inmost).rev().find(fits) else { return false };
+        (outer, open, child) = (rest, &open[..at], false);
+    }
+    true
 }
 
 struct Open<'a> {
@@ -709,12 +738,7 @@ impl Styles {
             let style = declared(&rest[..close]);
             rest = rest.get(close + 1..).unwrap_or("");
             for selector in selectors.split(',').filter(|selector| !selector.contains(['+', '~'])) {
-                let steps: Option<Vec<Step>> = if selector.contains('>') {
-                    selector.replace('>', " ").split_whitespace().map(Step::parse).collect()
-                } else {
-                    selector.split_whitespace().map(Step::parse).collect()
-                };
-                let Some(steps) = steps else { continue };
+                let Some(steps) = Step::all(selector) else { continue };
                 let Some(last) = steps.last() else { continue };
                 if steps.len() == 1 && last.classes.is_empty() && !last.tag.is_empty() {
                     let slot = self.by_tag.entry(last.tag.clone()).or_default();
@@ -762,16 +786,8 @@ impl Styles {
         let check = |indices: &[usize], scratch: &mut Vec<usize>| {
             for &i in indices {
                 let (last, outer) = self.rules[i].steps.split_last().expect("a rule has a step");
-                if !last.fits(tag, classes) {
-                    continue;
-                }
-                if outer.is_empty() {
+                if last.fits(tag, classes) && surrounded(outer, last.child, open) {
                     scratch.push(i);
-                } else {
-                    let mut around = open.iter();
-                    if outer.iter().all(|step| around.any(|el| step.fits(&el.name, &el.classes))) {
-                        scratch.push(i);
-                    }
                 }
             }
         };
@@ -2000,6 +2016,22 @@ mod tests {
             assert_eq!((shown.len(), shown[0].align), (if applies { 1 } else { 2 }, Align::Center), "{media}");
             let embedded = format!("<style media=\"{media}\">.mobi {{ display: none }}</style>{page}");
             assert_eq!(read_with_embedded(&embedded, &Styles::default()).blocks.len(), shown.len(), "{media}");
+        }
+    }
+
+    #[test]
+    fn a_child_selector_needs_the_element_right_outside() {
+        let bold = |selector: &str, page: &str| {
+            let styles = Styles::parse(&format!("{selector} {{ font-weight: bold }}"));
+            !blocks_with(page, &styles, |name| name).blocks[0].marks.is_empty()
+        };
+        let nested = r#"<div class="a"><div class="b"><div class="a"><blockquote><p>One.</p></blockquote></div></div></div>"#;
+        for (selector, fits) in [
+            ("blockquote > p", true), ("blockquote>p", true), (".a > p", false), (".a p", true),
+            (".a > blockquote > p", true), (".b > blockquote p", false), (".b > .a p", true), (".a > .b p", true),
+            (".a > .b > p", false), (".a > .b .a p", true), (".b .b p", false), ("> p", false), ("blockquote >", false),
+        ] {
+            assert_eq!(bold(selector, nested), fits, "{selector}");
         }
     }
 
