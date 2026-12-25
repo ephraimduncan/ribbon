@@ -401,12 +401,12 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
     let picture = ticked_cover(s, book, 156.0, 234.0);
     let caption = col().gap(2.0)
-        .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate())
+        .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate().a11y_hidden())
         .child(row().gap(8.0).justify_between()
             .child(text(&book.author).font(face(12.0, 400.0, 16.0)).color(p.label).shrink().truncate())
             .child(text(standing(book)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)));
-    let tile = col().key(format!("book-{id}")).role("button").label(book.title.clone()).w(156.0).gap(12.0)
-        .child(ui::pressable(picture).label(book.title.clone()).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx)))
+    let tile = col().key(format!("book-{id}")).w(156.0).gap(12.0)
+        .child(with_menu(ui::pressable(picture), id).label(book.title.clone()).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx)))
         .child(caption);
     with_menu(tile, id)
 }
