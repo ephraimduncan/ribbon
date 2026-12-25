@@ -646,7 +646,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                         Face::Italic => span.italic(),
                         Face::Bold => span.bold(),
                         Face::BoldItalic => span.bold().italic(),
-                        Face::Caps => span.size(ty.caps()),
+                        Face::Caps => span.size(if laid.small { ty.small() } else { ty }.caps()),
                         Face::Regular => span,
                     }
                 });

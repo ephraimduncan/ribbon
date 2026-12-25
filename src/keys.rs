@@ -890,4 +890,33 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn the_words_that_open_a_chapter_stay_in_the_column() {
+        rune::text::add_font(include_bytes!("../assets/fonts/Literata.ttf").to_vec());
+        for layout in [Layout::Pages, Layout::Scroll] {
+            let (dir, mut rt) = reading("opening", layout);
+            let book = std::rc::Rc::make_mut(&mut open(&mut rt).book);
+            book.indented = true;
+            let blocks = &mut book.chapters[0].blocks;
+            (blocks[0].kind, blocks[1].kind, blocks[2].small) = (Kind::Heading(1), Kind::Heading(2), true);
+            let text = ["The Life and Strange Surprizing Adventures of Robinson Crusoe, of York, Mariner", "The Journal", "Copyright belongs to the publisher, and no part of this book may be copied by any means without a letter that says so."];
+            rewrite(&mut rt, |i| text.get(i).unwrap_or(&"more").to_string());
+            open(&mut rt).go(Place::default());
+            settle(&mut rt);
+            for width in (900..1440).step_by(20) {
+                rt.set_viewport((width as f32, 900.0), 1.0);
+                (0..8).for_each(|_| settle(&mut rt));
+                let shown: Vec<_> = rt.elements().into_iter().filter(|e| e.text.as_deref().is_some_and(|shown| shown == text[0] || shown == text[1] || shown.starts_with("COPY"))).collect();
+                assert_eq!(shown.len(), 3);
+                for pair in shown.windows(2) {
+                    assert!(pair[0].rect[1] + pair[0].rect[3] <= pair[1].rect[1], "{width}");
+                }
+                for e in shown {
+                    assert!(e.text_size.unwrap()[0] <= e.rect[2] + 0.1, "{width}: {:?} in {:?}", e.text_size, e.rect);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

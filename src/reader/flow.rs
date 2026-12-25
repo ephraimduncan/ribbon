@@ -62,7 +62,7 @@ impl Type {
         TextStyle { line_height: (size * 48.0 / 44.0).round(), tracking: size * -0.02, ..TextStyle::new(size, 500.0) }.family(Family::Named(self.family))
     }
 
-    fn small(&self) -> Type {
+    pub fn small(&self) -> Type {
         Type { size: (self.size * 0.8).round(), line: (self.line * 0.8).round(), ..*self }
     }
 
