@@ -334,17 +334,17 @@ pub fn export(lib: &Library) -> Result<(), String> {
 
     let folder = lib.root.join(COVERS);
     fs::create_dir_all(&folder).map_err(fail)?;
-    let mut kept = FastSet::default();
+    let mut stmt = lib.db.conn.prepare_cached("SELECT path FROM books WHERE cover IS NOT NULL").map_err(fail)?;
+    let kept: FastSet<String> = stmt.query_map([], |r| Ok(cover_file(&r.get::<_, String>(0)?))).map_err(fail)?.collect::<rusqlite::Result<_>>().map_err(fail)?;
+    // Names that differ only in letter case are one file on most disks, so the old names go first.
+    for old in fs::read_dir(&folder).into_iter().flatten().flatten().filter(|entry| !kept.contains(&*entry.file_name().to_string_lossy())) {
+        let _ = fs::remove_file(old.path());
+    }
     let mut stmt = lib.db.conn.prepare_cached("SELECT path, cover FROM books WHERE cover IS NOT NULL").map_err(fail)?;
     let covers = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(fail)?;
     for row in covers {
         let (path, cover) = row.map_err(fail)?;
-        let file = cover_file(&path);
-        write_if_changed(&folder.join(&file), &cover)?;
-        kept.insert(file);
-    }
-    for old in fs::read_dir(&folder).into_iter().flatten().flatten().filter(|entry| !kept.contains(&*entry.file_name().to_string_lossy())) {
-        let _ = fs::remove_file(old.path());
+        write_if_changed(&folder.join(cover_file(&path)), &cover)?;
     }
     Ok(())
 }
@@ -1004,7 +1004,6 @@ mod tests {
         fs::rename(first.join("fiction"), first.join("Fiction")).unwrap();
         lib.sync(20).unwrap();
         save(&lib, 50).unwrap();
-        save(&lib, 60).unwrap();
 
         run(&scratch, "git", &["clone", "-q", "remote.git", "second"]).unwrap();
         let copy = Library::open(&second).unwrap();
