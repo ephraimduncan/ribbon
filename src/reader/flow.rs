@@ -37,8 +37,8 @@ impl Type {
         match face {
             Face::Regular => body,
             Face::Italic => body.italic(),
-            Face::Bold => TextStyle { weight: 700.0, ..body },
-            Face::BoldItalic => TextStyle { weight: 700.0, ..body }.italic(),
+            Face::Bold => TextStyle { weight: 600.0, ..body },
+            Face::BoldItalic => TextStyle { weight: 600.0, ..body }.italic(),
             Face::Caps => TextStyle { size: self.caps(), ..body },
         }
     }
@@ -116,6 +116,8 @@ pub struct Composed {
     pub display: String,
     pub spans: Vec<(Range<usize>, Face)>,
     pub hyphens: Vec<Range<usize>>,
+    /// The spaces that only keep a last line from going up.
+    gaps: Vec<usize>,
     anchors: Vec<(usize, usize)>,
     pub links: Vec<(Range<usize>, String)>,
 }
@@ -133,6 +135,19 @@ impl Composed {
         let (from, to) = self.anchors.get(at).copied().unwrap_or_default();
         let limit = self.anchors.get(at + 1).map_or(usize::MAX, |next| next.0);
         (from + display.saturating_sub(to)).min(limit)
+    }
+
+    /// The parts of `range` that show text of the book.
+    pub fn parts(&self, range: Range<usize>) -> Vec<Range<usize>> {
+        let mut start = range.start;
+        let mut out = Vec::new();
+        for &gap in self.gaps.iter().filter(|gap| range.contains(gap)) {
+            out.push(start..gap);
+            start = gap + 1;
+        }
+        out.push(start..range.end);
+        out.retain(|part| !part.is_empty());
+        out
     }
 }
 
@@ -372,10 +387,6 @@ impl FontMetrics {
         singles.push_str("n n");
         let nn_space_end = singles.len();
         singles.push(SEP);
-        let nn_start = singles.len();
-        singles.push_str("nn");
-        let nn_end = singles.len();
-        singles.push(SEP);
 
         let rl = ts.run_layout(&Run::new(singles), style, 1.0);
         let mut adv: Box<[[f32; 128]; 128]> = vec![[f32::NAN; 128]; 128].into_boxed_slice().try_into().unwrap();
@@ -383,8 +394,7 @@ impl FontMetrics {
             adv[NO_PREV][slot as usize] = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
         }
         let w_n_n = rl.x(nn_space_end).unwrap_or(0.0) - rl.x(nn_space_start).unwrap_or(0.0);
-        let w_nn = rl.x(nn_end).unwrap_or(0.0) - rl.x(nn_start).unwrap_or(0.0);
-        let space = (w_n_n - w_nn).max(0.0);
+        let space = (w_n_n - 2.0 * adv[NO_PREV][b'n' as usize]).max(0.0);
         let hyphen = adv[NO_PREV][b'-' as usize];
         let min_alpha = (b'a'..=b'z').map(|b| adv[NO_PREV][b as usize]).fold(f32::INFINITY, f32::min);
         let min_hyphen_room = if min_alpha.is_finite() { hyphen + min_alpha * 1.5 } else { hyphen };
@@ -895,7 +905,12 @@ fn break_single_face(
                                 }
                                 6
                             }
-                            0xA6 => 7,
+                            0xA6 => {
+                                if p > at {
+                                    maybe_dash = true;
+                                }
+                                7
+                            }
                             _ => {
                                 if b2 == 0x90 && p > at {
                                     maybe_dash = true;
@@ -1995,12 +2010,15 @@ fn opening_words(text: &str) -> usize {
 }
 
 pub const JOINER: char = '\u{2060}';
+pub const BREAK: char = '\u{200b}';
+pub const GAP: &str = "\u{200b} ";
 
 fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
     let mut display = String::with_capacity(text.len() + text.len() / 5 + lines.len() * 2);
     let mut anchors = Vec::with_capacity(text.len() / 6 + 2);
     anchors.push((0, 0));
     let mut hyphens = Vec::new();
+    let mut gaps = Vec::new();
     let mut note = |source: usize, shown: usize| {
         let (from, to) = anchors[anchors.len() - 1];
         if source - from != shown - to {
@@ -2019,6 +2037,12 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
             let mut at = 0usize;
             while at < len {
                 let b = bytes[at];
+                if at > 0 && can_break(bytes, at) {
+                    display.push_str(&slice[run_start..at]);
+                    display.push(JOINER);
+                    note(lstart + at, display.len());
+                    run_start = at;
+                }
                 if b == b' ' {
                     if at > run_start {
                         display.push_str(&slice[run_start..at]);
@@ -2027,31 +2051,6 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
                     at += 1;
                     note(lstart + at, display.len());
                     run_start = at;
-                } else if (b == b'-' || b == b'/') && at > 0 && at + 1 < len {
-                    display.push_str(&slice[run_start..=at]);
-                    display.push(JOINER);
-                    at += 1;
-                    note(lstart + at, display.len());
-                    run_start = at;
-                } else if b == 0xE2 && at + 2 < len && bytes[at + 1] == 0x80 && matches!(bytes[at + 2], 0x90 | 0x93 | 0x94) {
-                    let inside = at > 0 && at + 3 < len;
-                    if inside {
-                        let dash = matches!(bytes[at + 2], 0x93 | 0x94);
-                        if at > run_start {
-                            display.push_str(&slice[run_start..at]);
-                        }
-                        if dash {
-                            display.push(JOINER);
-                            note(lstart + at, display.len());
-                        }
-                        display.push_str(&slice[at..at + 3]);
-                        display.push(JOINER);
-                        at += 3;
-                        note(lstart + at, display.len());
-                        run_start = at;
-                    } else {
-                        at += 3;
-                    }
                 } else {
                     at += 1;
                 }
@@ -2063,9 +2062,7 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
             for (at, c) in slice.char_indices() {
                 let source = lstart + at;
                 let next_source = source + c.len_utf8();
-                let dash = matches!(c, '\u{2013}' | '\u{2014}');
-                let inside = at > 0 && next_source < lend;
-                if dash && inside {
+                if at > 0 && can_break(slice.as_bytes(), at) {
                     display.push(JOINER);
                     note(source, display.len());
                 }
@@ -2082,9 +2079,6 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
                         note(next_source, start_shown + rel);
                     }
                 }
-                if (dash || matches!(c, '-' | '\u{2010}' | '/')) && inside {
-                    display.push(JOINER);
-                }
                 note(next_source, display.len());
             }
         }
@@ -2096,12 +2090,36 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
             let between = &text[lend..next.start()];
             if between.contains('\n') || text[next.start()..].starts_with(is_mark) {
                 display.push('\n');
-            } else if !between.is_empty() {
-                display.push(' ');
+            } else {
+                // The widths can differ by a few pixels, so a wider gap keeps a short last line from going up.
+                let gap = next.end() == text.len() || text[next.end()..].starts_with('\n');
+                if gap {
+                    display.push_str(GAP);
+                } else if between.is_empty() && !line.hyphen() {
+                    display.push(BREAK);
+                }
+                if !between.is_empty() {
+                    display.push(' ');
+                }
+                if gap {
+                    gaps.push(display.len() - 1);
+                }
             }
         }
     }
-    Composed { display, spans: Vec::new(), hyphens, anchors, links: Vec::new() }
+    Composed { display, spans: Vec::new(), hyphens, gaps, anchors, links: Vec::new() }
+}
+
+/// Rune can end a line before `at`, inside a word.
+fn can_break(text: &[u8], at: usize) -> bool {
+    let (before, after) = text.split_at(at);
+    let ends = |marks: &[&str]| marks.iter().any(|mark| before.ends_with(mark.as_bytes()));
+    match after[0] {
+        b'(' | b'[' | b'{' | b'<' if before[at - 1].is_ascii_punctuation() => true,
+        0xE2 if after.starts_with("–".as_bytes()) || after.starts_with("—".as_bytes()) => true,
+        b' ' => ends(&["-", "/", "‐", "–", "—"]),
+        _ => ends(&["-", "/", "‐", "–", "—", "…", "?"]),
+    }
 }
 
 /// A mark joins the space or dash before it, so a line cannot end there.
@@ -2126,13 +2144,13 @@ mod tests {
         let text = "like silent sentinels all";
         let lines = [Line { range: 0..15, hyphen: true }, Line { range: 15..25, hyphen: false }];
         let (laid, comp) = compose(text, &lines, 4);
-        assert_eq!(comp.display, "LIKE\u{a0}silent\u{a0}sen-tinels\u{a0}all");
+        assert_eq!(comp.display, format!("LIKE\u{a0}silent\u{a0}sen-{GAP}tinels\u{a0}all"));
         assert_eq!(comp.hyphens, [17..18]);
         assert_eq!(laid.lines.iter().map(|l| l.start()).collect::<Vec<_>>(), [0, 15]);
         assert_eq!(comp.display_at(5), 6);
         assert_eq!(comp.source_at(6), 5);
-        assert_eq!(comp.display_at(15), 18);
-        assert_eq!(comp.source_at(18), 15);
+        assert_eq!(comp.display_at(15), 18 + GAP.len());
+        assert_eq!(comp.source_at(18 + GAP.len()), 15);
         assert_eq!(comp.source_at(17), 15);
         assert_eq!(comp.display_at(text.len()), comp.display.len());
         assert_eq!((laid.line_of(14), laid.line_of(15)), (0, 1));
@@ -2142,7 +2160,7 @@ mod tests {
     fn a_dash_inside_a_line_cannot_end_it() {
         let text = "the Cenomanian-Turonian types—hard";
         let (_, comp) = compose(text, &[Line { range: 0..11, hyphen: true }, Line { range: 11..text.len(), hyphen: false }], 0);
-        assert_eq!(comp.display, "the\u{a0}Cenoman-ian-\u{2060}Turonian\u{a0}types\u{2060}—\u{2060}hard");
+        assert_eq!(comp.display, format!("the\u{a0}Cenoman-{GAP}ian-\u{2060}Turonian\u{a0}types\u{2060}—\u{2060}hard"));
         assert_eq!(comp.source_at(comp.display_at(15)), 15);
         assert_eq!(&text[15..], "Turonian types—hard");
         let dash = comp.display.find('—').unwrap();
@@ -2178,12 +2196,38 @@ mod tests {
     #[test]
     fn a_space_between_lines_stays_a_space() {
         let (_, comp) = compose("one two\nthree", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }, Line { range: 8..13, hyphen: false }], 0);
-        assert_eq!(comp.display, "one two\nthree");
-        assert_eq!(comp.display_at(8), 8);
+        assert_eq!(comp.display, format!("one{GAP} two\nthree"));
+        assert_eq!(comp.source_at(comp.display_at(4)), 4);
+        assert_eq!(comp.source_at(comp.display_at(8)), 8);
+        let parts: Vec<&str> = comp.parts(comp.display_at(1)..comp.display_at(6)).into_iter().map(|part| &comp.display[part]).collect();
+        assert_eq!(parts, ["ne\u{200b} ", "tw"]);
         for (text, end) in [("one \u{301}x", 3), ("one \u{64e}x", 3), ("one-\u{301}x", 4)] {
             let (_, comp) = compose(text, &[Line { range: 0..end, hyphen: false }, Line { range: 4..7, hyphen: false }], 0);
             assert_eq!(comp.display, format!("{}\n{}", &text[..end], &text[4..]));
             assert_eq!(comp.source_at(comp.display_at(4)), 4);
+        }
+    }
+
+    #[test]
+    fn rune_draws_the_lines_that_ribbon_plans() {
+        let texts = [
+            "He was well…perhaps not quite so bad, and the “I…I cannot” of it …and then what?why not and so on to the end.",
+            "We saw a rise of 10%-20% in one year, and $5-$10 in the year--1850, with (pre-)history and -5 or (-5) degrees.",
+            "“But I never meant to—” she began, and he said—“go away”—to her. It was “that\u{2060}—” or “—never!” and no more.",
+            "See the note.[12] and the (first).(second) at x/y or a café–bar, and a well-known half-brother—not re-elected.",
+        ];
+        let blocks: Vec<Block> = texts.iter().map(|text| Block { text: text.to_string(), ..Block::default() }).collect();
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let mut window = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
+        for column in 200..500 {
+            let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: column as f32, justify: true, page: None, tallest: 667.0 };
+            let laid = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+            for (laid, block) in laid.blocks.iter().zip(&book.chapters[0].blocks) {
+                let shown = laid.composed(block);
+                let planned: Vec<usize> = laid.lines.iter().map(|line| shown.display_at(line.start())).collect();
+                let drawn: Vec<usize> = window.layout_rich(&shown.display, &[], ty.body(), 1.0, Some(ty.column)).lines().map(|line| line.text_range().start).collect();
+                assert_eq!(planned, drawn, "{column} {:?}", shown.display);
+            }
         }
     }
 

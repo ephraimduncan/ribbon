@@ -251,7 +251,7 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
 
 fn selectable(e: El) -> El {
     e.selection_group(true)
-        .selection_copy(|selection| Some(selection.text().replace('\u{a0}', " ").replace(super::flow::JOINER, "")))
+        .selection_copy(|selection| Some(selection.text().replace(super::flow::GAP, "").replace('\u{a0}', " ").replace([super::flow::JOINER, super::flow::BREAK], "")))
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
             let picked = if change.dragging() { None } else { change.selection().and_then(|sel| r.pick(sel)) };
@@ -512,11 +512,10 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let marked: Vec<(std::ops::Range<usize>, &Highlight)> = if mark_count == 0 {
                     Vec::new()
                 } else {
-                    chapter_marks[..marks_end].iter().filter(|h| index <= h.end.block).filter_map(|h| {
+                    chapter_marks[..marks_end].iter().filter(|h| index <= h.end.block).flat_map(|h| {
                         let from = if h.start.block == index { h.start.offset } else { 0 };
                         let to = if h.end.block == index { h.end.offset } else { source.len() };
-                        let range = composed.display_at(from)..composed.display_at(to);
-                        (range.start < range.end).then_some((range, h))
+                        composed.parts(composed.display_at(from)..composed.display_at(to)).into_iter().map(move |range| (range, h))
                     }).collect()
                 };
                 let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
@@ -547,7 +546,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 for hyphen in &composed.hyphens {
                     words = words.uncopied(hyphen.clone());
                 }
-                let found = sought.into_iter().flatten().map(|range| TextHighlight::new(composed.display_at(range.start)..composed.display_at(range.end), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
+                let found = sought.into_iter().flatten().flat_map(|range| composed.parts(composed.display_at(range.start)..composed.display_at(range.end))).map(|range| TextHighlight::new(range, p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
                 let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)).chain(found);
                 let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
                 if heading {

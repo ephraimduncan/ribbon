@@ -225,19 +225,21 @@ impl Breaker<'_> {
     }
 }
 
-const DASHES: [char; 4] = ['-', '\u{2010}', '\u{2013}', '\u{2014}'];
+/// A line can end after these marks inside a word, with no added hyphen.
+const BREAKS: [char; 5] = ['-', '\u{2010}', '\u{2013}', '\u{2014}', '…'];
 
 #[inline]
 pub(super) fn has_break_dash(word: &str) -> bool {
     let mut inner = word.chars();
     inner.next();
     inner.next_back();
-    inner.as_str().contains(DASHES)
+    inner.as_str().contains(BREAKS)
 }
 
 pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usize>), raw: &mut Vec<usize>, out: &mut Vec<(usize, bool)>) {
     out.clear();
     let mut run = 0;
+    let mut begun = false;
     let mut letters = |from: usize, to: usize, out: &mut Vec<(usize, bool)>| {
         let slice = &word[from..to];
         if slice.len() >= 5 && (slice.is_ascii() || slice.chars().count() >= 5) {
@@ -252,12 +254,13 @@ pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usi
     };
     if word.is_ascii() {
         for (i, &b) in word.as_bytes().iter().enumerate() {
+            begun |= b.is_ascii_alphanumeric();
             if b.is_ascii_alphabetic() {
                 continue;
             }
             letters(run, i, out);
             run = i + 1;
-            if b == b'-' && i > 0 && run < word.len() {
+            if b == b'-' && begun && starts_line(&word[run..]) {
                 out.push((run, false));
             }
         }
@@ -265,16 +268,22 @@ pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usi
         return;
     }
     for (i, c) in word.char_indices() {
+        begun |= c.is_alphanumeric();
         if c.is_alphabetic() {
             continue;
         }
         letters(run, i, out);
         run = i + c.len_utf8();
-        if DASHES.contains(&c) && i > 0 && run < word.len() {
+        if BREAKS.contains(&c) && begun && starts_line(&word[run..]) {
             out.push((run, false));
         }
     }
     letters(run, word.len(), out);
+}
+
+/// Text that starts with a closing mark stays with the text before it. A quote mark opens only if a word follows it.
+fn starts_line(rest: &str) -> bool {
+    rest.trim_start_matches(['(', '[', '{', '“', '”', '„', '‘', '’', '‚', '"', '\'', '«', '»', '‹', '›', '¿', '¡', '$', '£', '€', '#']).starts_with(char::is_alphanumeric)
 }
 
 #[cfg(test)]
@@ -310,6 +319,15 @@ mod tests {
     fn breaks_after_a_dash_without_adding_a_hyphen() {
         assert_eq!(lines("the water-gazers there", 100.0, 0.0), ["the water-", "gazers", "there"]);
         assert_eq!(lines("you see?—Posted", 100.0, 0.0), ["you see?—", "Posted"]);
+        assert_eq!(lines("I said—“go", 80.0, 0.0), ["I said—", "“go"]);
+        assert_eq!(lines("so well…perhaps", 90.0, 0.0), ["so well…", "perhaps"]);
+    }
+
+    #[test]
+    fn a_closing_mark_stays_with_the_dash_before_it() {
+        assert_eq!(lines("he is that—” she", 110.0, 0.0), ["he is", "that—” she"]);
+        assert_eq!(lines("the (pre-)history", 100.0, 0.0), ["the", "(pre-)history"]);
+        assert_eq!(lines("the (-5) one", 60.0, 0.0), ["the", "(-5)", "one"]);
     }
 
     #[test]
