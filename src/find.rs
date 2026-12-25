@@ -80,8 +80,6 @@ impl Find {
             }
         });
         self.results = Results::Searching;
-        self.getting.clear();
-        self.added.clear();
         self.failed.clear();
     }
 
@@ -141,9 +139,10 @@ fn take_in(s: &mut App, key: String, result: Result<Vec<u8>, String>) {
         Ok(()) => {
             find.added.insert(key);
         }
-        Err(e) => {
+        Err(e) if matches!(&find.results, Results::Found(found) if found.iter().any(|book| book.page == key)) => {
             find.failed.insert(key, e);
         }
+        Err(e) => s.notice = Some(e),
     }
 }
 
@@ -542,11 +541,16 @@ mod tests {
         app.lib = Some(crate::library::Library::open(&scratch.join("Books")).unwrap());
         app.find = Some(Find::new(None));
 
+        take_in(&mut app, "https://x.test/book.epub".into(), Err("no answer".into()));
+        assert_eq!(app.notice.take().as_deref(), Some("no answer"));
+        let shown = Book { page: "https://x.test/book.epub".into(), ..Book::default() };
+        app.find.as_mut().unwrap().results = Results::Found(vec![shown]);
         for wrong in [Err("no answer".to_string()), Ok(b"<html>".to_vec())] {
             take_in(&mut app, "https://x.test/book.epub".into(), wrong);
             let find = app.find.as_ref().unwrap();
             assert!(find.failed.contains_key("https://x.test/book.epub") && find.added.is_empty());
         }
+        assert_eq!(app.notice, None);
         take_in(&mut app, "https://x.test/book.epub".into(), Ok(epub));
 
         let books = app.lib.as_ref().unwrap().db.books().unwrap();
