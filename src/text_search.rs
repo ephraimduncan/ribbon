@@ -116,8 +116,13 @@ pub fn poll(s: &mut App) -> bool {
             t.all.clear();
             t.open.clear();
         }
-        changed |= reading != t.seen;
-        t.seen = reading;
+        if reading != t.seen {
+            changed = true;
+            t.seen = reading;
+            if let Some(r) = s.reader.as_mut().filter(|r| r.bible.open) {
+                r.bible.quoted = t.quoted(&r.bible.place);
+            }
+        }
         t.asked = t.words.text.clone();
         t.ask();
         if t.asked.trim().is_empty() {
@@ -190,4 +195,40 @@ pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
     s.go(Nav::Text);
     set_words(s, &words);
     tx.focus("text-input", false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{Block, Book, Chapter};
+    use crate::library::Library;
+    use crate::library::text::Listed;
+    use crate::reader::Reader;
+
+    #[test]
+    fn the_open_bible_follows_the_index() {
+        let home = std::env::temp_dir().join(format!("ribbon-quoted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let lib = Library::open(&home).unwrap();
+        let book = Book { chapters: vec![Chapter { title: "One".into(), blocks: vec![Block { text: "Read John 3:16.".into(), ..Block::default() }] }], ..Book::default() };
+        let id = lib.db.add_book("a.fb2", "fb2", &book.meta, (1, 1), None, 1).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let file = home.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let mut app = App::blank(home.clone());
+        app.text = Some(TextSearch::start(&file, progress.clone(), None));
+        let mut reader = Reader::new(&lib, row, book.clone(), Default::default(), None);
+        reader.bible.open = true;
+        reader.bible.place = reference::whole("John 3").unwrap();
+        app.reader = Some(reader);
+
+        index.add(&Listed { id, path: "a.fb2".into(), size: 1 }, &book).unwrap();
+        poll(&mut app);
+        assert!(app.reader.as_ref().unwrap().bible.quoted.is_empty());
+        progress.lock().unwrap().runs = 1;
+        assert!(poll(&mut app));
+        assert_eq!(app.reader.as_ref().unwrap().bible.quoted, [(16, 1)]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

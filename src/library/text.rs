@@ -45,6 +45,8 @@ pub struct Progress {
     pub total: usize,
     /// Books that the last run could not put in the index.
     pub failed: usize,
+    /// The runs that came to an end, so that a short run is news too.
+    pub runs: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -316,6 +318,7 @@ impl Indexer {
         std::thread::spawn(move || {
             let mut index = None;
             let mut level = None;
+            let mut runs = 0;
             while let Ok(mut books) = asked.recv() {
                 while let Ok(newer) = asked.try_recv() {
                     books = newer;
@@ -326,7 +329,8 @@ impl Indexer {
                 index = index.or_else(|| TextIndex::open(&file).ok());
                 let done = index.as_ref().is_some_and(|index| update(index, &root, &books, &tell).is_ok());
                 let failed = index.as_ref().and_then(|index| index.missing(&books).ok()).map_or(books.len(), |missing| missing.len());
-                tell(Progress { failed, ..Progress::default() });
+                runs += 1;
+                tell(Progress { failed, runs, ..Progress::default() });
                 level = done.then_some(books);
             }
         });
@@ -589,7 +593,7 @@ mod tests {
         let (a, b) = (write("a.fb2", "The shepherd leads."), write("bb.fb2", "The shepherd feeds."));
         let mut told = std::cell::RefCell::new(Vec::new());
         update(&index, &root, &[a.clone(), b.clone()], &|p| told.borrow_mut().push(p)).unwrap();
-        assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2, failed: 0 }));
+        assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2, ..Progress::default() }));
         assert_eq!(index.search("shepherd", 1).unwrap().len(), 2);
 
         let a = write("a.fb2", "The sheep follow the voice they know.");
@@ -615,23 +619,23 @@ mod tests {
         let end_of_run = || loop {
             let progress: Progress = tells.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
             if progress.total == 0 {
-                return progress.failed;
+                return (progress.runs, progress.failed);
             }
         };
         let mut book = Listed { id: 1, path: "old/a.fb2".into(), size: FB2.len() as u64 };
 
         std::fs::create_dir(&file).unwrap();
         indexer.keep(vec![book.clone()]);
-        assert_eq!(end_of_run(), 1);
+        assert_eq!(end_of_run(), (1, 1));
         std::fs::remove_dir(&file).unwrap();
         indexer.keep(vec![book.clone()]);
-        assert_eq!(end_of_run(), 1);
+        assert_eq!(end_of_run(), (2, 1));
         assert!(TextIndex::open(&file).unwrap().sizes().unwrap().is_empty());
 
         std::fs::write(root.join("a.fb2"), FB2).unwrap();
         book.path = "a.fb2".into();
         indexer.keep(vec![book]);
-        assert_eq!(end_of_run(), 0);
+        assert_eq!(end_of_run(), (3, 0));
         assert_eq!(TextIndex::open(&file).unwrap().search("shepherd", 1).unwrap().len(), 1);
     }
 
