@@ -256,17 +256,15 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
         }
         tx.commit()?;
     }
-    let todo: Vec<&Listed> = books.iter().filter(|b| known.get(&b.id) != Some(&b.size)).collect();
+    let file = |listed: &Listed| listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+    let todo: Vec<&Listed> = books.iter().filter(|b| known.get(&b.id) != Some(&b.size) && file(b).exists()).collect();
     if todo.is_empty() {
         return Ok(());
     }
     let mut progress = Progress { done: 0, total: todo.len() };
     tell(progress);
     for some in todo.chunks(AT_ONCE) {
-        let parsed = par_map(some, |listed| {
-            let file = listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
-            Some((*listed, book::open(&file).unwrap_or_default()))
-        });
+        let parsed = par_map(some, |listed| Some((*listed, book::open(&file(listed)).unwrap_or_default())));
         for (listed, book) in &parsed {
             index.add(listed, book)?;
         }
@@ -282,7 +280,6 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
 /// Keeps the index of one library level with it on a thread of its own.
 pub struct Indexer {
     ask: Sender<Vec<Listed>>,
-    sent: Vec<Listed>,
 }
 
 impl Indexer {
@@ -297,14 +294,12 @@ impl Indexer {
                 let _ = update(&index, &root, &books, &tell);
             }
         });
-        Indexer { ask, sent: Vec::new() }
+        Indexer { ask }
     }
 
-    pub fn keep(&mut self, books: Vec<Listed>) {
-        if books != self.sent {
-            let _ = self.ask.send(books.clone());
-            self.sent = books;
-        }
+    /// Asks also for a list that is the same as before: the file of a book can be back.
+    pub fn keep(&self, books: Vec<Listed>) {
+        let _ = self.ask.send(books);
     }
 }
 
@@ -438,16 +433,12 @@ fn floor(text: &str, mut at: usize) -> usize {
 mod tests {
     use super::*;
     use crate::book::{Block, Chapter, TocEntry};
+    use crate::library::tests::{Scratch, scratch};
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ribbon-text-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn index(name: &str) -> TextIndex {
-        TextIndex::open(&scratch(name).join("search.db")).unwrap()
+    fn index(name: &str) -> (Scratch, TextIndex) {
+        let dir = scratch(name);
+        let index = TextIndex::open(&dir.join("search.db")).unwrap();
+        (dir, index)
     }
 
     fn book(chapters: &[(&str, &[&str])]) -> Book {
@@ -469,7 +460,7 @@ mod tests {
 
     #[test]
     fn a_word_finds_its_other_forms_and_the_place_they_are_at() {
-        let index = index("forms");
+        let (_dir, index) = index("forms");
         let text = "A man who prays will see answers. Praying men are rare.";
         index.add(&listed(1), &book(&[("Chapter 1: The Call", &["Nothing here."]), ("Chapter 2: Prayer", &["Still nothing.", text])])).unwrap();
         let found = index.search("pray", 3).unwrap();
@@ -485,7 +476,7 @@ mod tests {
 
     #[test]
     fn phrases_exclusions_and_second_choices() {
-        let index = index("phrases");
+        let (_dir, index) = index("phrases");
         let blocks = ["Enter by the narrow gate.", "The gate is wide and the way is narrow.", "Love is patient.", "Mercy triumphs over judgment."];
         index.add(&listed(1), &book(&[("One", &blocks)])).unwrap();
         let blocks_of = |words: &str| -> Vec<usize> { index.hits_in(1, words).unwrap().iter().map(|hit| hit.place.block).collect() };
@@ -499,7 +490,7 @@ mod tests {
 
     #[test]
     fn odd_words_never_break_the_query() {
-        let index = index("odd");
+        let (_dir, index) = index("odd");
         index.add(&listed(1), &book(&[("One", &["Don't fear: \"only believe\" (Mark 5:36)."])])).unwrap();
         for words in ["", "\"", "*", "-", "OR", "OR OR", "-fear", "a\"b", "NEAR(fear", "fear AND", "(believe", "don't", "\"only believe", "- -"] {
             assert!(index.search(words, 3).is_ok(), "{words:?}");
@@ -511,7 +502,7 @@ mod tests {
 
     #[test]
     fn books_with_more_answers_come_first_with_their_best_answers() {
-        let index = index("rank");
+        let (_dir, index) = index("rank");
         index.add(&listed(1), &book(&[("One", &["Faith comes by hearing.", "Nothing."])])).unwrap();
         index.add(&listed(2), &book(&[("One", &["Faith.", "Faith and works.", "Faith, faith, faith.", "Works."])])).unwrap();
         let found = index.search("faith", 2).unwrap();
@@ -522,7 +513,7 @@ mod tests {
     #[test]
     fn the_contents_page_is_not_an_answer_but_a_heading_is() {
         use crate::book::html::Link;
-        let index = index("contents");
+        let (_dir, index) = index("contents");
         let mut book = book(&[("Contents", &["Chapter 2: Seeing Visions"]), ("Chapter 2: Seeing Visions", &["Chapter 2: Seeing Visions", "Visions come at night."])]);
         let link = |text: &str, to| vec![Link { range: 0..text.len(), href: "#".into(), to: Some(to) }];
         book.chapters[0].blocks[0].links = link("Chapter 2: Seeing Visions", (1, 0));
@@ -533,7 +524,7 @@ mod tests {
 
     #[test]
     fn a_heading_belongs_to_the_part_it_opens() {
-        let index = index("heads");
+        let (_dir, index) = index("heads");
         let mut book = book(&[("Chapter 8: Christ", &["Loyal to the end."]), ("Chapter 9: The Father", &["Chapter 9", "The Father", "A loyal father."])]);
         book.chapters[1].blocks[0].kind = Kind::Heading(2);
         book.chapters[1].blocks[1].kind = Kind::Heading(3);
@@ -545,7 +536,7 @@ mod tests {
 
     #[test]
     fn a_long_block_is_cut_around_its_first_answer() {
-        let index = index("clip");
+        let (_dir, index) = index("clip");
         let text = format!("{} The anointing makes the difference. {}", "word ".repeat(60), "after ".repeat(60));
         index.add(&listed(1), &book(&[("One", &[&text])])).unwrap();
         let hit = &index.search("anointing", 1).unwrap()[0].hits[0];
@@ -566,6 +557,10 @@ mod tests {
         };
         let (a, b) = (write("a.fb2", "The shepherd leads."), write("bb.fb2", "The shepherd feeds."));
         let mut told = std::cell::RefCell::new(Vec::new());
+        std::fs::rename(root.join("bb.fb2"), root.join("away")).unwrap();
+        update(&index, &root, std::slice::from_ref(&b), &|_| {}).unwrap();
+        assert!(index.sizes().unwrap().is_empty(), "a book with no file waits for it");
+        std::fs::rename(root.join("away"), root.join("bb.fb2")).unwrap();
         update(&index, &root, &[a.clone(), b.clone()], &|p| told.borrow_mut().push(p)).unwrap();
         assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2 }));
         assert_eq!(index.search("shepherd", 1).unwrap().len(), 2);
@@ -585,7 +580,7 @@ mod tests {
 
     #[test]
     fn a_verse_is_cited_with_the_quotation_before_it() {
-        let index = index("verses");
+        let (_dir, index) = index("verses");
         let quotation = "Verily, verily, I say unto you, He that believeth on me, the works that I do shall he do also.";
         let blocks = [quotation, "John 14:12", "As Jesus said in John 14:13, ask in my name.", "acts 2:4 is not a citation, nor is Acts 2 alone."];
         index.add(&listed(7), &book(&[("Chapter 3: Greater Works", &blocks)])).unwrap();

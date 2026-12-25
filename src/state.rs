@@ -396,7 +396,7 @@ impl App {
         self.notice = None;
         match Library::open(root) {
             Ok(lib) => {
-                self.notice = read_folder(&lib, self.time()).err();
+                self.notice = read_folder(&lib, self.time());
                 self.strays = lib.follow().map(|found| sizes(found.new)).unwrap_or_default();
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
@@ -553,7 +553,7 @@ impl App {
         self.notice = Some(notice);
         self.restoring = Some(done);
         std::thread::spawn(move || {
-            let read = fetch(&into).and_then(|()| Library::open(&into)).map(|lib| read_folder(&lib, now).err());
+            let read = fetch(&into).and_then(|()| Library::open(&into)).map(|lib| read_folder(&lib, now));
             let _ = send.send(read.map(|notice| (into, notice)));
             if let Some(wake) = waker {
                 wake();
@@ -676,7 +676,7 @@ impl App {
             }));
         }
         let books = self.data.books.iter().map(|b| Listed { id: b.id, path: b.path.clone(), size: b.size }).collect();
-        if let Some(indexer) = &mut self.indexer
+        if let Some(indexer) = &self.indexer
             && !self.data.unread
         {
             indexer.keep(books);
@@ -1107,8 +1107,7 @@ impl App {
     pub fn take_in_next(&mut self) -> bool {
         let Some(lib) = &self.lib else { return false };
         let Some((path, shelf)) = self.incoming.pop_front() else { return false };
-        let added = if self.strays.contains_key(&path) { lib.take(&path, self.time()) } else { lib.add(&path, &shelf, self.time()) };
-        match added {
+        match lib.add(&path, &shelf, self.time()) {
             Ok(id) => {
                 self.added.push(id);
                 self.strays.remove(&path);
@@ -1194,11 +1193,21 @@ impl App {
     }
 }
 
-/// Brings the database of a library level with its folder, and takes in the records of a backup that wait there.
-fn read_folder(lib: &Library, now: i64) -> Result<(), String> {
-    let waits = backup::awaits_records(lib)?;
-    lib.sync(now)?;
-    if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(()) }
+/// Brings the database of a library level with its folder, and takes in the records of a backup that wait there. Returns what the user must know.
+fn read_folder(lib: &Library, now: i64) -> Option<String> {
+    let read = || {
+        let waits = backup::awaits_records(lib)?;
+        lib.sync(now)?;
+        if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(Vec::new()) }
+    };
+    match read() {
+        Ok(missing) if missing.is_empty() => None,
+        Ok(missing) => {
+            let books = crate::views::plural(missing.len(), "book", "books");
+            Some(format!("The backup has no file for {books}. Put the files in the library folder and open Ribbon again: {}", missing.join(", ")))
+        }
+        Err(e) => Some(e),
+    }
 }
 
 fn file_name(path: &Path) -> String {
@@ -1607,11 +1616,13 @@ mod tests {
         let home = scratch("batch");
         let mut app = app(&home);
         app.create_library();
-        let source = home.join("a.fb2");
-        std::fs::write(&source, BOOK).unwrap();
-        for nav in [Nav::Shelf("Sea".into()), Nav::All, Nav::Shelf("Moor".into())] {
+        for (i, nav) in [Nav::Shelf("Sea".into()), Nav::All, Nav::Shelf("Moor".into())].into_iter().enumerate() {
             app.go(nav);
-            app.take_in(&[source.clone(), source.clone()]);
+            let sources = ["a", "b"].map(|name| home.join(format!("{name}{i}.fb2")));
+            for source in &sources {
+                std::fs::write(source, BOOK.replace("Nellie", &source.display().to_string())).unwrap();
+            }
+            app.take_in(&sources);
         }
         while app.take_in_next() {}
         let shelves: Vec<_> = app.data.books.iter().map(|b| b.shelf()).collect();
@@ -1629,14 +1640,15 @@ mod tests {
             home.join(name)
         };
         let good = file("good.fb2", BOOK);
-        let batch = [file("bad1.epub", "x"), good.clone(), file("notes.pdf", ""), file("bad2.epub", "x")];
+        let batch = [file("bad1.epub", "x"), good, file("notes.pdf", ""), file("bad2.epub", "x")];
         app.take_in(&batch);
         assert_eq!(app.incoming.len(), 3);
         while app.take_in_next() {}
         assert_eq!(app.added, [app.data.books[0].id]);
         let notice = app.notice.take().unwrap();
         assert!(notice.contains(" 3 files") && ["notes.pdf: ", "bad1.epub, bad2.epub: "].iter().all(|names| notice.contains(names)), "{notice}");
-        app.take_in(&[good, home.join("bad1.epub")]);
+        let other = file("other.fb2", &BOOK.replace("Nellie", "Roi des Belges"));
+        app.take_in(&[other, home.join("bad1.epub")]);
         app.take_in_next();
         let id = app.data.books[0].id;
         crate::actions::open(&mut app, id);
