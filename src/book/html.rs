@@ -868,6 +868,10 @@ struct Open<'a> {
     quote: Option<char>,
     /// Whether the close tag of an element around it stood in it.
     torn: bool,
+    /// The kind that a heading gives to each block in it.
+    title: Option<Kind>,
+    /// Whether the heading has a close tag. If not, only its first block is a title.
+    ends: bool,
 }
 
 impl Styles {
@@ -1523,7 +1527,6 @@ struct Builder<'a, 's> {
     text: String,
     marks: Vec<Mark>,
     struck: Vec<Range<usize>>,
-    kind: Option<Kind>,
     /// Where the code around the text starts.
     code: usize,
     /// Where the tag that is read now stands.
@@ -1599,7 +1602,6 @@ impl<'a, 's> Builder<'a, 's> {
             text: String::new(),
             marks: Vec::new(),
             struck: Vec::new(),
-            kind: None,
             code: 0,
             at: 0,
             start: 0,
@@ -1728,10 +1730,15 @@ impl<'a, 's> Builder<'a, 's> {
         } else {
             None
         };
-        let heading = self.kind.filter(|_| self.text.is_empty() && self.open.iter().any(|open| is_heading(&open.name)));
+        let title = match name.as_bytes() {
+            b"hgroup" => Some(Kind::Heading(2)),
+            [b'h', level @ b'1'..=b'6'] if block && !self.grouped => Some(Kind::Heading(level - b'0')),
+            _ => None,
+        };
         let breaks = match name {
             "head" | "guide" | "hgroup" => !tag.empty,
-            "hr" | "mbp:pagebreak" => true,
+            "hr" => !self.grouped,
+            "mbp:pagebreak" => true,
             _ => picture.is_some() || (block && !self.grouped),
         };
         if breaks {
@@ -1751,33 +1758,28 @@ impl<'a, 's> Builder<'a, 's> {
                 self.href = href.map(|href| (self.text.len(), href));
             }
             "br" => self.push_raw('\n'),
+            "hr" if self.grouped => self.text(" ", true),
             "hr" if shown && self.skip == 0 => {
                 self.place(Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                 self.start = tag.at + 1;
             }
-            "hgroup" if !tag.empty => self.kind = Some(Kind::Heading(2)),
             _ if block && self.grouped => self.push_raw('\n'),
             "p" if in_line => self.in_para = true,
             "li" | "td" | "th" if in_line => self.text(" ", true),
             _ if block => {
-                self.kind = heading;
                 self.in_para = matches!(name, "p" | "blockquote") || (drawn && self.in_para);
-                match name.as_bytes() {
-                    [b'h', level @ b'1'..=b'6'] if !tag.empty => self.kind = Some(Kind::Heading(level - b'0')),
-                    b"li" => {
-                        let kind = if item { style.list.or(self.style().list).unwrap_or(Marker::Bullet) } else { Marker::None };
-                        let mut number = 1;
-                        if let Some(list) = self.lists.last_mut().filter(|_| item) {
-                            list.number = attrs.value.and_then(|value| value.trim().parse().ok()).unwrap_or(list.number.saturating_add(1));
-                            number = list.number;
-                        }
-                        self.item = !tag.empty;
-                        self.marker = if tag.empty { String::new() } else { kind.write(number) };
-                        if kind == Marker::None {
-                            style.indent = style.indent.or(self.style().indent).or(Some(0.0));
-                        }
+                if name == "li" {
+                    let kind = if item { style.list.or(self.style().list).unwrap_or(Marker::Bullet) } else { Marker::None };
+                    let mut number = 1;
+                    if let Some(list) = self.lists.last_mut().filter(|_| item) {
+                        list.number = attrs.value.and_then(|value| value.trim().parse().ok()).unwrap_or(list.number.saturating_add(1));
+                        number = list.number;
                     }
-                    _ => {}
+                    self.item = !tag.empty;
+                    self.marker = if tag.empty { String::new() } else { kind.write(number) };
+                    if kind == Marker::None {
+                        style.indent = style.indent.or(self.style().indent).or(Some(0.0));
+                    }
                 }
             }
             _ => {}
@@ -1844,6 +1846,10 @@ impl<'a, 's> Builder<'a, 's> {
             if computed.code == Some(true) && outer.code != Some(true) {
                 self.code = self.text.len();
             }
+            let ends = title.is_some() && (name == "hgroup" || rest.into_iter().find_map(|token| match token {
+                Token::Tag(tag) if is_heading(&tag.name) => Some(tag.close && tag.name == name),
+                _ => None,
+            }) == Some(true));
             self.open.push(Open {
                 name: name_cow,
                 own: style,
@@ -1857,6 +1863,8 @@ impl<'a, 's> Builder<'a, 's> {
                 below: style.below.unwrap_or(0.0),
                 quote: quote.map(|(_, end)| end),
                 torn: false,
+                title,
+                ends,
             });
             if mark_changed {
                 self.open_mark();
@@ -2442,7 +2450,6 @@ impl<'a, 's> Builder<'a, 's> {
         let padded = std::mem::take(&mut self.padded);
         if self.text.is_empty() {
             self.spacer += if padded { 1.0 } else { 0.0 };
-            self.kind = None;
             self.size_single = None;
             self.sizes.clear();
             self.marks.clear();
@@ -2484,8 +2491,9 @@ impl<'a, 's> Builder<'a, 's> {
             Some((s, w)) if w > 0 => s,
             _ => middle(std::mem::take(&mut self.sizes)).unwrap_or(1.0),
         };
-        let raw = Raw { size: block_size, inset: style.inset(), indented: style.indent.is_some_and(|indent| indent > 0.2), bold_line, tagged: self.kind.is_some(), heading, ..Raw::default() };
-        let kind = self.kind.take().unwrap_or(if self.quote > 0 { Kind::Quote } else { Kind::Para });
+        let title = self.open.iter().rev().find_map(|open| open.title);
+        let raw = Raw { size: block_size, inset: style.inset(), indented: style.indent.is_some_and(|indent| indent > 0.2), bold_line, tagged: title.is_some(), heading, ..Raw::default() };
+        let kind = title.unwrap_or(if self.quote > 0 { Kind::Quote } else { Kind::Para });
         let links = std::mem::take(&mut self.links);
         let paragraph = self.in_para;
         let marked = std::mem::take(&mut self.marked);
@@ -2529,6 +2537,9 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     fn place(&mut self, block: Block, raw: Raw) {
+        if let Some(open) = self.open.iter_mut().rev().find(|open| open.title.is_some()).filter(|open| !open.ends) {
+            open.title = None;
+        }
         self.out.starts.push(self.start);
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });
@@ -3009,6 +3020,17 @@ mod tests {
         let read = |page: &str| blocks(&format!("<p>{page}</p>")).blocks[0].text.clone();
         assert_eq!(read("2<sup>n</sup> 10<sup>-3</sup> x<sub>n+1</sub> T<sub>max</sub> note<sup>a</sup> e<sup>ix</sup> Cl<sup>-</sup> A<sup>T</sup>"), "2ⁿ 10⁻³ xₙ₊₁ Tₘₐₓ noteᵃ eⁱˣ Cl⁻ Aᵀ");
         assert_eq!(read("1<sup>st</sup> 4<sup>TH</sup> XIX<sup>e</sup> M<sup>c</sup>Kay x<sup>q</sup> <sub>see note</sub> a<sup>[b2]</sup>"), "1st 4TH XIXe McKay xq see note a[b²]");
+    }
+
+    #[test]
+    fn a_heading_stays_one_around_a_picture_or_a_block() {
+        let kinds = |page: &str| blocks(page).blocks.iter().map(|block| (block.kind, block.text.clone())).collect::<Vec<_>>();
+        let (title, para) = (|level, text: &str| (Kind::Heading(level), text.to_string()), |text: &str| (Kind::Para, text.to_string()));
+        assert_eq!(kinds("<h2><img src='a.png'/>One</h2><p>Two</p>"), [(Kind::Image, String::new()), title(2, "One"), para("Two")]);
+        assert_eq!(kinds("<h1><div>One</div><div>Two</div></h1>Three"), [title(1, "One"), title(1, "Two"), para("Three")]);
+        assert_eq!(kinds("<div><h2><img src='a.png'/></h2>One</div>"), [(Kind::Image, String::new()), para("One")]);
+        assert_eq!(kinds("<h2>One<p>Two</p><p>Three</p>"), [title(2, "One"), para("Two"), para("Three")]);
+        assert_eq!(kinds("<hgroup><p>One</p><hr/><p>Two</p></hgroup><p>Three</p>"), [title(2, "One\nTwo"), para("Three")]);
     }
 
     #[test]
