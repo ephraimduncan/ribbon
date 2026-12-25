@@ -49,16 +49,18 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
         Progress { done, total } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
         _ => format!("Ribbon has read all {}, {:.1} million words.", plural(books, "book", "books"), words_read as f64 / 1e6),
     };
+    let state = if t.is_closed() { format!("Ribbon could not open its index of the words, so it cannot search the books. {}", mend(s, t)) } else { state };
     col().key("text-welcome").max_w(620.0).pt(36.0).gap(12.0)
         .child(text(format!("Search the words of all {}.", plural(books, "book", "books"))).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
         .child(rich(lead, italics).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap())
         .child(examples)
-        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
+        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0).w_full().wrap())
 }
 
 fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
     let shelved = |book: BookId| s.book(book).filter(|row| t.shelf.as_deref().is_none_or(|shelf| row.shelf() == shelf));
     let (head, groups): (El, Vec<El>) = match found {
+        Found::Failed(why) => return nothing("Ribbon could not search your books.", &format!("The index of the words gave an error: {why}. {}", mend(s, t)), p),
         Found::Places(books) => {
             let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
             let places: usize = books.iter().map(|(_, b)| b.count).sum();
@@ -127,6 +129,10 @@ fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
         .child(words)
         .child(rich(line, italic_cite).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| text_search::open_place(s, &hit, tx)))
+}
+
+fn mend(s: &App, t: &TextSearch) -> String {
+    format!("Quit Ribbon and open it again. If the error stays, delete {}, and Ribbon makes the index again from your books.", s.tilde(&t.file))
 }
 
 fn nothing(title: &str, more: &str, p: &Palette) -> El {
