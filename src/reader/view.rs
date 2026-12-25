@@ -205,9 +205,9 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
                 r.appearance = !r.appearance;
             }
         }));
-    let title = row().gap(8.0).center_y()
-        .child(text(&r.row.title).font(face(13.0, 500.0, 16.0)).color(p.ink))
-        .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label));
+    let title = row().px(12.0).gap(8.0).center_y().shrink()
+        .child(text(&r.row.title).font(face(13.0, 500.0, 16.0)).color(p.ink).truncate())
+        .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label).truncate());
     row().key("toolbar").absolute(0.0, 0.0).w_full().h(BAR_HEIGHT).pl(20.0).pr(12.0).center_y().fill(p.wall).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).window_drag()
         .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back))
         .child(title)
