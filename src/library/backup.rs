@@ -988,6 +988,12 @@ pub fn restore(repository: &str, into: &Path, books_only: bool) -> Result<(), St
 
 fn only_books(root: &Path) -> Result<(), String> {
     fs::remove_dir_all(root.join(".git")).map_err(fail)?;
+    for name in DB_FILES {
+        match fs::remove_file(root.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("Could not remove {name}: {e}")),
+            _ => {}
+        }
+    }
     let file = root.join(RECORDS);
     let Ok(text) = fs::read_to_string(&file) else { return Ok(()) };
     let mut records: serde_json::Map<String, Value> = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
@@ -1371,6 +1377,9 @@ mod tests {
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         commit(&lib).unwrap();
         run(&scratch, "git", &["clone", "-q", "first", "second"]).unwrap();
+        for name in DB_FILES.iter().filter(|name| first.join(name).exists()) {
+            fs::copy(first.join(name), second.join(name)).unwrap();
+        }
         only_books(&second).unwrap();
 
         assert!(!second.join(".git").exists(), "the copy must not go to the first reader's GitHub");
