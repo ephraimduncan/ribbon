@@ -360,7 +360,7 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(titles)
         .child(text(&r.excerpt).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().max_lines(3))
         .child(col().gap(16.0).child(bar).child(stand));
-    row().key("continue-reading").gap(40.0).child(ticked_cover(s, book, 176.0, 264.0).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
+    row().key("continue-reading").gap(40.0).child(with_menu(ticked_cover(s, book, 176.0, 264.0), id).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
 }
 
 fn standing(book: &BookRow) -> String {
@@ -378,6 +378,13 @@ fn press_cover(s: &mut App, id: i64, tx: &mut Tx) {
     } else {
         actions::open(s, id);
     }
+}
+
+fn with_menu(e: El, id: i64) -> El {
+    e.on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
+        let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
+        actions::book_menu(s, ids, press, tx);
+    })
 }
 
 fn ticked_cover(s: &App, book: &BookRow, w: f32, h: f32) -> El {
@@ -398,13 +405,10 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(row().gap(8.0).justify_between()
             .child(text(&book.author).font(face(12.0, 400.0, 16.0)).color(p.label).shrink().truncate())
             .child(text(standing(book)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)));
-    col().key(format!("book-{id}")).role("button").label(book.title.clone()).w(156.0).gap(12.0)
+    let tile = col().key(format!("book-{id}")).role("button").label(book.title.clone()).w(156.0).gap(12.0)
         .child(ui::pressable(picture).label(book.title.clone()).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx)))
-        .child(caption)
-        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
-            let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
-            actions::book_menu(s, ids, press, tx);
-        })
+        .child(caption);
+    with_menu(tile, id)
 }
 
 const DASH: &str = "—";
@@ -510,7 +514,7 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
         line = line.child(row().w(140.0).child(value.shrink()));
     }
     let line = if on { line.fill(p.plinth) } else { line.hover_fill(theme::rgb(0xFAFAFA)) };
-    line.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    with_menu(line, id).on_press_tx(move |s: &mut App, tx: &mut Tx| {
             let mods = tx.mods();
             if mods.cmd || mods.shift {
                 s.tick(id, mods.shift);
@@ -519,10 +523,6 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
             }
         })
         .on_double_press(move |s: &mut App| actions::open(s, id))
-        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
-            let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
-            actions::book_menu(s, ids, press, tx);
-        })
 }
 
 fn bulk_bar(s: &App) -> El {
