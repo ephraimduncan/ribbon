@@ -67,6 +67,8 @@ Cmd-Plus and Cmd-Minus make all of the window larger or smaller, from 80% to 130
 
 Select text in a book to get the menu. A press on one of the six colours marks the text. The three letters set the stroke: a band of colour, a line below the text, or a line through it. Ribbon remembers the last colour and stroke. A press on a highlight in the text opens the same menu for that highlight. Use it to change the colour or the stroke, to edit the note, or to remove the highlight.
 
+**Highlights** in the sidebar shows the highlights of all of the books. **Export…** saves the highlights that the page shows as a Markdown file. To export only some of them, type words in the search field first.
+
 ## Bible
 
 **Aa** in the toolbar has the switch **Bible**. The switch is off at first. When it is on, the toolbar has the word **Bible**, which opens the Bible on the right of the book.
