@@ -352,9 +352,7 @@ pub fn numbers_a_part(line: &str) -> bool {
 }
 
 pub fn roman(word: &str) -> Option<u32> {
-    if word.is_empty() || word.len() > 9 {
-        return None;
-    }
+    const NUMERALS: [(&str, i32); 9] = [("C", 100), ("XC", 90), ("L", 50), ("XL", 40), ("X", 10), ("IX", 9), ("V", 5), ("IV", 4), ("I", 1)];
     let value = |c: char| match c.to_ascii_uppercase() {
         'I' => Some(1),
         'V' => Some(5),
@@ -363,9 +361,19 @@ pub fn roman(word: &str) -> Option<u32> {
         'C' => Some(100),
         _ => None,
     };
-    let digits: Option<Vec<u32>> = word.chars().map(value).collect();
+    let digits: Option<Vec<i32>> = word.chars().map(value).collect();
     let digits = digits?;
-    Some(digits.iter().enumerate().map(|(i, d)| if digits.get(i + 1).is_some_and(|next| next > d) { -(*d as i32) } else { *d as i32 }).sum::<i32>() as u32)
+    let sum: i32 = digits.iter().enumerate().map(|(i, d)| if digits.get(i + 1).is_some_and(|next| next > d) { -d } else { *d }).sum();
+    // Words such as "civil" have only these letters too, but not in the order of a numeral.
+    let (mut left, mut numeral) = (sum, String::new());
+    for (letters, value) in NUMERALS {
+        while left >= value {
+            numeral.push_str(letters);
+            left -= value;
+        }
+    }
+    let word = word.to_ascii_uppercase().replace("VIIII", "IX").replace("IIII", "IV").replace("LXXXX", "XC").replace("XXXX", "XL");
+    ((1..500).contains(&sum) && numeral == word).then_some(sum as u32)
 }
 
 pub fn format_of(path: &Path) -> Option<&'static str> {
@@ -568,11 +576,25 @@ mod tests {
         assert_eq!(label_of("10 Rules\nfor Life"), ("", "10 Rules\nfor Life"));
         assert_eq!(label_of("Avinash K. Dixit\nBarry J. Nalebuff"), ("", "Avinash K. Dixit\nBarry J. Nalebuff"));
         assert_eq!(label_of("Loomings"), ("", "Loomings"));
-        for number in ["Chapter Twenty", "Chapter Twenty-One", "CHAPTER THIRTY TWO.", "Part Forty\u{2011}Three", "Thirty", "Ninety Nine", "Chapter C"] {
+        for number in ["Chapter Twenty", "Chapter Twenty-One", "CHAPTER THIRTY TWO.", "Part Forty\u{2011}Three", "Thirty", "Ninety Nine", "Chapter C", "CCLXXXVIII", "Chapter VIIII"] {
             assert_eq!(label_of(&format!("{number}\nThe Storm")), (number, "The Storm"));
         }
-        for name in ["Twenty Tales", "Twenty-Ten", "One Two", "Forty Thieves"] {
+        for name in ["Twenty Tales", "Twenty-Ten", "One Two", "Forty Thieves", "Civil", "Lili", "LLC", "Part Ill"] {
             assert_eq!(label_of(&format!("{name}\nThe Storm")).0, "", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_word_is_a_roman_numeral_only_in_the_right_order() {
+        let units = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"];
+        let tens = ["", "X", "XX", "XXX", "XL", "L", "LX", "LXX", "LXXX", "XC"];
+        for n in 1..400 {
+            let word = format!("{}{}{}", "C".repeat(n / 100), tens[n / 10 % 10], units[n % 10]);
+            assert_eq!((roman(&word), roman(&word.to_lowercase())), (Some(n as u32), Some(n as u32)), "{word}");
+        }
+        assert_eq!(["IIII", "VIIII", "XXXX"].map(roman), [Some(4), Some(9), Some(40)]);
+        for word in ["", "Civil", "civic", "ill", "Lili", "Vivi", "LLC", "IIIII", "IXI", "VV", "IIX", "XIé"] {
+            assert_eq!(roman(word), None, "{word}");
         }
     }
 }
