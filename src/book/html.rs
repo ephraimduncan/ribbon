@@ -852,6 +852,8 @@ struct Open<'a> {
     below: f32,
     /// The mark that ends a `q`.
     quote: Option<char>,
+    /// Whether the close tag of an element around it stood in it.
+    torn: bool,
 }
 
 impl Styles {
@@ -1599,7 +1601,7 @@ impl<'a, 's> Builder<'a, 's> {
         let ends = if self.styles.mobi7 {
             name == "hr" || (is_block(name) && !matches!(name, "html" | "body" | "caption" | "tr" | "td" | "th"))
         } else {
-            name == "p" && self.open.iter().rev().find(|open| !is_inline(&open.name)).is_some_and(|open| open.name == "p")
+            name == "p" && self.open.iter().rposition(|open| !is_inline(&open.name)).is_some_and(|at| self.open[at].name == "p" && (self.open[at].torn || at + 1 == self.open.len()))
         };
         if ends {
             self.end_paragraph();
@@ -1798,6 +1800,7 @@ impl<'a, 's> Builder<'a, 's> {
                 height: style.height.unwrap_or(0.0),
                 below: style.below.unwrap_or(0.0),
                 quote: quote.map(|(_, end)| end),
+                torn: false,
             });
             if mark_changed {
                 self.open_mark();
@@ -1892,6 +1895,7 @@ impl<'a, 's> Builder<'a, 's> {
         if let Some(mut at) = at {
             let shown = self.skip == 0 && self.hidden == 0 && !self.in_title;
             if shown && is_inline(name) && self.open[at..].iter().any(|open| open.block) {
+                self.open[at + 1..].iter_mut().for_each(|open| open.torn = true);
                 self.lift(at);
                 at = self.open.len() - 1;
             }
@@ -3225,6 +3229,7 @@ mod tests {
         assert_eq!(read("<b><p align='center'>Title</b> more</p>"), (Kind::Para, Align::Center, vec!["Title".into()]));
         assert_eq!(read("<b><i><center>One</b> two</i> three</center>"), (Kind::Para, Align::Center, vec!["One".into(), " two".into()]));
         assert_eq!(read("<i><blockquote>said one</i> then two</blockquote>"), (Kind::Quote, Align::Start, vec!["said one".into()]));
+        assert_eq!(read("<p align='center'><span><p>Title</p></span></p>"), (Kind::Para, Align::Center, vec![]));
         let quoted = blocks("<q><p>One.</p><p>Two.</q> Three.</p><p>Four.</p>").blocks;
         assert_eq!(quoted.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["“One.", "Two.” Three.", "Four."]);
         for open in ["<svg>", "<title>", "<ruby><rt>"] {
@@ -3233,6 +3238,7 @@ mod tests {
         let styled = |page: &str| blocks_with(page, &Styles::parse("p { margin-left: .5em }"), |name| name).blocks;
         assert_eq!(styled("<i><p>One</i><i><p>Two</i><i><p>Three</i>"), styled("<i><p>One</p></i><i><p>Two</p></i><i><p>Three</p></i>"));
     }
+
     #[test]
     fn broken_markup_still_gives_text() {
         let p = blocks("<p>one<p>two < three <br>four</div><blockquote>said</blockquote>");
