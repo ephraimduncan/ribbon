@@ -30,6 +30,7 @@ struct File<'a> {
     compression: usize,
     text_records: usize,
     utf8: bool,
+    version: usize,
     first_image: usize,
     huff: (usize, usize),
     trailers: usize,
@@ -69,6 +70,7 @@ impl<'a> File<'a> {
             compression: be16(head, 0).ok_or_else(bad)?,
             text_records: be16(head, 8).ok_or_else(bad)?,
             utf8,
+            version: word(36).unwrap_or(0),
             first_image: word(108).unwrap_or(NO_RECORD),
             huff: (word(112).unwrap_or(0), word(116).unwrap_or(0)),
             trailers: if length >= 0xE4 { be16(head, 0xF2).unwrap_or(0) } else { 0 },
@@ -268,7 +270,8 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let file = File::parse(&bytes)?;
     let raw = file.text()?;
     // In a KF8 file the style sheets follow the text in the same stream; a table says where each one is.
-    let table = (0..file.starts.len()).filter_map(|i| file.record(i)).find(|r| r.starts_with(b"FDST"));
+    // A file with an old copy and a KF8 copy of the book has this table too, but only the old copy, which is first, is read.
+    let table = (0..file.starts.len()).filter_map(|i| file.record(i)).find(|r| file.version == 8 && r.starts_with(b"FDST"));
     let flow = |number: u32| {
         let at = be32(table?, 4)? + 8 * number as usize;
         Some((be32(table?, at)?, be32(table?, at + 4)?))
@@ -631,6 +634,7 @@ mod tests {
         // The table is not a record of the text.
         let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
         file[head + 9] = 1;
+        file[head + 39] = 8;
         let book = read(file).unwrap();
         let looks: Vec<_> = book.chapters.iter().map(|c| (c.blocks.len(), !c.blocks[0].marks.is_empty(), c.blocks[0].align == html::Align::Center)).collect();
         assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, false, false)]);
@@ -706,5 +710,22 @@ mod tests {
         for codepage in [1252, 65001] {
             assert_eq!(read(codepage, "Les Misérables".as_bytes(), "Charlotte Brontë".as_bytes(), "<p>“Reader” — I</p>".as_bytes()), expected, "{codepage}");
         }
+    }
+
+    #[test]
+    fn a_file_with_an_old_and_a_kf8_copy_is_read_as_the_old_one() {
+        let guide = |at: usize| format!("<guide><reference type=\"toc\" filepos={at:010} /></guide>");
+        let body = |at: usize| format!("{}<p><a filepos={at:010}>Two</a></p><mbp:pagebreak/>", guide(guide(0).len()));
+        let text = format!("{}<p>There</p>", body(body(0).len()));
+        let table = [b"FDST".as_slice(), &12u32.to_be_bytes(), &1u32.to_be_bytes(), &0u32.to_be_bytes(), &80u32.to_be_bytes()].concat();
+        let mut file = mobi(&[text.as_bytes(), b"BOUNDARY", &table], 0, 65001);
+        // The second copy is not in the text records of the first.
+        let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
+        file[head + 9] = 1;
+        file[head + 39] = 6;
+        let book = read(file).unwrap();
+        assert_eq!(book.chapters.iter().map(|c| c.blocks[0].text.as_str()).collect::<Vec<_>>(), ["Two", "There"]);
+        assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((1, 0)));
+        assert_eq!((book.toc.len(), book.toc[0].chapter), (1, 1));
     }
 }
