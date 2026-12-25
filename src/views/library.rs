@@ -1,4 +1,4 @@
-use super::{cover, day, megabytes, plural, time_left};
+use super::{cover, day, megabytes, notice, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookRow, Highlight, Status};
 use crate::state::{App, Backup, Nav, Sheet, Sort, SortBy};
@@ -182,10 +182,8 @@ fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> E
     if !s.search.text.trim().is_empty() && !s.data.books.is_empty() {
         left = left.child(ui::word("save-search", "Save search", false, p).on_press(actions::name_search));
     }
-    if let Some(notice) = &s.notice {
-        left = left.child(text(notice).key("notice").font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).truncate().max_w(360.0).on_press(|s: &mut App| s.notice = None));
-    }
-    row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(left).child(right)
+    let tools = row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(left).child(right);
+    col().gap(12.0).child(tools).children(notice(s))
 }
 
 fn layout_and_add(s: &App) -> El {

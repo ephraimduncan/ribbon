@@ -9,8 +9,9 @@ pub use stats::Pace;
 
 use crate::library::db::BookRow;
 use crate::state::{App, Screen};
-use crate::theme::{self, Palette, RADIUS_COVER, face, italic};
-use rune::{Curve, Cx, Easing, El, SurfaceFit, Tx, col, el, text};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_COVER, face, italic};
+use crate::ui;
+use rune::{Curve, Cx, Easing, El, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
 use std::f32::consts::FRAC_PI_2;
 use std::path::PathBuf;
 
@@ -34,6 +35,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         window = window.child(sheets::view(s, sheet));
     }
     window
+}
+
+/// The whole message, with a cross that removes it.
+pub fn notice(s: &App) -> Option<El> {
+    let p = Palette::day();
+    let words = text(s.notice.as_ref()?).font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).wrap();
+    let close = ui::pressable(row().key("notice-close").role("button").label("Remove the message").size(24.0, 24.0).my(-4.0).center().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(ui::cross(p.label)));
+    Some(row().key("notice").max_w(720.0).gap(8.0).items_start()
+        .child(col().shrink().min_w(0.0).max_h(104.0).child(words).scroll(ScrollSpec::default()))
+        .child(close.on_press(|s: &mut App| s.notice = None)))
 }
 
 pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
