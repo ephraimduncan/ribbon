@@ -5,7 +5,7 @@ use crate::book::html::Align;
 use crate::book::{Block, Book, Chapter, Kind, Mark, label_of, numbers_a_part};
 use crate::hash::{FastMap, FastSet};
 use hyphenation::{Hyphenator, Language, Load, Standard};
-use rune::text::{Run, TextSystem};
+use rune::text::{Run, Span, TextDir, TextInput, TextSystem};
 use rune::{Family, TextStyle};
 use std::cell::{OnceCell, RefCell};
 use std::ops::Range;
@@ -1772,6 +1772,13 @@ fn lay_opening_cached(
 ) -> Laid {
     let hang = (from.hang * style.size).min(column / 3.0);
     let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
+    let start = from.text.len().saturating_sub(title.len());
+    let italic: Vec<Range<usize>> = from
+        .marks
+        .iter()
+        .filter(|mark| mark.italic && mark.range.end > start)
+        .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
+        .collect();
     let height = if title.is_empty() {
         if let Some(blocks) = out_blocks {
             blocks.push(MeasuredBlock::Other);
@@ -1782,12 +1789,13 @@ fn lay_opening_cached(
         let title_height = match cached {
             Some(MeasuredBlock::Opening { one_line_width, one_line_height }) if one_line_width <= avail - 1.0 => one_line_height,
             _ => {
-                let layout = ts.layout_rich(title, &[], style, 1.0, Some(avail));
+                let spans: Vec<Span> = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
+                let drawn = TextInput { content: title, spans: &spans, text_indent: -hang, style, blocks: &[], pills: &[], span_boxes: &[], inline_boxes: &[], no_wrap_ranges: &[], shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto };
+                let layout = ts.layout_for_spec(&drawn, 1.0, Some(avail), Default::default());
                 let h = layout.height();
                 if let Some(blocks) = out_blocks {
                     if !title.contains('\n') && h <= style.line_height + 0.5 {
-                        let w = ts.measure(title, style, 1.0).0;
-                        blocks.push(MeasuredBlock::Opening { one_line_width: w, one_line_height: h });
+                        blocks.push(MeasuredBlock::Opening { one_line_width: layout.width(), one_line_height: h });
                     } else {
                         blocks.push(MeasuredBlock::Other);
                     }
@@ -1797,13 +1805,6 @@ fn lay_opening_cached(
         };
         ((label_height + title_height + TITLE_FOOT) / line).ceil() * line
     };
-    let start = from.text.len().saturating_sub(title.len());
-    let italic = from
-        .marks
-        .iter()
-        .filter(|mark| mark.italic && mark.range.end > start)
-        .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
-        .collect();
     Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
 }
 
@@ -2424,6 +2425,25 @@ mod tests {
             let shown: f32 = (0..column.pages(638.0)).filter_map(|page| small.part(page as f32 * 638.0 - column.tops[1], (page + 1) as f32 * 638.0 - column.tops[1], 29.0)).map(|(_, height, _)| height).sum();
             assert_eq!(shown, 60.0 * 23.0);
         }
+    }
+
+    #[test]
+    fn the_height_of_a_title_follows_its_italic_and_its_hanging_indent() {
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: None, tallest: 667.0 };
+        let height = |text: &str, italic: bool, hang: f32, column: f32| {
+            let marks = if italic { vec![Mark { range: 0..text.len(), italic: true, bold: false }] } else { Vec::new() };
+            let title = Block { kind: Kind::Heading(1), text: text.into(), marks, hang, ..Block::default() };
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![title] }], ..Book::default() };
+            let mut flow = Flow::new(ty, &book);
+            flow.column(&book, 0, &mut |_| None);
+            flow.retype(Type { column, ..ty }, &book);
+            flow.column(&book, 0, &mut |_| None).blocks[0].height
+        };
+        let love = "What We Talk About When We Talk About Love";
+        assert_eq!((height(love, false, 0.0, 521.0), height(love, true, 0.0, 521.0)), (203.0, 145.0));
+        let band = "The Adventure of the Speckled Band";
+        assert_eq!((height(band, false, 0.0, 700.0), height(band, true, 0.0, 700.0)), (145.0, 87.0));
+        assert_eq!((height(band, false, 0.0, 800.0), height(band, false, 2.0, 800.0)), (87.0, 87.0));
     }
 
     #[test]
