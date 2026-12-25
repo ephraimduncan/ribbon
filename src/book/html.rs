@@ -672,9 +672,9 @@ impl Styles {
         };
         let mut rest = plain.as_ref();
         while let Some(open) = rest.find('{') {
-            let selectors = rest[..open].rsplit(['}', ';']).next().unwrap_or("");
+            let selectors = unwrapped(rest[..open].rsplit(['}', ';']).next().unwrap_or(""));
             rest = &rest[open + 1..];
-            if selectors.trim_start().starts_with('@') && !selectors.contains("font-face") && !selectors.contains("page") {
+            if selectors.starts_with('@') && !selectors.contains("font-face") && !selectors.contains("page") {
                 continue;
             }
             let close = rest.find('}').unwrap_or(rest.len());
@@ -786,6 +786,15 @@ pub fn embedded(src: &str) -> String {
         rest = &rest[close..];
     }
     out
+}
+
+/// A selector without the marks around it that hide a style sheet from old browsers and from XML.
+fn unwrapped(selectors: &str) -> &str {
+    let mut rest = selectors.trim_start();
+    while let Some(after) = ["<!--", "-->", "<![CDATA[", "]]>"].iter().find_map(|mark| rest.strip_prefix(mark)) {
+        rest = after.trim_start();
+    }
+    rest
 }
 
 fn declared(body: &str) -> Style {
@@ -1855,6 +1864,13 @@ mod tests {
             let p = blocks(&format!("{doctype}<html><body><p>One</p><p>[2]></p></body></html>"));
             let texts: Vec<_> = p.blocks.iter().map(|b| b.text.as_str()).collect();
             assert_eq!(texts, [text, "[2]>"], "{doctype}");
+        }
+    }
+
+    #[test]
+    fn the_first_rule_inside_a_wrapper_counts() {
+        for css in ["<![CDATA[ p { text-align: center } ]]>", "<!-- p { text-align: center } -->", "p.x { text-align: right } ]]>\n<!--\n<![CDATA[p { text-align: center }"] {
+            assert_eq!(blocks_with("<p>One</p>", &Styles::parse(css), |name| name).blocks[0].align, Align::Center, "{css}");
         }
     }
 
