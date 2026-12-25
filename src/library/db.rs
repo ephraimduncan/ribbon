@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     block INTEGER NOT NULL, offset INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, query TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS waiting (path TEXT PRIMARY KEY, records TEXT NOT NULL, cover BLOB);
 CREATE INDEX IF NOT EXISTS idx_highlights_book ON highlights(book, chapter, start_block, start_offset);
 CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book, chapter, block, offset);
 CREATE INDEX IF NOT EXISTS idx_reading_book ON reading(book);

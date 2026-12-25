@@ -348,9 +348,14 @@ impl App {
         let from_backup = !root.join(crate::library::DB_NAME).exists() && root.join(backup::RECORDS).exists();
         match Library::open(root) {
             Ok(lib) => {
-                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(()) });
-                if let Err(e) = read {
-                    self.notice = Some(e);
+                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(Vec::new()) });
+                match read {
+                    Ok(waiting) if waiting.is_empty() => {}
+                    Ok(waiting) => {
+                        let books = crate::views::plural(waiting.len(), "book has", "books have");
+                        self.notice = Some(format!("{books} no file in the backup. To get the notes back, put the files in the library folder and open Ribbon again: {}", waiting.join(", ")));
+                    }
+                    Err(e) => self.notice = Some(e),
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {

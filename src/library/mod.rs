@@ -34,7 +34,9 @@ impl Library {
         fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let target = free_path(&folder, &file_stem(&parsed.meta), format);
         fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"))?;
-        self.record(&target, format, &parsed, now).inspect_err(|_| drop(fs::remove_file(&target)))
+        let id = self.record(&target, format, &parsed, now).inspect_err(|_| drop(fs::remove_file(&target)))?;
+        backup::take_waiting(self, &[id])?;
+        Ok(id)
     }
 
     fn record(&self, file: &Path, format: &str, parsed: &book::Book, now: i64) -> Result<BookId, String> {
@@ -143,14 +145,16 @@ impl Library {
             .collect();
         if !to_add.is_empty() {
             let parsed = open_many(&to_add);
-            self.db
+            let added = self
+                .db
                 .transaction(|db| {
-                    for (file, format, parsed, size, cover) in &parsed {
-                        db.add_book(&self.relative(file), format, &parsed.meta, (*size, parsed.words()), cover.as_deref(), now)?;
-                    }
-                    Ok(())
+                    parsed
+                        .iter()
+                        .map(|(file, format, parsed, size, cover)| db.add_book(&self.relative(file), format, &parsed.meta, (*size, parsed.words()), cover.as_deref(), now))
+                        .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .map_err(|e| e.to_string())?;
+            backup::take_waiting(self, &added)?;
         }
         self.find_covers(&on_disk)?;
         self.count_words(&on_disk)
