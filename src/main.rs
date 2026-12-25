@@ -74,7 +74,8 @@ fn main() {
             let restored = s.finish_restore();
             let searched = text_search::poll(s);
             let covered = s.cover_news();
-            copied || read || fetched || found || restored || searched || covered || s.backup_news()
+            let aged = s.keep_time(tx);
+            copied || read || fetched || found || restored || searched || covered || aged || s.backup_news()
         }),
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)

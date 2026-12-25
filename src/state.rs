@@ -9,7 +9,7 @@ use crate::library::search::{Context, Query, contains_ci};
 use crate::library::text::{Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
-use rune::{Pixels, TextEdit, Waker};
+use rune::{Pixels, TextEdit, Tx, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::Hasher;
@@ -111,6 +111,7 @@ pub struct Data {
 
 #[derive(Default)]
 pub struct Index {
+    pub at: i64,
     pub book_pos: FastMap<BookId, usize>,
     pub columns: Vec<(i64, String)>,
     pub total_size: u64,
@@ -591,6 +592,22 @@ impl App {
         }
     }
 
+    /// Counts the books again when one of them gets too old for an `added:` search.
+    pub fn keep_time(&mut self, tx: &mut Tx) -> bool {
+        let searches = self.data.searches.iter().map(|saved| saved.query.as_str()).chain([self.search.text.as_str()]);
+        let Some(next) = searches.filter_map(|query| Query::parse(query).changes_at(&self.data.books, self.index.at)).min() else { return false };
+        let left = next - self.time();
+        if left > 0 {
+            // The timer does not run while the computer sleeps.
+            tx.wake_after(std::time::Duration::from_secs(left.min(3600) as u64));
+            return false;
+        }
+        self.data_rev += 1;
+        self.rebuild_index();
+        tx.request_poll();
+        true
+    }
+
     pub fn keep_text_index(&mut self) {
         if self.demo || self.waker.is_none() {
             return;
@@ -656,6 +673,7 @@ impl App {
         let total_read_seconds: i64 = self.data.reading.iter().map(|r| r.seconds).sum();
         let pace = crate::views::Pace::of(&self.data.reading);
         self.index = Index {
+            at: cx.now,
             book_pos,
             columns,
             total_size,
@@ -1414,6 +1432,37 @@ mod tests {
         app.lib.as_ref().unwrap().db.set_meta(id, &whales("Whales")).unwrap();
         app.refresh();
         assert!(app.nav == Nav::All);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_added_search_loses_a_book_when_its_time_ends() {
+        const HOUR: i64 = 3600;
+        let home = scratch("aged");
+        let mut app = App { now: 1_000_000, ..app(&home) };
+        app.create_library();
+        add(&app, "a.fb2", book::Meta::default(), app.now);
+        let db = &app.lib.as_ref().unwrap().db;
+        db.save_search("New", "added:today").unwrap();
+        let search = Nav::Search(db.searches().unwrap()[0].id);
+        app.refresh();
+        let counts = |app: &App| (app.nav_count(&search), app.shown_indices().0.len());
+        for (nav, query) in [(search.clone(), ""), (Nav::All, "-added:2d or added:today")] {
+            app.now = 1_000_000;
+            app.refresh();
+            app.go(nav);
+            app.search = TextEdit::new(query);
+            assert_eq!(counts(&app), (1, 1));
+            app.now += 24 * HOUR;
+            assert!(!app.keep_time(&mut Tx::default()));
+            app.now += 1;
+            assert!(app.keep_time(&mut Tx::default()));
+            assert_eq!(counts(&app), (0, 0));
+            assert!(!app.keep_time(&mut Tx::default()));
+        }
+        app.now = 1_000_000 + 48 * HOUR + 1;
+        assert!(app.keep_time(&mut Tx::default()));
+        assert_eq!(counts(&app), (0, 1));
         let _ = std::fs::remove_dir_all(&home);
     }
 
