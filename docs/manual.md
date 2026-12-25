@@ -1,5 +1,9 @@
 # Ribbon manual
 
+## Add books
+
+**Add books** in the toolbar copies books to the library. Cmd-O does the same. On macOS, the **File** menu has the item **Add Books…**. You can also drop files on the window.
+
 ## Search
 
 The search field accepts words and `field:value` terms.
@@ -58,6 +62,10 @@ On Windows and Linux, press Ctrl in the place of Cmd.
 **Zen** in the toolbar of the reader starts the zen mode. The window goes to full screen and shows only the text of the book. Ribbon does not show the running heads, the page numbers or the progress through the book. To see the toolbar, move the pointer to the top of the screen.
 
 To stop the zen mode, press Escape or press **Zen** again. Then the window goes out of full screen. Cmd-Shift-F also starts and stops the zen mode. On macOS, the **View** menu has the item **Zen Mode**.
+
+## Series
+
+The page of a series shows the books in the sequence of their numbers. The menu above the covers has other sequences. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
 
 ## Zoom
 
