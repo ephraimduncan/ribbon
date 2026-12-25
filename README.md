@@ -39,4 +39,4 @@ The first run asks where to put the library. The default is `~/Books/Ribbon`.
 
 The [manual](docs/manual.md) tells you how to use each part of Ribbon: the search, the keys of the reader, the highlights, the statistics and the backup.
 
-[Development](docs/development.md) tells you how to do a check of the screens against the design. It also has the list of the files from other projects.
+[Development](docs/development.md) has the tools of a debug build and the list of the files from other projects.
