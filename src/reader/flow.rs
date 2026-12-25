@@ -605,13 +605,15 @@ thread_local! {
     static CACHE: RefCell<SharedCache> = RefCell::new(SharedCache::default());
 }
 
-/// Runs `f` with the fonts that books have added.
+/// Runs `f` with the fonts that books have added, then drops old shapes from the cache.
 fn with_cache<R>(f: impl FnOnce(&mut SharedCache) -> R) -> R {
     CACHE.with_borrow_mut(|cache| {
         if cache.ts.follow_full_faces() {
             cache.fonts.clear();
         }
-        f(cache)
+        let result = f(cache);
+        cache.ts.end_commit();
+        result
     })
 }
 
