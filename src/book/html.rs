@@ -943,11 +943,17 @@ fn declared(body: &str) -> Declared {
                 style.align = match value {
                     "center" => Some(Align::Center),
                     "right" | "end" => Some(Align::End),
-                    "left" | "start" | "justify" | "initial" => Some(Align::Start),
+                    "left" | "start" | "justify" | "initial" | "-webkit-left" | "-webkit-auto" => Some(Align::Start),
                     _ => style.align,
                 }
             }
-            "text-transform" => style.upper = Some(value == "uppercase"),
+            "text-transform" => {
+                style.upper = match value {
+                    "uppercase" => Some(true),
+                    "none" | "capitalize" | "lowercase" | "initial" => Some(false),
+                    _ => style.upper,
+                }
+            }
             "font-size" => style.size = font_size(value).or(style.size),
             "margin-left" => style.margin = length_or_auto(value).or(style.margin),
             "margin-top" => style.above = length_or_auto(value).or(style.above),
@@ -969,7 +975,8 @@ fn declared(body: &str) -> Declared {
                     "inherit" => Some(Display::Inherit),
                     "initial" | "unset" | "contents" => Some(Display::Inline),
                     value if value.contains("inline") || value.starts_with("ruby") => Some(Display::Inline),
-                    _ => Some(Display::Block),
+                    value if BLOCKS.iter().any(|kind| value.starts_with(kind)) => Some(Display::Block),
+                    _ => style.display,
                 }
             }
             _ => {}
@@ -996,6 +1003,8 @@ fn inherited(name: &str) -> Option<Style> {
 const PAGE_WIDTH: f32 = 30.0;
 const PAGE_HEIGHT: f32 = 42.0;
 const SIZES: Range<f32> = 0.3..6.0;
+/// How the block kinds of `display` start. The last one is for the names of a single browser.
+const BLOCKS: [&str; 7] = ["block", "flow", "list-item", "table", "flex", "grid", "-"];
 
 fn length_or_auto(value: &str) -> Option<f32> {
     if value == "auto" { Some(0.0) } else { length(value) }
@@ -2105,6 +2114,7 @@ mod tests {
         assert_eq!(read("font-size: 1.5em; font-size: 6vw; font-size: calc(1rem + 2vw)").size, Some(Size::Times(1.5)));
         assert_eq!(read("font-size: 1.5em; font: italic 8em serif").size, Some(Size::Times(1.5)));
         assert_eq!(read("font-style: italic; font-style: var(--slant); font-weight: 700; font-weight: heavy; text-align: right; text-align: middle"), read("font-style: italic; font-weight: bold; text-align: right"));
+        assert_eq!(read("text-transform: uppercase; text-transform: var(--case); display: none; display: oeb-page-head"), read("text-transform: uppercase; display: none"));
         assert_eq!(read("margin: 1em 2em; margin: 0 5vw 3em; margin-bottom: calc(1em + 1vh); padding: 1em; padding: 1vw; text-indent: 1em; text-indent: 3vw; height: 2em; height: 9vh"), read("margin: 0 0 3em 2em; padding: 0 0 0 1em; text-indent: 1em; height: 2em"));
     }
 
