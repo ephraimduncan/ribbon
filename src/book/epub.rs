@@ -20,7 +20,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let package = Package::parse(&opf, &opf_path);
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
-    let mut placed: FastMap<String, (usize, Option<usize>, HashMap<String, usize>)> = FastMap::default();
+    let mut placed: FastMap<String, (usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
     let base_styles = html::Styles::parse(&css);
@@ -68,7 +68,11 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             _ => (book.chapters.len(), 0),
         };
         parsed.anchors.values_mut().for_each(|block| *block += first);
-        placed.insert(path.clone(), (chapter, (!empty).then_some(first), parsed.anchors));
+        // The empty id stands for the file itself.
+        if !empty {
+            parsed.anchors.insert(String::new(), first);
+        }
+        placed.insert(path.clone(), (chapter, parsed.anchors));
         if empty {
             continue;
         }
@@ -84,8 +88,8 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let lengths: Vec<usize> = book.chapters.iter().map(|chapter| chapter.blocks.len()).collect();
     let find = |href: &str| {
         let (path, fragment) = href.split_once('#').unwrap_or((href, ""));
-        let (chapter, first, anchors) = placed.get(path)?;
-        place_of(&lengths, *chapter, anchors.get(fragment).copied().or(*first)?)
+        let (chapter, anchors) = placed.get(path)?;
+        place_of(&lengths, *chapter, *anchors.get(fragment).or_else(|| anchors.get(""))?)
     };
     for (file, chapter, blocks) in files {
         for block in &mut book.chapters[chapter].blocks[blocks] {
