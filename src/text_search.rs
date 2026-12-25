@@ -215,6 +215,10 @@ pub fn find_in_book(s: &mut App) {
             Err(e) => s.notice = Some(format!("Ribbon could not search the text of this book: {e}. Try again.")),
         }
     }
+    // The index does not have a book that it reads again at this time.
+    if from_library && r.found.is_empty() {
+        r.search();
+    }
 }
 
 /// Goes from the Bible to the books that quote a verse.

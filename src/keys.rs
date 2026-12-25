@@ -410,6 +410,11 @@ mod tests {
             press(&mut rt, Key::Enter, false);
             assert_eq!(open(&mut rt).found.len(), places, "{words}");
         }
+        index.forget(id).unwrap();
+        open(&mut rt).sought.as_mut().unwrap().asked = "whale is".into();
+        open(&mut rt).find.text = "whale is".into();
+        press(&mut rt, Key::Enter, false);
+        assert_eq!(open(&mut rt).found.len(), 203);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
