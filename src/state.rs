@@ -628,7 +628,9 @@ impl App {
             }));
         }
         let books = self.data.books.iter().map(|b| Listed { id: b.id, path: b.path.clone(), size: b.size }).collect();
-        if let Some(indexer) = &mut self.indexer {
+        if let Some(indexer) = &mut self.indexer
+            && !self.data.unread
+        {
             indexer.keep(books);
         }
     }

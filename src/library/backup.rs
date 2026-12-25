@@ -733,7 +733,15 @@ pub fn import(lib: &Library) -> Result<(), String> {
                 }
             }
         }
-        conn.execute("DELETE FROM settings WHERE key = ?1", [WAITING]).map(drop)
+        conn.execute("DELETE FROM settings WHERE key = ?1", [WAITING])?;
+        // SQLite keeps a value of the wrong type, and one such value stops the read of its whole list.
+        for book in lib.db.books()? {
+            lib.db.bookmarks(book.id)?;
+        }
+        lib.db.highlights(None)?;
+        lib.db.reading()?;
+        lib.db.columns()?;
+        lib.db.searches().map(drop)
     };
     conn.execute_batch("BEGIN").map_err(fail)?;
     match write() {
@@ -974,6 +982,36 @@ mod tests {
         import(&lib).unwrap();
         let b = lib.db.books().unwrap().into_iter().find(|b| b.path == "A/B.fb2").unwrap();
         assert_eq!(b.tags, ["sea"]);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn records_with_a_value_of_the_wrong_type_do_not_hide_the_books() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-types-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        fs::write(scratch.join("heart.fb2"), BOOK).unwrap();
+        lib.sync(10).unwrap();
+        lib.db.add_bookmark(&crate::library::db::Bookmark { book: lib.db.books().unwrap()[0].id, ..Default::default() }).unwrap();
+        export(&lib).unwrap();
+        let good: Value = serde_json::from_str(&fs::read_to_string(scratch.join(RECORDS)).unwrap()).unwrap();
+        for (list, field, value, fits) in [
+            ("books", "series_index", json!("2"), true),
+            ("books", "series_index", json!("II"), false),
+            ("books", "rating", json!(300), false),
+            ("books", "added", json!(1.5), false),
+            ("bookmarks", "page", json!("ix"), false),
+        ] {
+            let mut records = good.clone();
+            records["books"][0]["title"] = json!(field);
+            records[list][0][field] = value;
+            fs::write(scratch.join(RECORDS), records.to_string()).unwrap();
+            let came = import(&lib);
+            let books = lib.db.books().unwrap();
+            assert_eq!((came.is_ok(), books[0].title == field), (fits, fits), "{field}");
+            assert!(lib.db.bookmarks(books[0].id).is_ok());
+            lib.db.set_meta(books[0].id, &Meta { title: "T".into(), ..Meta::default() }).unwrap();
+        }
         let _ = fs::remove_dir_all(&scratch);
     }
 
