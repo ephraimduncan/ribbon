@@ -1191,7 +1191,9 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
                     }
                 }
                 if tag.name == "style" && !tag.body.trim().is_empty() && b.styles.on_screen(&tag.attr("media").unwrap_or_default()) {
-                    b.styles.to_mut().parse_into(tag.body);
+                    // An XML writer stores the `>` of a selector as an entity, but not in a CDATA section.
+                    let css = if tag.body.contains("<![CDATA[") { Cow::Borrowed(tag.body) } else { html_escape::decode_html_entities(tag.body) };
+                    b.styles.to_mut().parse_into(&css);
                 }
                 b.tag(tag.name.clone(), &tag);
             }
@@ -2124,6 +2126,14 @@ mod tests {
         assert_eq!(p.blocks[2].align, Align::End);
         assert_eq!((p.blocks[3].align, p.blocks[3].paragraph), (Align::Center, false));
         assert!(!usual([&p]).indented);
+    }
+
+    #[test]
+    fn a_style_element_can_hold_entities() {
+        for css in ["div.c &gt; p { text-align: center }", "<![CDATA[ div.c > p { text-align: center } ]]>"] {
+            let p = read_with_embedded(&format!("<style>{css}</style><div class=\"c\"><p>One</p></div><p>Two</p>"), &Styles::default());
+            assert_eq!((p.blocks[0].align, p.blocks[1].align), (Align::Center, Align::Start), "{css}");
+        }
     }
 
     #[test]
