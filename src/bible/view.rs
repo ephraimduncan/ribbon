@@ -246,9 +246,10 @@ fn mark(s: &mut App, pen: Option<Pen>, tx: &mut Tx) {
 fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     let bible = &r.bible;
     let choice = |key: &'static str, name: &'static str, to: Tab| {
-        tab(key, name, open == to, p).on_press(move |s: &mut App| {
-            if let Some(r) = &mut s.reader {
-                r.bible.index = Some(to);
+        tab(key, name, open == to, p).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            let Some(r) = &mut s.reader else { return };
+            if to == Tab::Book && open != to {
+                tx.scroll_key_to(format!("bible-book-{}", r.bible.browsed), 120.0);
             }
         })
     };
@@ -256,6 +257,7 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
         .child(choice("bible-tab-book", "Book", Tab::Book))
         .child(choice("bible-tab-chapter", "Chapter", Tab::Chapter))
         .child(choice("bible-tab-verse", "Verse", Tab::Verse));
+            r.bible.index = Some(to);
     let numbers = |title: &str, cells: Vec<El>| col().w_full().child(part(title, p)).child(row().w_full().flex_wrap().gap(CELL_GAP).children(cells));
     let (list, count) = match open {
         Tab::Book => (books(r, p), None),
@@ -294,7 +296,7 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     });
     let panel = col().key("bible-index").absolute(12.0, 46.0).w(6.0 * CELL + 5.0 * CELL_GAP + 24.0).h(height).px(12.0).pt(12.0).gap(12.0).radius(RADIUS_SHEET).continuous_corners().fill(p.panel)
         .child(tabs)
-        .child(col().key("bible-places").w_full().grow(1.0).min_h(0.0).child(list.pb(12.0)).scroll(ScrollSpec::default()))
+        .child(col().key(format!("bible-places-{open:?}")).w_full().grow(1.0).min_h(0.0).child(list.pb(12.0)).scroll(ScrollSpec::default()))
         .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
             let outside = at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h;
             let head = at.x > -12.0 && (-46.0..0.0).contains(&at.y);
