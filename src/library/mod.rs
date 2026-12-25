@@ -119,7 +119,7 @@ impl Library {
         if shelf.is_empty() {
             return Ok(self.root.clone());
         }
-        let known = self.shelves().iter().any(|name| name == shelf);
+        let known = self.shelves().iter().any(|name| backup::fold(name) == backup::fold(shelf));
         let folder = self.root.join(if known { shelf.to_string() } else { clean(shelf) });
         fs::create_dir_all(&folder)?;
         // macOS finds a folder also by a name with another letter case or Unicode form.
@@ -511,6 +511,7 @@ mod tests {
         assert_eq!(lib.db.books().unwrap()[0].shelf(), "Two  spaces");
         assert_eq!(shelf_of("Martin Luther King Jr."), "Martin Luther King Jr./Heart of Darkness, Joseph Conrad.fb2");
         if lib.root.join("fiction").exists() {
+            assert_eq!(shelf_of("two  spaces"), "Two  spaces/Heart of Darkness, Joseph Conrad.fb2");
             assert_eq!(shelf_of("fiction"), "Fiction/Heart of Darkness, Joseph Conrad.fb2");
             assert_eq!(shelf_of("Fiction"), "Fiction/Heart of Darkness, Joseph Conrad.fb2");
             assert_eq!(shelf_of("caf\u{e9}"), "Cafe\u{301}/Heart of Darkness, Joseph Conrad.fb2");
