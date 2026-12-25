@@ -193,7 +193,7 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
                     meta.series = tag.attr("name").unwrap_or_default();
                     meta.series_index = tag.attr("number").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()).unwrap_or(0.0);
                 }
-                if inside && tag.name == "date" {
+                if inside && tag.name == "date" && !path.iter().any(|p| p == "annotation") {
                     meta.published = year(&tag.attr("value").unwrap_or_default());
                 }
                 if inside && tag.name == "image" && path.iter().any(|p| p == "coverpage") {
@@ -219,7 +219,7 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
                     (Some("nickname"), Some("author" | "translator")) => nickname = value,
                     (Some("genre"), _) => meta.tags.push(value.replace('_', " ")),
                     (Some("lang"), _) => meta.language = value,
-                    (Some("date"), _) if !year(&value).is_empty() => meta.published = year(&value),
+                    (Some("date"), _) if !described && !year(&value).is_empty() => meta.published = year(&value),
                     _ if described => meta.description.push_str(&text),
                     _ => {}
                 }
@@ -453,6 +453,9 @@ mod tests {
         assert_eq!(year("<date value=\"2002-10-19\"/>"), "2002");
         assert_eq!(year("<date value=\"2006-01-01\">1887</date>"), "1887");
         assert_eq!(year("<date>1958-1962</date>"), "1958");
+        let quoted = "<annotation><poem><stanza><v>Line</v></stanza><date value=\"1820-01-01\">1820</date></poem></annotation>";
+        assert_eq!((year(quoted), year(&format!("<date>1999</date>{quoted}"))), (String::new(), "1999".to_string()));
+        assert_eq!(about(quoted).description, "Line 1820");
     }
 
     #[test]
