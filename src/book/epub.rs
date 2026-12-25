@@ -200,6 +200,7 @@ impl Package {
         let mut collections: Vec<(String, String)> = Vec::new();
         let mut refined: Vec<(String, String, String)> = Vec::new();
         let mut dates: Vec<(String, String)> = Vec::new();
+        let mut prefix = String::from("opf");
         let target = |tag: &html::Tag| tag.attr("refines").and_then(|target| target.rsplit('#').next().map(String::from));
         let number = |text: &str| text.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0);
         for token in html::tokens(opf) {
@@ -246,7 +247,10 @@ impl Package {
             if tag.close {
                 continue;
             }
+            // The package's own attributes on a `dc:` element have the prefix of its tags.
+            let own = |attr: &str| tag.attr(&format!("{prefix}:{attr}")).or_else(|| tag.attr(attr));
             match name {
+                "package" => prefix = tag.name.split_once(':').map_or(prefix, |(prefix, _)| prefix.to_string()),
                 "item" => manifest.push(Item {
                     id: tag.attr("id").unwrap_or_default(),
                     path: join(opf_path, &tag.attr("href").unwrap_or_default()),
@@ -269,16 +273,13 @@ impl Package {
                     }
                 }
                 name if name.starts_with("dc:") => {
-                    let role = tag.attr("opf:role").or_else(|| tag.attr("role"));
-                    let id = tag.attr("id");
                     if matches!(name, "dc:creator" | "dc:contributor") {
                         let main = name == "dc:creator";
-                        let roles = role.filter(|role| !role.is_empty()).unwrap_or_else(|| if main { "aut".into() } else { String::new() });
-                        creators.push(Creator { id: id.clone().unwrap_or_default(), roles, name: String::new(), main });
+                        let roles = own("role").filter(|role| !role.is_empty()).unwrap_or_else(|| if main { "aut".into() } else { String::new() });
+                        creators.push(Creator { id: tag.attr("id").unwrap_or_default(), roles, name: String::new(), main });
                     }
                     if !tag.empty {
-                        let about = if name == "dc:date" { tag.attr("opf:event").or_else(|| tag.attr("event")) } else { id };
-                        field = Some((name.to_string(), about, String::new()));
+                        field = Some((name.to_string(), own("event"), String::new()));
                     }
                 }
                 _ => {}
@@ -802,6 +803,9 @@ mod tests {
         .unwrap();
         assert_eq!((book.meta.title.as_str(), book.meta.series.as_str(), book.chapters.len()), ("T", "S", 1));
         assert_eq!(book.toc, [TocEntry { title: "One".into(), chapter: 0, block: 0, depth: 0 }]);
+        let opf = "<ns0:package><ns0:metadata><dc:creator ns0:role='trl'>Jane Roe</dc:creator><dc:date ns0:event='modification'>2016</dc:date></ns0:metadata></ns0:package>";
+        let meta = Package::parse(opf, "content.opf").meta;
+        assert_eq!((meta.author.as_str(), meta.translator.as_str(), meta.published.as_str()), ("", "Jane Roe", ""));
     }
 
     #[test]
