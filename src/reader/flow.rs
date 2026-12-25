@@ -5,6 +5,7 @@ use crate::book::html::Align;
 use crate::book::{Block, Book, Chapter, Kind, Mark, label_of, numbers_a_part};
 use crate::hash::{FastMap, FastSet};
 use crate::library::db::Place;
+use crate::theme::{face, small_caps, tracked};
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use rune::text::{Run, TextSystem};
 use rune::{Family, TextStyle};
@@ -70,7 +71,10 @@ impl Type {
     }
 }
 
-pub const LABEL_LINE: f32 = 16.0;
+pub fn label_style() -> TextStyle {
+    small_caps(tracked(face(14.0, 400.0, 16.0), 0.06))
+}
+
 pub const LABEL_GAP: f32 = 10.0;
 pub const TITLE_FOOT: f32 = 38.0;
 
@@ -1703,7 +1707,7 @@ fn lay_opening_cached(
     out_blocks: Option<&mut Vec<MeasuredBlock>>,
 ) -> Laid {
     let hang = (from.hang * style.size).min(column / 3.0);
-    let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
+    let label_height = if label.is_empty() { 0.0 } else { ts.layout_rich(label, &[], label_style(), 1.0, Some(column)).height() + LABEL_GAP };
     let height = if title.is_empty() {
         if let Some(blocks) = out_blocks {
             blocks.push(MeasuredBlock::Other);

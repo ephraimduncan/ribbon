@@ -1,4 +1,4 @@
-use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
+use super::flow::{Column, LABEL_GAP, Laid, Shape, label_style};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, html_between, parse_key, selected, slices_between};
 use crate::bible;
@@ -223,7 +223,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
 }
 
 pub(crate) fn running_head(s: impl Into<String>, p: &Palette) -> El {
-    text(s).font(small_caps(tracked(face(14.0, 400.0, 16.0), 0.06))).color(p.label)
+    text(s).font(label_style()).color(p.label)
 }
 
 fn paged(r: &Reader, p: &Palette) -> El {
@@ -601,7 +601,8 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 };
                 let mut head = col().key(key.clone()).w(width).h(laid.height);
                 if !label.is_empty() {
-                    head = head.child(placed(running_head(label, p).w_full().text_highlights(found(index, 0, label.len()))).h(LABEL_LINE).mb(LABEL_GAP));
+                    let words = running_head(label, p).w_full().wrap().text_highlights(found(index, 0, label.len()));
+                    head = head.child(placed(words).mb(LABEL_GAP));
                 }
                 let italic = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
                 let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap()
