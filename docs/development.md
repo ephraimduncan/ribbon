@@ -36,6 +36,16 @@ cargo run -- --search ~/Books/Ribbon --for "John 14:12"
 
 The command reads the library and does not change it. It makes the index in the temporary folder, or in the file that `RIBBON_INDEX` names. Then it prints the books that have all of the words, with the best three places in each book. For a Bible reference, it also prints the places that quote the verse. Add `--book ID` to print each place in one book.
 
+## Ribbon.app
+
+On macOS, this command makes `target/Ribbon.app` from a release build:
+
+```sh
+./scripts/macos-app.sh
+```
+
+The app has the icon and the types of the books, so that Finder shows Ribbon in **Open With** for EPUB, MOBI, AZW3 and FB2 files. The version comes from `Cargo.toml`. The signature is ad hoc: the app opens on the computer that made it, but it is not ready for a download. To install the app, move it to the Applications folder.
+
 ## Logo
 
 `assets/logo/ribbon.svg` is the mark: a bookmark drawn in ink. `assets/logo/icon.png` is the app icon that the Dock, the taskbar and the window switchers show. The Paper design file has the source of the two files: the board "Ribbon — logo explorations" (08 Sketch) and the board "Ribbon — app icon".

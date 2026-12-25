@@ -40,6 +40,8 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 
 ## Keys in the reader
 
+On Windows and Linux, press Ctrl in the place of Cmd.
+
 | Key | Action |
 | --- | --- |
 | Down, Up | Scroll one line down or up, or turn one page in paged layouts. Manual scrolling pauses auto-scroll. |
