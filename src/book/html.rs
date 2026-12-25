@@ -1415,6 +1415,7 @@ impl<'a, 's> Builder<'a, 's> {
             "sup" => Style { raised: Some(true), ..Style::default() },
             "sub" => Style { lowered: Some(true), ..Style::default() },
             "small" => Style { size: Some(Size::Times(0.83)), ..Style::default() },
+            "big" => Style { size: Some(Size::Times(1.2)), ..Style::default() },
             "center" => Style { align: Some(Align::Center), ..Style::default() },
             "math" if tag.attr_raw("display").is_some_and(|display| display.eq_ignore_ascii_case("block")) => Style { display: Some(Display::Block), align: Some(Align::Center), ..Style::default() },
             // Old Mobipocket files size their headings with `<font size="5">`.
@@ -2604,6 +2605,9 @@ mod tests {
         let aligns = |page: &str| blocks(page).blocks.iter().map(|b| b.align).collect::<Vec<_>>();
         assert_eq!(aligns("<p align='Right'>a</p><center><p align='left'>b</p><p align='justify'>c</p><p align='top'>d</p></center>"), [Align::End, Align::Start, Align::Start, Align::Center]);
         assert_eq!(aligns("<table align='right'><tr><td>a</td><td align='right'>b</td></tr></table>"), [Align::Start, Align::End]);
+        let body = "<p>A paragraph of ordinary text, which is long enough to be the usual text of the book.</p>";
+        let kinds: Vec<_> = blocks(&format!("<p><big>One</big></p><p><big><big>Two</big></big></p>{body}<p><big>O</big>nce more.</p>")).blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, [Kind::Heading(3), Kind::Heading(2), Kind::Para, Kind::Para]);
     }
 
     #[test]
