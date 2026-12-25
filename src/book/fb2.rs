@@ -5,14 +5,11 @@ use base64::Engine;
 use std::borrow::Cow;
 
 pub fn read(bytes: &[u8]) -> Result<Book, String> {
-    let encoding = encoding_of(bytes);
-    let binaries_at = if encoding.is_ascii_compatible() { html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len()) } else { bytes.len() };
-    let source = decode_with(encoding, &bytes[..binaries_at]);
+    let (source, binaries) = split(bytes);
     if !source.contains("<FictionBook") {
         return Err("Not a FictionBook file.".into());
     }
     let (meta, cover_id) = metadata(&source);
-    let binaries = binary_offsets_from(bytes, encoding, if encoding.is_ascii_compatible() { binaries_at } else { 0 });
     let secs = sections(&source);
     let parse_section = |section: &&str| {
         html::blocks_with(section, &html::Styles::default(), |name| match name {
@@ -46,7 +43,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
 pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     let id = name.strip_prefix('#')?;
     let bytes = std::fs::read(file).ok()?;
-    let &(start, len) = binary_offsets(&bytes).get(id)?;
+    let &(start, len) = split(&bytes).1.get(id)?;
     decode_base64(&bytes[start as usize..start as usize + len])
 }
 
@@ -56,11 +53,16 @@ pub(super) fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(&packed).ok()
 }
 
-fn binary_offsets(bytes: &[u8]) -> FastMap<String, (u64, usize)> {
-    binary_offsets_from(bytes, encoding_of(bytes), 0)
+type Binaries = FastMap<String, (u64, usize)>;
+
+/// The text of a file up to its first picture, and where the base64 of each picture is in the file.
+fn split(bytes: &[u8]) -> (Cow<'_, str>, Binaries) {
+    let binaries_at = html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len());
+    let (text, encoding) = decode(&bytes[..binaries_at]);
+    (text, binary_offsets(bytes, encoding, binaries_at))
 }
 
-fn binary_offsets_from(bytes: &[u8], encoding: &'static encoding_rs::Encoding, mut pos: usize) -> FastMap<String, (u64, usize)> {
+fn binary_offsets(bytes: &[u8], encoding: &'static encoding_rs::Encoding, mut pos: usize) -> Binaries {
     let mut out = FastMap::default();
     let needle = b"<binary";
     let close = b"</binary";
@@ -86,20 +88,32 @@ fn binary_offsets_from(bytes: &[u8], encoding: &'static encoding_rs::Encoding, m
     out
 }
 
-fn encoding_of(bytes: &[u8]) -> &'static encoding_rs::Encoding {
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).to_ascii_lowercase();
-    let label = head.split_once("encoding=").and_then(|(_, rest)| rest.trim_start_matches(['"', '\'']).split(['"', '\'']).next().map(str::to_string));
-    label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8)
+/// The text of a file and its encoding. The bytes count for more than the name of the encoding, which is often out of date.
+pub(super) fn decode(bytes: &[u8]) -> (Cow<'_, str>, &'static encoding_rs::Encoding) {
+    let named = encoding_of(bytes);
+    if named.is_ascii_compatible()
+        && let Ok(text) = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+    {
+        return (Cow::Borrowed(text), encoding_rs::UTF_8);
+    }
+    // A few bad bytes do not make a UTF-8 file one of another encoding.
+    let damaged = || {
+        let start = encoding_rs::UTF_8.decode(&bytes[..bytes.len().min(65536)]).0;
+        2 * start.matches('\u{fffd}').count() < start.chars().filter(|c| !c.is_ascii()).count()
+    };
+    let encoding = if named.is_ascii_compatible() && damaged() { encoding_rs::UTF_8 } else { named };
+    (encoding.decode(bytes).0, encoding)
 }
 
-fn decode_with<'a>(encoding: &'static encoding_rs::Encoding, bytes: &'a [u8]) -> Cow<'a, str> {
-    if encoding == encoding_rs::UTF_8 {
-        let slice = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-        if let Ok(s) = std::str::from_utf8(slice) {
-            return Cow::Borrowed(s);
-        }
-    }
-    encoding.decode(bytes).0
+/// The encoding that the XML declaration names, or the `<meta>` tag of an old page.
+fn encoding_of(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    let label = |name: &str| {
+        let value = head.split_once(name)?.1.trim_start().strip_prefix('=')?;
+        value.trim_start().trim_start_matches(['"', '\'']).split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '/' | '?' | '>')).next()
+    };
+    // A label that can be read as ASCII is not in UTF-16.
+    label("encoding").or_else(|| label("charset")).and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes())).map_or(encoding_rs::UTF_8, |named| named.output_encoding())
 }
 
 fn metadata(source: &str) -> (Meta, Option<String>) {
@@ -275,10 +289,24 @@ mod tests {
 
     #[test]
     fn decodes_windows_1251() {
-        let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode("<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook><description><title-info><book-title>Анна Каренина</book-title></title-info></description><body><section><p>Все счастливые семьи</p></section></body></FictionBook>");
-        let book = read(&bytes).unwrap();
-        assert_eq!(book.meta.title, "Анна Каренина");
-        assert_eq!(book.chapters[0].blocks[0].text, "Все счастливые семьи");
+        for equals in ["=", " = ", " =", "= "] {
+            let xml = format!("<?xml version=\"1.0\" encoding{equals}\"windows-1251\"?><FictionBook><description><title-info><book-title>Анна Каренина</book-title></title-info></description><body><section><p>Все счастливые семьи</p></section></body></FictionBook>");
+            let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(&xml);
+            let book = read(&bytes).unwrap();
+            assert_eq!(book.meta.title, "Анна Каренина");
+            assert_eq!(book.chapters[0].blocks[0].text, "Все счастливые семьи");
+        }
+    }
+
+    #[test]
+    fn a_utf_8_file_opens_with_its_cover_if_it_names_another_encoding() {
+        for name in ["utf-16", "UTF-16LE", "unicode", "windows-1251", "nonsense"] {
+            for mark in ["", "\u{feff}"] {
+                let xml = format!("{mark}<?xml version=\"1.0\" encoding=\"{name}\"?><FictionBook><description><title-info><book-title>Книга</book-title><coverpage><image href=\"#обложка\"/></coverpage></title-info></description><body><p>Текст</p></body><binary id=\"обложка\">aGVsbG8=</binary></FictionBook>");
+                let book = read(xml.as_bytes()).unwrap();
+                assert_eq!((book.meta.title.as_str(), book.cover.as_deref()), ("Книга", Some(b"hello".as_slice())), "{name}");
+            }
+        }
     }
 
     #[test]

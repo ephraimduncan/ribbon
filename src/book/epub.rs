@@ -461,7 +461,7 @@ fn text(zip: &mut Zip, path: &str) -> Option<String> {
             Ok(s) => return Some(s),
             Err(err) => {
                 let raw = err.into_bytes();
-                return Some(encoding_rs::UTF_8.decode(&raw).0.into_owned());
+                return Some(super::fb2::decode(&raw).0.into_owned());
             }
         }
     }
@@ -705,6 +705,23 @@ mod tests {
         let [a, b, c] = ["a", "b", "c"].map(|name| point(&name.to_uppercase(), &format!("<content src='{name}.xhtml'/>"), ""));
         let ncx = format!("<ncx><docTitle><text>T</text></docTitle><navMap>{}{c}</navMap></ncx>", point("Part One", "", &format!("{}{a}{b}", point("Empty", "", ""))));
         assert_eq!(read_toc("toc.ncx", &ncx), want(&[("Part One", 0, 0), ("A", 0, 1), ("B", 1, 1), ("C", 2, 0)]));
+    }
+
+    #[test]
+    fn a_page_that_is_not_utf_8_is_read_in_the_encoding_it_names() {
+        let opf = "<package><manifest><item id='a' href='a.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='a'/></spine></package>";
+        let first = |page: &[u8]| {
+            let book = read(&zipped(&[("META-INF/container.xml", CONTAINER.as_bytes()), ("OEBPS/content.opf", opf.as_bytes()), ("OEBPS/a.xhtml", page)])).unwrap();
+            book.chapters[0].blocks[0].text.clone()
+        };
+        let cyrillic = |head: &str| first(&encoding_rs::WINDOWS_1251.encode(&format!("{head}<p>Все счастливые семьи</p>")).0);
+        assert_eq!(first(b"<?xml version='1.0' encoding='iso-8859-1'?><p>caf\xE9</p>"), "café");
+        assert_eq!(cyrillic("<?xml version='1.0' encoding = \"windows-1251\"?>"), "Все счастливые семьи");
+        assert_eq!(cyrillic("<meta http-equiv='Content-Type' content='text/html; charset=windows-1251'/>"), "Все счастливые семьи");
+        // An old name on a UTF-8 page does not count, also if one byte of the page is damaged.
+        let stale = "<?xml version='1.0' encoding='iso-8859-1'?><p>“café”</p>".as_bytes();
+        assert_eq!(first(stale), "“café”");
+        assert_eq!(first(&[stale, b"\xFF"].concat()), "“café”");
     }
 
     #[test]
