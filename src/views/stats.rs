@@ -64,9 +64,16 @@ impl Pace {
         Pace { books, library }
     }
 
+    fn speed(&self, book: BookId) -> i64 {
+        self.books.get(&book).copied().unwrap_or(self.library).max(1)
+    }
+
     pub fn seconds(&self, book: &BookRow) -> Option<i64> {
-        let speed = self.books.get(&book.id).copied().unwrap_or(self.library);
-        book.words.map(|words| words as i64 * 60 / speed.max(1))
+        book.words.map(|words| words as i64 * 60 / self.speed(book.id))
+    }
+
+    fn seconds_left(&self, book: &BookRow) -> i64 {
+        i64::from(book.reading.minutes_left) * i64::from(WORDS_A_MINUTE) * 60 / self.speed(book.id)
     }
 
     pub fn time_to_read(&self, book: &BookRow) -> Option<String> {
@@ -293,7 +300,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
             .child(text(&book.title).font(tracked(face(20.0, 450.0, 26.0), -0.01)).color(p.ink).w_full().wrap().max_lines(2))
             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label))
             .child(text(format!("{:.0}% read", book.progress * 100.0)).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
-    let left = read.speed().filter(|_| book.reading.minutes_left > 0).map(|speed| span(i64::from(book.reading.minutes_left) * i64::from(WORDS_A_MINUTE) * 60 / speed.max(1)));
+    let left = read.speed().filter(|_| book.reading.minutes_left > 0).map(|_| span(s.index.pace.seconds_left(book)));
     let days = |day: Option<&i32>| dash(day.map(|day| date(*day, today)));
     let figures = row().w_full().flex_wrap().gaps(28.0, 24.0)
         .child(figure("Time read", span(read.seconds), &p))
@@ -319,6 +326,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::db::Reading;
     use chrono::Datelike;
 
     #[test]
@@ -330,6 +338,8 @@ mod tests {
         assert_eq!(pace.time_to_read(&book(2, Some(26_600))).as_deref(), Some("1 h 40 min"));
         assert_eq!(pace.time_to_read(&book(3, None)), None);
         assert_eq!(Pace::of(&[]).time_to_read(&book(3, Some(15_000))).as_deref(), Some("1 h 0 min"));
+        let slow = BookRow { id: 2, words: Some(100_000), reading: Reading { minutes_left: 100_000 / WORDS_A_MINUTE - 1, ..Reading::default() }, ..BookRow::default() };
+        assert!(pace.seconds_left(&slow) < pace.seconds(&slow).unwrap(), "a part of the book does not take longer than all of it");
         let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().num_days_from_ce();
         assert_eq!([date(day(2026, 12, 12), day(2027, 12, 12)), date(day(2027, 1, 3), day(2027, 12, 12))], ["12 Dec 2026", "3 Jan"]);
         assert_eq!(grouped(-100), "-100");
