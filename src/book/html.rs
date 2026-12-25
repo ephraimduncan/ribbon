@@ -1372,6 +1372,15 @@ impl<'a, 's> Builder<'a, 's> {
         let decoded = if find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
         let s = decoded.as_ref();
 
+        // The text index marks the words that it finds with control characters.
+        let clean: String;
+        let s = if s.bytes().any(|b| b < b' ' && !b.is_ascii_whitespace()) {
+            clean = s.chars().filter(|c| !c.is_control() || c.is_whitespace()).collect();
+            &clean
+        } else {
+            s
+        };
+
         if !upper && !raised && !lowered {
             let bytes = s.as_bytes();
             let len = bytes.len();
@@ -1786,6 +1795,7 @@ mod tests {
         assert_eq!(p.blocks.len(), 3);
         assert_eq!(p.blocks[0].kind, Kind::Heading(2));
         assert_eq!(p.blocks[1].text, "A fine day & night.");
+        assert_eq!(blocks("<p>\u{2}“a\u{1}b <i>fa\u{1f}ith</i> too”</p><p style=\"text-transform: uppercase\">c\u{1}d</p>").blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["“ab faith too”", "CD"]);
         assert_eq!(p.blocks[1].marks, vec![
             Mark { range: 2..6, italic: true, bold: false },
             Mark { range: 13..18, italic: false, bold: true },
