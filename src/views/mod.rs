@@ -48,7 +48,7 @@ pub fn notice(s: &App) -> Option<El> {
 fn message(key: &str, words: &str, ink: Color, remove: fn(&mut App)) -> El {
     let p = Palette::day();
     let words = text(words).font(face(12.0, 400.0, 16.0)).color(ink).wrap_anywhere();
-    let close = ui::pressable(row().key(format!("{key}-close")).role("button").label("Remove the message").size(24.0, 24.0).my(-4.0).center().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(ui::cross(p.label)));
+    let close = ui::pressable(row().key(format!("{key}-close")).role("button").label("Remove the message").size(24.0, 24.0).my(-4.0).center().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(ui::cross(p.label))).focus_ring(2.0, 0.0, p.ink);
     row().key(key).max_w(720.0).gap(8.0).items_start()
         .child(col().shrink().min_w(0.0).max_h(104.0).child(words).scroll(ScrollSpec::default()))
         .child(close.on_press(remove))

@@ -42,7 +42,10 @@ pub fn open_at(s: &mut App, id: BookId, place: Place) {
         Ok(parsed) => {
             s.reader = Some(Reader::new(lib, row.clone(), parsed, place, s.waker.clone()));
             s.screen = Screen::Reader;
-            s.added.clear();
+            // While books still come in, the reader must count those from before it opened too.
+            if s.incoming.is_empty() {
+                s.added.clear();
+            }
         }
         Err(e) => s.notice = Some(format!("{}: {e}", row.title)),
     }

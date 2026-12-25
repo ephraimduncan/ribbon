@@ -1637,7 +1637,13 @@ mod tests {
         let notice = app.notice.take().unwrap();
         assert!(notice.contains(" 3 files") && ["notes.pdf: ", "bad1.epub, bad2.epub: "].iter().all(|names| notice.contains(names)), "{notice}");
         app.take_in(&[good, home.join("bad1.epub")]);
+        app.take_in_next();
+        let id = app.data.books[0].id;
+        crate::actions::open(&mut app, id);
+        assert_eq!(app.added.len(), 1, "a book that opens during the copy keeps the count");
         while app.take_in_next() {}
+        crate::actions::open(&mut app, id);
+        assert!(app.added.is_empty());
         assert!(app.notice.is_some_and(|n| n.starts_with("bad1.epub: ")), "a new batch starts a new list");
         assert_eq!(app.data.books.len(), 2);
         let _ = std::fs::remove_dir_all(&home);
