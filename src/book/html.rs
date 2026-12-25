@@ -867,7 +867,8 @@ pub struct Parsed {
     pub blocks: Vec<Block>,
     raw: Vec<Raw>,
     pub anchors: HashMap<String, usize>,
-    pub starts: Vec<usize>,
+    /// Where the text of each block ends in the source.
+    pub ends: Vec<usize>,
     /// How many `<section>` elements are open around each block.
     pub sections: Vec<usize>,
     pub title: Option<String>,
@@ -1004,6 +1005,7 @@ pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> P
             }
         }
     }
+    b.at = src.len();
     b.flush();
     b.out
 }
@@ -1030,6 +1032,7 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
             }
         }
     }
+    b.at = src.len();
     b.flush();
     b.out
 }
@@ -1044,7 +1047,7 @@ struct Builder<'a, 's> {
     text: String,
     marks: Vec<Mark>,
     kind: Option<Kind>,
-    start: usize,
+    at: usize,
     size_single: Option<(f32, usize)>,
     sizes: Vec<(f32, usize)>,
     in_para: bool,
@@ -1093,7 +1096,7 @@ impl<'a, 's> Builder<'a, 's> {
             text: String::new(),
             marks: Vec::new(),
             kind: None,
-            start: 0,
+            at: 0,
             size_single: None,
             sizes: Vec::new(),
             in_para: false,
@@ -1123,6 +1126,8 @@ impl<'a, 's> Builder<'a, 's> {
 
     fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>) {
         let name = name_cow.as_ref();
+        // A place just before a close tag is still in the block that the tag ends.
+        self.at = tag.at + tag.close as usize;
         if tag.close {
             return self.close(name);
         }
@@ -1146,9 +1151,9 @@ impl<'a, 's> Builder<'a, 's> {
             "hr" | "mbp:pagebreak" => {
                 self.flush();
                 if name == "hr" && self.skip == 0 && self.hidden == 0 {
-                    self.place(tag.at, Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
+                    self.at = tag.at + 1;
+                    self.place(Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                 }
-                self.start = tag.at;
             }
             "img" | "image" if self.hidden == 0 => {
                 let src = attrs
@@ -1163,22 +1168,21 @@ impl<'a, 's> Builder<'a, 's> {
                     let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
                     let wide = self.styles.of(name, &classes, &self.open, &mut self.scratch).wide == Some(true) || attrs.width == Some("100%");
                     let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
-                    self.place(tag.at, Block { kind: Kind::Image, text: alt, align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
-                    self.start = tag.at;
+                    self.at = tag.at + 1;
+                    self.place(Block { kind: Kind::Image, text: alt, align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                 }
             }
             _ => {}
         }
         if name == "hgroup" && !tag.empty {
             self.flush();
-            (self.kind, self.start) = (Some(Kind::Heading(self.title_level())), tag.at);
+            self.kind = Some(Kind::Heading(self.title_level()));
         } else if self.grouped && is_block(name) {
             self.push_raw('\n');
         } else if is_block(name) {
             let heading = self.kind.filter(|_| self.text.is_empty() && self.open.iter().any(|open| matches!(open.name.as_bytes(), [b'h', b'1'..=b'6'])));
             self.flush();
             self.kind = heading;
-            self.start = tag.at;
             self.in_para = matches!(name, "p" | "blockquote");
             match name.as_bytes() {
                 [b'h', level @ b'1'..=b'6'] => self.kind = Some(Kind::Heading(level - b'0')),
@@ -1729,7 +1733,7 @@ impl<'a, 's> Builder<'a, 's> {
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
         let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
         let unindented = style.indent.is_some_and(|indent| indent.abs() <= 0.2);
-        self.place(self.start, Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
+        self.place(Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
     }
 
     fn keep_own_markers(&mut self, items: &[usize]) {
@@ -1748,11 +1752,11 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    fn place(&mut self, at: usize, block: Block, raw: Raw) {
+    fn place(&mut self, block: Block, raw: Raw) {
         for id in self.waiting.drain(..) {
             self.out.anchors.entry(id).or_insert(self.out.blocks.len());
         }
-        self.out.starts.push(at);
+        self.out.ends.push(self.at);
         self.out.sections.push(self.open.iter().filter(|open| open.name == "section").count());
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });
@@ -2016,7 +2020,7 @@ mod tests {
         assert!(length("1e38in").is_none());
 
         let img = blocks(r#"<p>before<img src="recindex:1"/>after</p>"#);
-        assert!(img.starts.windows(2).all(|w| w[0] <= w[1]), "unsorted starts: {:?}", img.starts);
+        assert!(img.ends.windows(2).all(|w| w[0] <= w[1]), "unsorted ends: {:?}", img.ends);
 
         let quoted = blocks("<p>“Hello”<i>World</i></p>");
         assert_eq!(quoted.blocks[0].text, "“Hello” World");

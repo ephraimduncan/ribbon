@@ -317,7 +317,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         for block in &mut parsed.blocks {
             block.image = block.image.take().and_then(|src| record(&src));
         }
-        placed.extend(parsed.starts.iter().map(|s| (from + s, book.chapters.len())));
+        placed.extend(parsed.ends.iter().map(|end| (from + end, book.chapters.len())));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
     }
     if kf8 {
@@ -340,7 +340,8 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         decoded_offsets(body, file.utf8, wanted)
     };
     let find = |filepos: usize| {
-        let at = placed.partition_point(|(start, _)| *start <= *shifted.get(&filepos).unwrap_or(&filepos)).checked_sub(1)?;
+        let filepos = *shifted.get(&filepos).unwrap_or(&filepos);
+        let at = placed.partition_point(|(end, _)| *end <= filepos).min(placed.len().checked_sub(1)?);
         let chapter = placed[at].1;
         Some((chapter, at - placed.partition_point(|(_, c)| *c < chapter)))
     };
@@ -727,5 +728,37 @@ mod tests {
         assert_eq!(book.chapters.iter().map(|c| c.blocks[0].text.as_str()).collect::<Vec<_>>(), ["Two", "There"]);
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((1, 0)));
         assert_eq!((book.toc.len(), book.toc[0].chapter), (1, 1));
+    }
+
+    #[test]
+    fn a_position_with_no_text_before_the_next_block_opens_that_block() {
+        let opens = |body: &str| {
+            let (before, after) = body.split_once('|').unwrap();
+            let link = |at: usize| format!("<guide><reference type=\"toc\" filepos={:010} /></guide><p><a filepos={at:010}>Go</a></p><mbp:pagebreak/>", 58);
+            let text = format!("{}{before}{after}", link(link(0).len() + before.len()));
+            assert_eq!(text.find("<p>"), Some(58));
+            let book = read(mobi(&[text.as_bytes()], 0, 65001)).unwrap();
+            let opened = |(chapter, block): (usize, usize)| book.chapters[chapter].blocks[block].text.clone();
+            let linked = book.chapters[0].blocks[0].links[0].to.map(opened);
+            assert_eq!(book.toc.first().map(|entry| opened((entry.chapter, entry.block))), linked);
+            linked.unwrap_or_default()
+        };
+        let end = "<p>The end.</p><mbp:pagebreak/>";
+        for wrapped in ["<h1>Two</h1>", "<div><h1>Two</h1></div>", "<a ></a> <h1>Two</h1>", "<blockquote><p>Two</p></blockquote>", "<mbp:pagebreak/><p>&nbsp;</p><h1>Two</h1>", "<p><img recindex=\"1\" alt=\"Two\"/></p>"] {
+            assert_eq!(opens(&format!("{end}|{wrapped}")), "Two", "{wrapped}");
+        }
+        assert_eq!(opens("<p>The end.</p><p>|<a></a></p><mbp:pagebreak/><h1>Two</h1>"), "Two");
+        assert_eq!(opens("<p>The end.</p>|<mbp:pagebreak/><h1>Two</h1>"), "Two");
+        assert_eq!(opens("<p>The |end.</p><h1>Two</h1>"), "The end.");
+        assert_eq!(opens("<p>The end.|<a></a></p><mbp:pagebreak/><h1>Two</h1>"), "The end.");
+        assert_eq!(opens("<p>The <i>end.</i>|</p><h1>Two</h1>"), "The end.");
+        assert_eq!(opens("|<img recindex=\"1\" alt=\"One\"/><h1>Two</h1>"), "One");
+        assert_eq!(opens("<h1>Two</h1><p>The end.</p>|<p></p>"), "The end.");
+    }
+
+    #[test]
+    fn a_position_before_the_first_block_opens_that_block() {
+        let body = "<html><body><div><p><a filepos=0000000006>Go</a></p></div></body></html>";
+        assert_eq!(read(mobi(&[body.as_bytes()], 0, 65001)).unwrap().chapters[0].blocks[0].links[0].to, Some((0, 0)));
     }
 }
