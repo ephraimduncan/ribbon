@@ -974,15 +974,21 @@ impl App {
 
     pub fn take_in(&mut self, paths: &[PathBuf]) {
         let mut files = Vec::new();
+        let mut unread = None;
         for path in paths {
             if path.is_dir() {
-                files.extend(std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()));
+                match std::fs::read_dir(path) {
+                    Ok(entries) => files.extend(entries.flatten().map(|e| e.path())),
+                    Err(e) => unread = Some(format!("Could not read the folder {}: {e}. Let Ribbon open it, or drop the books themselves.", self.tilde(path))),
+                }
             } else {
                 files.push(path.clone());
             }
         }
         let known = files.iter().filter(|f| book::format_of(f).is_some()).cloned().collect::<Vec<_>>();
-        if known.is_empty() && !paths.is_empty() {
+        if unread.is_some() {
+            self.notice = unread;
+        } else if known.is_empty() && !paths.is_empty() {
             self.notice = Some("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.".into());
         }
         if self.incoming.is_empty() {
@@ -1324,6 +1330,26 @@ mod tests {
         assert!(app.cover(&book).is_none() && app.data_rev > rev);
         app.drop_cover(id);
         assert!(app.cover(&book).is_some(), "a new cover gets a new try");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_a_wrong_file_type() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch("folder");
+        let (shut, open) = (home.join("shut"), home.join("open"));
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::create_dir(&open).unwrap();
+        std::fs::write(open.join("a.fb2"), "").unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut app = app(&home);
+        app.take_in(&[shut.clone(), open]);
+        assert!(app.notice.take().is_some_and(|n| n.contains("~/shut")));
+        assert_eq!(app.incoming.len(), 1);
+        app.take_in(&[home.join("notes.txt")]);
+        assert!(app.notice.is_some_and(|n| n.contains("EPUB")));
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 }
