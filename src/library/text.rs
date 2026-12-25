@@ -27,7 +27,7 @@ CREATE INDEX verses_row ON verses(row);
 ";
 
 /// A quotation of more verses than this counts for its first verses only, so that "Psalm 119:1-176" does not fill the list.
-const MOST_VERSES: u16 = 40;
+const MOST_VERSES: usize = 40;
 
 /// Books parsed at the same time while the index is built.
 const AT_ONCE: usize = 4;
@@ -213,11 +213,11 @@ impl TextIndex {
     /// Each verse of a chapter that the books quote, with the number of books that quote it.
     pub fn quoted(&self, bible: usize, chapter: u16) -> rusqlite::Result<Vec<(u16, usize)>> {
         let mut books: std::collections::BTreeMap<u16, FastSet<BookId>> = std::collections::BTreeMap::new();
-        let mut find = self.conn.prepare_cached(&format!("SELECT DISTINCT row >> {BOOK_BITS}, first, last FROM verses WHERE bible = ?1 AND chapter = ?2"))?;
-        for row in find.query_map(params![bible as i64, chapter], |r| Ok((r.get::<_, BookId>(0)?, r.get::<_, u16>(1)?, r.get::<_, u16>(2)?)))? {
-            let (book, first, last) = row?;
-            for verse in first..=last.min(first.saturating_add(MOST_VERSES)) {
-                books.entry(verse).or_default().insert(book);
+        let mut find = self.conn.prepare_cached("SELECT row, start, first, last FROM verses WHERE bible = ?1 AND chapter = ?2 ORDER BY row, start, rowid")?;
+        let rows: Vec<(i64, i64, u16, u16)> = find.query_map(params![bible as i64, chapter], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        for runs in rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            for verse in runs.iter().flat_map(|run| run.2..=run.3).take(MOST_VERSES) {
+                books.entry(verse).or_default().insert(runs[0].0 >> BOOK_BITS);
             }
         }
         Ok(books.into_iter().map(|(verse, books)| (verse, books.len())).collect())
@@ -700,5 +700,15 @@ mod tests {
         assert!(index.citing(&reference::find("Acts 2").unwrap()).unwrap().is_empty());
         index.add(&listed(8), &book(&[("One", &["See John 14:12-14."])])).unwrap();
         assert_eq!(index.quoted(john.book, 14).unwrap(), [(12, 2), (13, 2), (14, 1)]);
+    }
+
+    #[test]
+    fn a_long_quotation_counts_for_its_first_verses() {
+        let index = index("long");
+        index.add(&listed(1), &book(&[("One", &["Read Psalm 118:1-40, then Psalm 119:1-176 and Psalm 78:1-39, 41, 43."])])).unwrap();
+        for (chapter, last) in [(118, 40), (119, 40), (78, 41)] {
+            let counted = index.quoted(reference::find("Psalm 119").unwrap().book, chapter).unwrap();
+            assert_eq!((counted.len(), counted.last()), (40, Some(&(last, 1))), "{chapter}");
+        }
     }
 }
