@@ -100,14 +100,21 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         }
     }
     let targets = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))).map(|(path, source)| toc_links(&source, path));
+    let mut titles = Vec::new();
     for (title, href, depth) in targets.unwrap_or_default() {
         if let Some((chapter, block)) = find(&href) {
+            // An id at the end of the file before names the chapter only if no entry leads to its own file.
+            let own = href.split('#').next().and_then(find) == Some((chapter, block));
+            if block == 0 {
+                titles.push((!own, chapter, title.clone()));
+            }
             book.toc.push(TocEntry { title, chapter, block, depth });
         }
     }
-    for entry in &book.toc {
-        if let Some(chapter) = book.chapters.get_mut(entry.chapter).filter(|c| c.title.is_empty() && entry.block == 0) {
-            chapter.title = entry.title.clone();
+    titles.sort_by_key(|(late, ..)| *late);
+    for (_, chapter, title) in titles {
+        if let Some(chapter) = book.chapters.get_mut(chapter).filter(|c| c.title.is_empty()) {
+            chapter.title = title;
         }
     }
     let opening = || book.chapters.iter().take(3).find_map(|c| match c.blocks.as_slice() {
@@ -502,6 +509,24 @@ mod tests {
         .unwrap();
         let to: Vec<_> = book.chapters[0].blocks[1].links.iter().map(|link| link.to).collect();
         assert_eq!(to, [Some((0, 0)), Some((0, 1)), Some((1, 0)), Some((0, 0)), Some((1, 0)), None, Some((1, 1))]);
+    }
+
+    #[test]
+    fn a_chapter_takes_its_title_from_the_entry_for_its_own_file() {
+        let opf = r#"<package><manifest>
+            <item id="nav" href="nav.xhtml" properties="nav"/><item id="c0" href="c0.xhtml"/><item id="c1" href="c1.xhtml"/><item id="c2" href="c2.xhtml"/>
+            </manifest><spine><itemref idref="c0"/><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/nav.xhtml", r#"<nav epub:type="toc"><a href="c0.xhtml#part">Part</a><a href="c1.xhtml">One</a><a href="c1.xhtml#two">Two</a></nav>"#),
+            ("OEBPS/c0.xhtml", "<div id='part'></div>"),
+            ("OEBPS/c1.xhtml", "<p>One</p><p id='two'></p>"),
+            ("OEBPS/c2.xhtml", "<p>Two</p>"),
+        ]))
+        .unwrap();
+        assert_eq!(book.chapters.iter().map(|chapter| chapter.title.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert_eq!(book.toc.iter().map(|entry| (entry.chapter, entry.block)).collect::<Vec<_>>(), [(0, 0), (0, 0), (1, 0)]);
     }
 
     #[test]

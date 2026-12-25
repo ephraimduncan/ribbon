@@ -40,10 +40,10 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
     let mut ids = FastMap::default();
     for parsed in parsed_sections {
+        ids.extend(parsed.anchors.into_iter().map(|(id, block)| (id, (book.chapters.len(), block))));
         if parsed.blocks.is_empty() {
             continue;
         }
-        ids.extend(parsed.anchors.into_iter().map(|(id, block)| (id, (book.chapters.len(), block))));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
     }
     let lengths: Vec<usize> = book.chapters.iter().map(|chapter| chapter.blocks.len()).collect();
@@ -295,9 +295,9 @@ mod tests {
 
     #[test]
     fn an_id_after_the_last_text_of_a_section_leads_to_the_next_section() {
-        let source = r##"<FictionBook><body><section><p><a l:href="#next">On</a> <a l:href="#end">Last</a></p><p id="next"/></section><section><p>One</p><p>Two</p><p id="end"/></section></body></FictionBook>"##;
+        let source = r##"<FictionBook><body><section><p><a l:href="#next">On</a> <a l:href="#end">Last</a> <a l:href="#bare">Bare</a></p><p id="next"/></section><section id="bare"></section><section><p>One</p><p>Two</p><p id="end"/></section></body></FictionBook>"##;
         let to: Vec<_> = read(source.as_bytes()).unwrap().chapters[0].blocks[0].links.iter().map(|link| link.to).collect();
-        assert_eq!(to, [Some((1, 0)), Some((1, 1))]);
+        assert_eq!(to, [Some((1, 0)), Some((1, 1)), Some((1, 0))]);
     }
 
     #[test]
