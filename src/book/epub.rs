@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Block, Book, Chapter, Kind, Meta, TocEntry, inline_picture, read_parts, sheets, unread};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry, UNREAD, inline_picture, read_parts, sheets, unread};
 use crate::hash::FastMap;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::borrow::Cow;
@@ -28,15 +28,16 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
     let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
-    let pages = read_parts(&package.spine, |path| {
+    let paths: Vec<&String> = package.spine.iter().filter(|path| zip.index_for_name(path).is_some()).collect();
+    let pages = read_parts(&paths, |path| {
         let source = text(&mut zip.clone(), path)?;
         let linked = sheets::linked(&source, path, join);
-        Some((path, source, linked))
+        Some((source, linked))
     });
-    let pages: Vec<(&String, String, Vec<String>)> = pages.into_iter().flatten().flatten().collect();
-    let styles = sheets::styles(pages.iter().map(|(.., linked)| linked.as_slice()), join, |path| text(&mut zip, path));
-    let parsed = read_parts(&pages, |(_, source, linked)| html::read_with_embedded(source, &styles[linked.as_slice()]));
-    let read: Vec<(&String, html::Parsed)> = pages.iter().zip(parsed).map(|((path, ..), parsed)| (*path, parsed.unwrap_or_else(unread))).collect();
+    let pages: Vec<(String, Vec<String>)> = pages.into_iter().map(|page| page.flatten().unwrap_or_else(|| (UNREAD.into(), Vec::new()))).collect();
+    let styles = sheets::styles(pages.iter().map(|(_, linked)| linked.as_slice()), join, |path| text(&mut zip, path));
+    let parsed = read_parts(&pages, |(source, linked)| html::read_with_embedded(source, &styles[linked.as_slice()]));
+    let read: Vec<(&String, html::Parsed)> = paths.into_iter().zip(parsed.into_iter().map(|page| page.unwrap_or_else(unread))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
     let mut notes = false;
@@ -526,6 +527,19 @@ mod tests {
         .unwrap();
         let looks: Vec<_> = book.chapters.iter().map(|c| (c.blocks.len(), !c.blocks[0].marks.is_empty(), c.blocks[0].align == html::Align::Center)).collect();
         assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, true, false)]);
+    }
+
+    #[test]
+    fn a_damaged_page_keeps_its_place_and_a_missing_one_has_none() {
+        let opf = r#"<package><manifest>
+            <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="d" href="d.xhtml" media-type="application/xhtml+xml"/>
+            </manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="d"/></spine></package>"#;
+        let mut file = epub(&[("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", opf), ("OEBPS/a.xhtml", "<p>First</p>"), ("OEBPS/b.xhtml", "<p>Broken</p>"), ("OEBPS/d.xhtml", "<p>Last</p>")]);
+        let entry = file.windows(13).position(|name| name == b"OEBPS/b.xhtml").unwrap();
+        file[entry + 13..entry + 17].fill(0xFF);
+        let book = read(&file).unwrap();
+        assert_eq!(book.chapters.iter().map(|c| c.blocks[0].text.as_str()).collect::<Vec<_>>(), ["First", "Ribbon could not read this part of the book.", "Last"]);
     }
 
     #[test]

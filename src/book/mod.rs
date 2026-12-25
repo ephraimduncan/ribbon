@@ -395,8 +395,10 @@ fn read_parts<'a, T: Sync, U: Send>(parts: &'a [T], read: impl Fn(&'a T) -> U + 
 }
 
 /// Stands in the place of a part that could not be read: places are stored by chapter number.
+const UNREAD: &str = "<p><i>Ribbon could not read this part of the book.</i></p>";
+
 fn unread() -> html::Parsed {
-    html::blocks("<p><i>Ribbon could not read this part of the book.</i></p>")
+    html::blocks(UNREAD)
 }
 
 pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
