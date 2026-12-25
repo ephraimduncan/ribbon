@@ -1078,12 +1078,12 @@ impl App {
     }
 
     pub fn take_in_next(&mut self) -> bool {
+        let Some(lib) = &self.lib else { return false };
         let Some(path) = self.incoming.pop_front() else { return false };
         let shelf = match &self.nav {
             Nav::Shelf(shelf) => shelf.clone(),
             _ => String::new(),
         };
-        let Some(lib) = &self.lib else { return true };
         let added = if self.strays.contains_key(&path) { lib.take(&path, self.time()) } else { lib.add(&path, &shelf, self.time()) };
         if let Err(e) = added {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1540,6 +1540,19 @@ mod tests {
         let mut found: Vec<_> = app.incoming.iter().map(|book| book.strip_prefix(&home).unwrap().display().to_string()).collect();
         found.sort();
         assert_eq!((found, app.notice), (vec!["Eliot/Early/Romola.fb2".to_string(), "Eliot/Middlemarch.EPUB".into(), "top.epub".into()], None));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_book_dropped_on_the_first_screen_waits_for_the_library() {
+        let home = scratch("early");
+        let mut app = app(&home);
+        std::fs::write(home.join("a.fb2"), BOOK).unwrap();
+        app.take_in(&[home.join("a.fb2")]);
+        assert!(!app.take_in_next());
+        app.create_library();
+        assert!(app.take_in_next());
+        assert_eq!((app.data.books.len(), app.incoming.len()), (1, 0));
         let _ = std::fs::remove_dir_all(&home);
     }
 

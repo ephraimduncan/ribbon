@@ -64,6 +64,7 @@ fn main() {
             s.keep_text_index();
         }),
         poll: Some(|s: &mut App, clock, tx| {
+            let restored = s.finish_restore();
             let copied = s.take_in_next();
             if copied && !s.incoming.is_empty() {
                 tx.request_poll();
@@ -71,7 +72,6 @@ fn main() {
             let read = s.reader.as_mut().is_some_and(|r| r.tick(clock, tx));
             let fetched = fetch::poll(s);
             let found = find::poll(s);
-            let restored = s.finish_restore();
             let searched = text_search::poll(s);
             let covered = s.cover_news();
             let aged = s.keep_time(tx);

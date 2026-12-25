@@ -25,9 +25,13 @@ pub fn view(s: &App) -> El {
     let location = col().gap(8.0)
         .child(text("Location").font(italic(12.0, 16.0)).color(p.label))
         .child(row().gap(12.0).child(path).child(idle(choose)));
+    let hint = match s.incoming.len() {
+        0 => "Opens EPUB, MOBI, AZW3 and FB2.".into(),
+        n => format!("Ribbon adds {} when the library is open.", super::plural(n, "book", "books")),
+    };
     let create = row().gap(16.0).center_y()
         .child(idle(ui::primary("create", "Create library").default_button().on_press(App::create_library)))
-        .child(text("Opens EPUB, MOBI, AZW3 and FB2.").font(face(12.0, 400.0, 16.0)).color(p.label));
+        .child(text(hint).font(face(12.0, 400.0, 16.0)).color(p.label));
     let foot = col().items_start().pin(Some(54.0), None, None, Some(28.0))
         .child(idle(ui::word("import", "Import books from another library…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, true))))
         .child(idle(ui::word("restore", "Restore a backup from GitHub…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, false))));
