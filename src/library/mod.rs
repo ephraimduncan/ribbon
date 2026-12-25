@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub const DB_NAME: &str = "library.db";
 
-const COVER_RULES: &str = "2";
+const COVER_RULES: &str = "3";
 
 pub struct Library {
     pub root: PathBuf,

@@ -254,7 +254,7 @@ impl Package {
                 "item" => manifest.push(Item {
                     id: tag.attr("id").unwrap_or_default(),
                     path: join(opf_path, &tag.attr("href").unwrap_or_default()),
-                    kind: tag.attr("media-type").unwrap_or_default(),
+                    kind: tag.attr("media-type").unwrap_or_default().to_ascii_lowercase(),
                     properties: tag.attr("properties").unwrap_or_default(),
                 }),
                 "itemref" => spine_ids.extend(tag.attr("idref")),
@@ -314,7 +314,7 @@ impl Package {
         let pictures = || manifest.iter().filter(|item| item.kind.starts_with("image/"));
         let by_property = pictures().find(|item| item.is("cover-image"));
         let by_meta = cover_id.and_then(|id| pictures().find(|item| item.id == id));
-        let by_name = |fits: fn(&str) -> bool| pictures().filter(|item| fits(&item.id) || item.path.rsplit('/').next().is_some_and(fits)).min_by_key(|item| (item.path.len(), &item.path));
+        let by_name = |fits: fn(&str) -> bool| pictures().filter(|item| fits(&format!("{} {}", item.id, item.path.rsplit('/').next().unwrap_or_default()).to_lowercase())).min_by_key(|item| (item.path.len(), &item.path));
         p.fonts = manifest
             .iter()
             .map(|item| &item.path)
@@ -325,20 +325,18 @@ impl Package {
             .cloned()
             .collect();
         p.cover = by_property.or(by_meta).or_else(|| by_name(names_a_cover)).map(|item| item.path.clone());
-        p.cover_guess = by_name(|name| name.to_lowercase().contains("cover")).map(|item| item.path.clone());
+        p.cover_guess = by_name(|name| name.contains("cover")).map(|item| item.path.clone());
         p
     }
 }
 
 fn names_a_cover(name: &str) -> bool {
-    let name = name.to_lowercase();
     let words = || name.split(|c: char| !c.is_alphabetic());
     words().any(|word| matches!(word, "cover" | "coverimage" | "coverimg" | "coverpage" | "coverart" | "frontcover" | "bookcover")) && !words().any(|word| matches!(word, "back" | "rear" | "inside" | "inner"))
 }
 
-fn is_page(media_type: &str) -> bool {
-    let kind = media_type.to_ascii_lowercase();
-    kind.contains("html") || matches!(kind.as_str(), "" | "text/x-oeb1-document" | "application/x-dtbook+xml" | "application/xml" | "text/xml")
+fn is_page(kind: &str) -> bool {
+    kind.contains("html") || matches!(kind, "" | "text/x-oeb1-document" | "application/x-dtbook+xml" | "application/xml" | "text/xml")
 }
 
 fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
@@ -633,9 +631,7 @@ mod tests {
         let cover = |id: &str, name: &str, first: &str| {
             let opf = format!("<package><manifest><item id='a' href='a.xhtml' media-type='application/xhtml+xml'/><item id='p' href='front.jpg' media-type='image/jpeg'/>
                 <item id='{id}' href='{name}' media-type='image/png'/></manifest><spine><itemref idref='a'/></spine></package>");
-            let page = format!("{first}<p>Text</p>");
-            let page = if first.is_empty() { page } else { first.to_string() };
-            let book = read(&epub(&[("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &opf), ("OEBPS/a.xhtml", &page), ("OEBPS/front.jpg", "first page"), (&format!("OEBPS/{name}"), "named")]));
+            let book = read(&epub(&[("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &opf), ("OEBPS/a.xhtml", first), ("OEBPS/front.jpg", "first page"), (&format!("OEBPS/{name}"), "named")]));
             String::from_utf8(book.unwrap().cover.unwrap_or_default()).unwrap()
         };
         let picture = "<img src='front.jpg'/>";
@@ -646,7 +642,8 @@ mod tests {
             assert_eq!(cover("x", name, picture), "named", "{name}");
         }
         assert_eq!(cover("cover-image", "x1.png", picture), "named");
-        assert_eq!(cover("x", "MyCoverFinal.png", ""), "named");
+        assert_eq!(cover("cover2", "back-cover.png", picture), "first page");
+        assert_eq!(cover("x", "MyCoverFinal.png", "<p>Text</p>"), "named");
     }
 
     #[test]
