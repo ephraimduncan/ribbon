@@ -326,8 +326,7 @@ pub fn export_highlights(s: &mut App, tx: &mut Tx) {
             if !h.note.is_empty() {
                 out.push_str(&format!("\nNote. {}\n", h.note));
             }
-            let page = if h.page > 0 { format!(", page {}", h.page) } else { String::new() };
-            out.push_str(&format!("\n{}{page}, {}\n", h.label, views::day(h.created)));
+            out.push_str(&format!("\n{}\n", source(h)));
         }
     }
     let options = FileDialogOptions { title: "Export highlights".into(), file_name: Some("Highlights.md".into()), ..Default::default() }.filter("Markdown", &["md"]);
@@ -342,6 +341,11 @@ pub fn export_highlights(s: &mut App, tx: &mut Tx) {
             Err(e) => s.notice = Some(format!("Could not ask where to save the highlights: {e}")),
         }
     });
+}
+
+fn source(h: &Highlight) -> String {
+    let page = if h.page > 0 { format!("page {}", h.page) } else { String::new() };
+    [h.label.clone(), page, views::full_day(h.created)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
@@ -428,5 +432,18 @@ mod tests {
             assert_eq!(app.table_sort.is_some(), stays);
         }
         let _ = std::fs::remove_dir_all(&app.home);
+    }
+
+    #[test]
+    fn the_source_of_a_highlight_has_no_empty_parts() {
+        let noon = 1_773_489_600;
+        let highlight = |label: &str, page: u32| source(&Highlight { label: label.into(), page, created: noon, ..Highlight::default() });
+        let day = views::full_day(noon);
+        assert!(day.ends_with(" March 2026"));
+        assert_eq!(highlight("Chapter 7", 62), format!("Chapter 7, page 62, {day}"));
+        assert_eq!(highlight("", 1), format!("page 1, {day}"));
+        assert_eq!(highlight("", 0), day);
+        assert!(views::day(1_000_000_000).ends_with(" September 2001"));
+        assert_eq!(views::day(crate::state::now()).split(' ').count(), 2, "a day of this year needs no year");
     }
 }

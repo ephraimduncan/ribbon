@@ -77,29 +77,37 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+fn local(seconds: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local))
+}
+
+pub fn full_day(seconds: i64) -> String {
+    local(seconds).map(|t| t.format("%-d %B %Y").to_string()).unwrap_or_default()
+}
+
+/// The day, with its year if that is not the year of today.
 pub fn day(seconds: i64) -> String {
     use crate::hash::FastMap;
+    use chrono::Datelike;
     use std::cell::RefCell;
     thread_local! {
-        static DAYS: RefCell<FastMap<i64, String>> = RefCell::new(FastMap::default());
+        static DAYS: RefCell<FastMap<(i64, i32), String>> = RefCell::new(FastMap::default());
     }
+    let this_year = local(crate::state::now()).map_or(0, |t| t.year());
     DAYS.with_borrow_mut(|cache| {
-        if let Some(s) = cache.get(&seconds) {
+        if let Some(s) = cache.get(&(seconds, this_year)) {
             return s.clone();
         }
         if cache.len() >= 4096 {
             cache.clear();
         }
-        let s = chrono::DateTime::from_timestamp(seconds, 0)
-            .map(|t| t.with_timezone(&chrono::Local).format("%-d %B").to_string())
-            .unwrap_or_default();
-        cache.insert(seconds, s.clone());
+        let s = local(seconds).map(|t| t.format(if t.year() == this_year { "%-d %B" } else { "%-d %B %Y" }).to_string()).unwrap_or_default();
+        cache.insert((seconds, this_year), s.clone());
         s
     })
 }
 
 pub fn stamp(seconds: i64, now: i64) -> String {
-    let local = |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local));
     match (local(seconds), local(now)) {
         (Some(then), Some(now)) if then.date_naive() == now.date_naive() => then.format("%H:%M").to_string(),
         (Some(then), _) => then.format("%-d %b").to_string(),
