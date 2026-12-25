@@ -1252,7 +1252,7 @@ fn read_tokens<'a>(mut all: Tokens<'a>, styles: &Styles, rename: impl Fn(&str) -
                         if r == s.as_str() { Cow::Owned(s.clone()) } else { Cow::Owned(r.to_string()) }
                     }
                 };
-                b.tag(renamed, &tag);
+                b.tag(renamed, &tag, all);
             }
         }
     }
@@ -1280,7 +1280,7 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
                     let css = if tag.body.contains("<![CDATA[") { Cow::Borrowed(tag.body) } else { html_escape::decode_html_entities(tag.body) };
                     b.styles.to_mut().parse_into(&css);
                 }
-                b.tag(tag.name.clone(), &tag);
+                b.tag(tag.name.clone(), &tag, tok);
             }
         }
     }
@@ -1381,8 +1381,9 @@ impl<'a, 's> Builder<'a, 's> {
         self.open.last().map_or(Style::default(), |el| el.computed)
     }
 
-    fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>) {
+    fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>, rest: Tokens<'a>) {
         self.at = tag.at;
+        let name_cow = if name_cow.ends_with(":math") { Cow::Borrowed("math") } else { name_cow };
         let name = name_cow.as_ref();
         if tag.close {
             return self.close(name);
@@ -1400,6 +1401,7 @@ impl<'a, 's> Builder<'a, 's> {
             "sub" => Style { lowered: Some(true), ..Style::default() },
             "small" => Style { size: Some(Size::Times(0.83)), ..Style::default() },
             "center" => Style { align: Some(Align::Center), ..Style::default() },
+            "math" if tag.attr_raw("display").is_some_and(|display| display.eq_ignore_ascii_case("block")) => Style { display: Some(Display::Block), align: Some(Align::Center), ..Style::default() },
             // Old Mobipocket files size their headings with `<font size="5">`.
             "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
             "img" | "image" => Style { wide: Some(attrs.width == Some("100%")), ..Style::default() },
@@ -1412,7 +1414,7 @@ impl<'a, 's> Builder<'a, 's> {
             style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
         }
         let in_line = style.display == Some(Display::Inline) && style.float != Some(true);
-        let block = is_block(name) && !in_line;
+        let block = if name == "math" { style.display == Some(Display::Block) } else { is_block(name) && !in_line } && self.skip == 0;
         let shown = self.hidden == 0 && style.display != Some(Display::None);
         let picture = if shown && matches!(name, "img" | "image") {
             let src = attrs.src.or(attrs.xlink_href).or(attrs.l_href).or(attrs.href).and_then(decode_attr).map(Cow::into_owned);
@@ -1422,7 +1424,7 @@ impl<'a, 's> Builder<'a, 's> {
         };
         let heading = self.kind.filter(|_| self.text.is_empty() && self.open.iter().any(|open| is_heading(&open.name)));
         let breaks = match name {
-            "head" | "svg" | "math" | "guide" | "hgroup" => !tag.empty,
+            "head" | "guide" | "hgroup" => !tag.empty,
             "hr" | "mbp:pagebreak" => true,
             _ => picture.is_some() || (block && !self.grouped),
         };
@@ -1497,7 +1499,11 @@ impl<'a, 's> Builder<'a, 's> {
                 _ => {}
             }
             match name {
-                "head" | "svg" | "math" | "guide" => self.skip += 1,
+                "math" => {
+                    self.text(&formula(tag, rest), true);
+                    self.skip += 1;
+                }
+                "head" | "svg" | "guide" => self.skip += 1,
                 "title" => self.in_title = true,
                 "blockquote" => self.quote += 1,
                 "hgroup" => self.grouped = true,
@@ -1560,7 +1566,7 @@ impl<'a, 's> Builder<'a, 's> {
         }
         match name {
             "a" => drop(self.close_link()),
-            "head" | "svg" | "math" | "guide" | "hgroup" => self.flush(),
+            "head" | "guide" | "hgroup" => self.flush(),
             "blockquote" | "ul" | "ol" | "li" if block => self.flush(),
             _ if block && !self.grouped => self.flush(),
             _ => {}
@@ -2065,6 +2071,95 @@ impl<'a, 's> Builder<'a, 's> {
     }
 }
 
+/// A formula on one line: its `alttext`, or else what stands in it, as in `x²` and `(a+b)/2`.
+fn formula<'a>(math: &Tag<'a>, rest: Tokens<'a>) -> String {
+    let alt = math.attr("alttext").unwrap_or_default();
+    // Many tools store TeX there.
+    if !alt.trim().is_empty() && !alt.contains(['\\', '{']) {
+        return alt;
+    }
+    let mut open = vec![(String::from("math"), Vec::new())];
+    let up = |open: &mut Vec<(String, Vec<String>)>| {
+        let (name, parts) = open.pop().expect("an element is open");
+        open.last_mut().expect("the formula is open").1.push(on_one_line(&name, &parts));
+    };
+    for token in rest {
+        let (raw, tag) = match token {
+            Token::Text(text) => (html_escape::decode_html_entities(text), None),
+            Token::Literal(text) => (Cow::Borrowed(text), None),
+            Token::Tag(tag) => (Cow::Borrowed(""), Some(tag)),
+        };
+        let Some(tag) = tag else {
+            let (name, parts) = open.last_mut().expect("the formula is open");
+            let text = if name == "mtext" { &raw } else { raw.trim() };
+            if !text.is_empty() {
+                parts.push(text.to_string());
+            }
+            continue;
+        };
+        let name = tag.name.rsplit(':').next().unwrap_or_default();
+        if tag.close {
+            let Some(at) = open.iter().rposition(|(open, _)| open == name).filter(|at| *at > 0) else { break };
+            while open.len() > at {
+                up(&mut open);
+            }
+        } else if name == "math" {
+            break;
+        } else {
+            open.push((name.to_string(), Vec::new()));
+            if tag.empty {
+                up(&mut open);
+            }
+        }
+    }
+    while open.len() > 1 {
+        up(&mut open);
+    }
+    // The marks for a function, a product, a list and a sum that a formula does not show.
+    let text = on_one_line("math", &open[0].1).replace("\u{2061}(", "(").replace(['\u{2061}', '\u{2064}'], " ").replace(['\u{2062}', '\u{2063}'], "");
+    if text.trim().is_empty() { alt } else { text }
+}
+
+fn on_one_line(name: &str, parts: &[String]) -> String {
+    match (name, parts) {
+        ("annotation" | "annotation-xml" | "mphantom", _) => String::new(),
+        ("mspace", _) => " ".into(),
+        ("msup" | "mover", [base, high]) => format!("{base}{}", script(high, '^')),
+        ("msub" | "munder", [base, low]) => format!("{base}{}", script(low, '_')),
+        ("msubsup" | "munderover", [base, low, high]) => format!("{base}{}{}", script(low, '_'), script(high, '^')),
+        ("mfrac", [over, under]) => format!("{}/{}", grouped(over), grouped(under)),
+        ("msqrt", _) => format!("√{}", grouped(&parts.concat())),
+        ("mroot", [inner, root]) => format!("{}√{}", script(root, '^'), grouped(inner)),
+        ("mfenced", _) => format!("({})", parts.join(",")),
+        ("mtr" | "mtable", _) => parts.join(" "),
+        _ => parts.iter().fold(String::new(), |line, part| {
+            let numbers = line.ends_with(|c: char| c.is_ascii_digit()) && part.starts_with(|c: char| c.is_ascii_digit());
+            let after_mark = line.ends_with(char::is_alphanumeric) && part.starts_with(char::is_alphanumeric) && line.rsplit(' ').next().is_some_and(|word| word.contains(['^', '_']));
+            let apart = numbers || after_mark;
+            line + if apart { " " } else { "" } + part
+        }),
+    }
+}
+
+/// A part above or below the line. A part that has no small characters follows a `^` or a `_`.
+fn script(text: &str, mark: char) -> String {
+    let (digits, plus, minus) = if mark == '^' { (SUPERSCRIPTS, '⁺', '⁻') } else { (SUBSCRIPTS, '₊', '₋') };
+    let small = |c: char| match c {
+        '0'..='9' => Some(digits[(c as u8 - b'0') as usize]),
+        '+' => Some(plus),
+        '-' | '−' => Some(minus),
+        _ => None,
+    };
+    let sign = !text.contains(|c: char| c.is_alphanumeric() || c == '∞');
+    text.chars().map(small).collect::<Option<String>>().unwrap_or_else(|| if sign { text.into() } else { format!("{mark}{}", grouped(text)) })
+}
+
+fn grouped(text: &str) -> String {
+    let one = text.chars().count() == 1 || text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let closed = text.strip_prefix('(').and_then(|text| text.strip_suffix(')')).is_some_and(|text| !text.contains(['(', ')']));
+    if one || closed { text.into() } else { format!("({text})") }
+}
+
 fn own_marker(text: &str) -> Option<usize> {
     let (word, _) = text.split_once(' ')?;
     let inner = word.strip_prefix('(').unwrap_or(word).strip_suffix(['.', ')'])?;
@@ -2512,6 +2607,28 @@ mod tests {
         assert_eq!(named.anchors, HashMap::from([("x".to_string(), 1)]));
     }
 
+    #[test]
+    fn a_formula_stays_in_its_line() {
+        let read = |math: &str| blocks(&format!("<p>So {math} holds.</p>")).blocks.iter().map(|b| b.text.clone()).collect::<Vec<_>>();
+        assert_eq!(read(r#"<math alttext="v &lt; 1" display="inline"><mi>v</mi></math>"#), ["So v < 1 holds."]);
+        assert_eq!(read(r#"<math display="block"><mi>E</mi><mo>=</mo><mn>1</mn></math>"#), ["So", "E=1", "holds."]);
+        assert_eq!(read("Press <svg><path/></svg> and"), ["So Press and holds."]);
+        for (math, line) in [
+            ("<msup><mi>c</mi><mn>2</mn></msup>", "c²"),
+            ("<msubsup><mi>x</mi><mi>i</mi><mrow><mo>−</mo><mn>1</mn></mrow></msubsup><mi>y</mi>", "x_i⁻¹ y"),
+            ("<munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><mi>i</mi>", "∑_(i=1)^n i"),
+            ("<mn>1</mn><mfrac><mn>1</mn><mn>2</mn></mfrac>", "1 1/2"),
+            ("<mfrac><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow><msqrt><mn>2</mn><mi>a</mi></msqrt></mfrac>", "(a+b)/(√(2a))"),
+            ("<mi>f</mi><mo>&#x2061;</mo><mfenced><mi>x</mi><mi>y</mi></mfenced><mtext> if </mtext><mi>sin</mi><mo>&#x2061;</mo><mi>x</mi>", "f(x,y) if sin x"),
+            ("<semantics><mi>v</mi><annotation>\\vec v</annotation></semantics>", "v"),
+        ] {
+            let line = [format!("So {line} holds.")];
+            assert_eq!(read(&format!("<math>{math}</math>")), line);
+            assert_eq!(read(&format!(r#"<math alttext="{{\alpha}}">{math}</math>"#)), line);
+            assert_eq!(read(&format!("<m:math>{}</m:math>", math.replace("</", "\0").replace('<', "<m:").replace('\0', "</m:"))), line);
+        }
+        assert_eq!(blocks("<p>A <math><mi>x</p><p>B</p>").blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["A x", "B"]);
+    }
 
     #[test]
     fn a_closed_link_or_anchor_leaves_the_text_after_it_alone() {
