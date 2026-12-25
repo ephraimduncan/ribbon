@@ -345,10 +345,12 @@ impl App {
     }
 
     pub fn open_library(&mut self, root: &Path) {
-        let from_backup = !root.join(crate::library::DB_NAME).exists() && root.join(backup::RECORDS).exists();
         match Library::open(root) {
             Ok(lib) => {
-                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(()) });
+                let read = backup::awaits_records(&lib).and_then(|waits| {
+                    lib.sync(self.time())?;
+                    if waits { backup::import(&lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(()) }
+                });
                 if let Err(e) = read {
                     self.notice = Some(e);
                 }

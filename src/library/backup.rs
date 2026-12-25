@@ -517,6 +517,22 @@ fn sql_ref(v: &Sql) -> ToSqlOutput<'_> {
     })
 }
 
+/// The setting that stays while the records of a backup are not in the library yet. An import that stops
+/// half way then runs again at the next start, and no backup goes over the records before that.
+const WAITING: &str = "records-waiting";
+
+pub fn awaits_records(lib: &Library) -> Result<bool, String> {
+    if !lib.root.join(RECORDS).exists() {
+        lib.db.conn.execute("DELETE FROM settings WHERE key = ?1", [WAITING]).map_err(fail)?;
+        return Ok(false);
+    }
+    let new: bool = lib.db.conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM books) AND NOT EXISTS (SELECT 1 FROM settings)", [], |r| r.get(0)).map_err(fail)?;
+    if new {
+        lib.db.set_setting(WAITING, "1").map_err(fail)?;
+    }
+    Ok(lib.db.setting(WAITING).is_some())
+}
+
 pub fn import(lib: &Library) -> Result<(), String> {
     let text = fs::read_to_string(lib.root.join(RECORDS)).map_err(fail)?;
     let records: ImportRecords = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
@@ -647,12 +663,15 @@ pub fn import(lib: &Library) -> Result<(), String> {
         let mut last_sql = String::new();
         for (table, list) in child_tables {
             let fields = known(table)?;
-            if all_books_replaced {
-                conn.execute(&format!("DELETE FROM {table}"), [])?;
-            } else {
-                let mut del = conn.prepare(&format!("DELETE FROM {table} WHERE book = ?1"))?;
-                for &id in ids.values() {
-                    del.execute([id])?;
+            // Only tags come from the book files. Rows of the other tables are what the user added while the records waited.
+            if table == "tags" {
+                if all_books_replaced {
+                    conn.execute("DELETE FROM tags", [])?;
+                } else {
+                    let mut del = conn.prepare("DELETE FROM tags WHERE book = ?1")?;
+                    for &id in ids.values() {
+                        del.execute([id])?;
+                    }
                 }
             }
             last_keys.clear();
@@ -714,7 +733,7 @@ pub fn import(lib: &Library) -> Result<(), String> {
                 }
             }
         }
-        Ok(())
+        conn.execute("DELETE FROM settings WHERE key = ?1", [WAITING]).map(drop)
     };
     conn.execute_batch("BEGIN").map_err(fail)?;
     match write() {
@@ -741,6 +760,9 @@ pub fn is_on(root: &Path) -> bool {
 
 fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
+    if lib.db.setting(WAITING).is_some() {
+        return Err(format!("Ribbon has not read the records in {RECORDS} yet, so it does not write over them. Correct that file, or remove it, and start Ribbon again."));
+    }
     export(lib)?;
     let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
     write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
@@ -867,6 +889,60 @@ mod tests {
         assert_eq!((marks.len(), marks[0].note.as_str(), marks[0].start), (1, "A yawl.", place));
         assert_eq!(copy.db.reading().unwrap()[0].seconds, 600);
         assert_eq!(copy.db.setting("layout").as_deref(), Some("table"));
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn an_import_that_stopped_runs_again_and_no_backup_goes_over_its_records() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-again-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let (first, second, remote) = (scratch.join("first"), scratch.join("second"), scratch.join("remote.git"));
+        let lib = Library::open(&first).unwrap();
+        fs::write(first.join("heart.fb2"), BOOK).unwrap();
+        lib.sync(10).unwrap();
+        let mark = |lib: &Library, text: &str| {
+            let book = lib.db.books().unwrap()[0].id;
+            lib.db.add_highlight(&Highlight { book, text: text.into(), created: 20, ..Highlight::default() }).unwrap();
+        };
+        mark(&lib, "Nellie");
+        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
+        run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
+        fs::write(first.join(".gitignore"), format!("{DB_NAME}*\n")).unwrap();
+        save(&lib, 40).unwrap();
+        run(&scratch, "git", &["clone", "-q", &remote.to_string_lossy(), "second"]).unwrap();
+        let open = || {
+            let mut app = crate::state::App::blank(scratch.clone());
+            app.open_library(&second);
+            app
+        };
+        let marks = |app: &crate::state::App| app.data.highlights.iter().map(|h| h.text.clone()).collect::<Vec<_>>();
+
+        drop(Library::open(&second).unwrap());
+        assert_eq!(marks(&open()), ["Nellie"], "the app stopped before the first book came in");
+
+        fs::remove_file(second.join(DB_NAME)).unwrap();
+        let cut = Library::open(&second).unwrap();
+        assert!(awaits_records(&cut).unwrap());
+        cut.sync(30).unwrap();
+        drop(cut);
+        assert_eq!(marks(&open()), ["Nellie"], "the app stopped before the records came in");
+
+        fs::remove_file(second.join(DB_NAME)).unwrap();
+        let good = fs::read(second.join(RECORDS)).unwrap();
+        fs::write(second.join(RECORDS), "<<<<<<< HEAD").unwrap();
+        let app = open();
+        assert!(app.notice.is_some() && app.data.highlights.is_empty());
+        let copy = app.lib.as_ref().unwrap();
+        assert!(save(copy, 50).is_err());
+        assert_eq!(fs::read(second.join(RECORDS)).unwrap(), b"<<<<<<< HEAD");
+        mark(copy, "yawl");
+        fs::write(second.join(RECORDS), good).unwrap();
+        let mut app = open();
+        assert_eq!((app.notice.take(), marks(&app).len()), (None, 2));
+        save(app.lib.as_ref().unwrap(), 60).unwrap();
+        mark(app.lib.as_ref().unwrap(), "later");
+        assert_eq!(marks(&open()).len(), 3, "the records come in one time only");
         let _ = fs::remove_dir_all(&scratch);
     }
 
