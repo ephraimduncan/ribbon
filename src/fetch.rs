@@ -259,8 +259,9 @@ fn apply(s: &mut App, all: bool) {
     } else {
         Ok(())
     };
-    if let Err(e) = result {
-        s.notice = Some(e);
+    s.notice = result.err().map(|e| format!("Ribbon could not save the metadata: {e}. Try again."));
+    if s.notice.is_some() {
+        return;
     }
     if !all {
         return next(s);
@@ -343,6 +344,7 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
     }
     col().key("match").min_h(0.0).px(40.0).pt(28.0).pb(24.0).gap(28.0)
         .child(found_here)
+        .children(s.notice.as_ref().map(|notice| text(notice).key("fetch-notice").font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap()))
         .child(row().h(32.0).center_y().justify_between().child(counter).child(buttons))
 }
 
@@ -795,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_to_all_keeps_the_books_that_still_search() {
+    fn apply_keeps_the_books_that_it_did_not_save() {
         let root = std::env::temp_dir().join(format!("ribbon-check-fetch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut app = App::blank(root.clone());
@@ -814,7 +816,19 @@ mod tests {
 
         send.send((one, APPLE_BOOKS, titled("New one"))).unwrap();
         assert!(poll(&mut app));
+        let disk = rusqlite::Connection::open(root.join("Books").join(crate::library::DB_NAME)).unwrap();
+        disk.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON books BEGIN SELECT RAISE(ABORT, 'disk is full'); END;").unwrap();
+        app.fetch.as_mut().unwrap().jobs.iter_mut().for_each(|job| job.take[1] = false);
+        for all in [false, true] {
+            app.fetch.as_mut().unwrap().at = 0;
+            apply(&mut app, all);
+            let jobs = &app.fetch.as_ref().unwrap().jobs;
+            assert!(jobs.len() == 3 && jobs.iter().all(|job| !job.take[1]));
+            assert!(app.notice.as_ref().is_some_and(|notice| notice.contains("disk is full")));
+        }
+        disk.execute_batch("DROP TRIGGER full;").unwrap();
         apply(&mut app, true);
+        assert_eq!(app.notice, None);
         assert!(app.data.books.iter().any(|b| b.title == "New one"));
         let fetch = app.fetch.as_ref().expect("the dialog stays open");
         assert_eq!((fetch.jobs.len(), fetch.at), (2, 0));
