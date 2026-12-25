@@ -1513,11 +1513,12 @@ impl Flow {
 
     fn missing_picture(&self, alt: &str, caption: bool, ts: &mut TextSystem) -> Laid {
         let ty = self.ty;
-        let mut words = "Ribbon cannot show this picture".to_string();
-        for (i, word) in alt.split_whitespace().enumerate() {
-            words.push_str(if i == 0 { ": " } else { " " });
-            words.push_str(word);
-        }
+        let alt = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = match alt.char_indices().nth(200) {
+            _ if alt.is_empty() => "Ribbon cannot show this picture.".to_string(),
+            Some((end, _)) => format!("Ribbon cannot show this picture: {}…", &alt[..end]),
+            None => format!("Ribbon cannot show this picture: {alt}"),
+        };
         let height = ts.layout_rich(&words, &[], ty.caption(), 1.0, Some(ty.column)).height();
         let air = if caption { ty.line } else { 2.0 * ty.line };
         Laid::bare(Shape::Missing { words }, (height / ty.line).ceil() * ty.line + air)
@@ -2266,15 +2267,16 @@ mod tests {
     #[test]
     fn a_picture_that_cannot_be_read_leaves_a_message() {
         let picture = |alt: &str| Block { kind: Kind::Image, text: alt.into(), image: Some("map.svg".into()), ..Block::default() };
-        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![picture("A map\n of the island"), picture("")] }], ..Book::default() };
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![picture("A map\n of the island"), picture(""), picture(&"é map ".repeat(900))] }], ..Book::default() };
         let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: None, tallest: 667.0 };
         let mut flow = Flow::new(ty, &book);
         for ty in [ty, Type { line: 40.0, ..ty }] {
             flow.retype(ty, &book);
             let column = flow.column(&book, 0, &mut |_| None);
             assert_eq!(column.blocks[0].shape, Shape::Missing { words: "Ribbon cannot show this picture: A map of the island".into() });
-            assert_eq!(column.blocks[1].shape, Shape::Missing { words: "Ribbon cannot show this picture".into() });
+            assert_eq!(column.blocks[1].shape, Shape::Missing { words: "Ribbon cannot show this picture.".into() });
             assert_eq!(column.blocks[0].height, 3.0 * ty.line);
+            assert!(column.blocks[2].height < ty.tallest);
         }
     }
 
