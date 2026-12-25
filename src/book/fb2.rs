@@ -384,6 +384,7 @@ mod tests {
         assert_eq!(titles(&format!("<section><title><p>One</p></title><p>Prose.</p>{a}<p>Prose.</p><section><title><p>Inner</p></title>{b}</section></section>")), ["One", "Inner"]);
         assert_eq!(titles(&format!("<section><title><p>One</p></title><epigraph>{a}</epigraph></section><section><p>Prose.</p>{b}</section>")), ["One"]);
         assert_eq!(titles(&format!("<section>{a}{b}</section>")), ["A 1785", "B 1785"]);
+        assert_eq!(titles(&format!("<section><image href=\"#a\"/><epigraph><p>Said.</p></epigraph><empty-line/>{a}</section>")), ["A 1785"]);
         assert_eq!(titles(&format!("<section><title><p>One</p></title><section>{a}</section></section>")), ["One", "A 1785"]);
     }
 

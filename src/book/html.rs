@@ -1245,10 +1245,10 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     /// A FictionBook has one tag for the title of a section, a poem and a stanza.
-    /// The title of a poem names a part of the book only if the section starts with a poem and has no title.
+    /// The title of a poem names a part of the book only if the section has no title and no prose before its first poem.
     fn title_level(&self) -> u8 {
         match self.open.as_slice() {
-            [.., around, poem] if poem.name == "poem" && matches!(around.name.as_ref(), "section" | "body") && self.out.blocks.get(around.blocks).is_none_or(|first| first.unindented) => 2,
+            [.., around, poem] if poem.name == "poem" && matches!(around.name.as_ref(), "section" | "body") && self.out.blocks[around.blocks..].iter().find(|block| !matches!(block.kind, Kind::Image | Kind::Break | Kind::Quote)).is_none_or(|first| first.unindented) => 2,
             [.., verse] if matches!(verse.name.as_ref(), "poem" | "stanza") => 3,
             _ => 2,
         }
