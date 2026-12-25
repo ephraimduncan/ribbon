@@ -468,7 +468,7 @@ impl Book {
                 {
                     let title = match label_of(&b.text) {
                         ("", name) => name.replace('\n', " "),
-                        (label, name) => format!("{label}: {}", name.replace('\n', " ")),
+                        (label, name) => format!("{}: {}", label.trim_matches(|c: char| !c.is_alphanumeric()), name.replace('\n', " ")),
                     };
                     toc.push(TocEntry { title, chapter, block, depth: 0 });
                 }
@@ -623,8 +623,8 @@ mod tests {
         };
         let entries = |list: &[(&str, usize)]| list.iter().map(|(title, depth)| (title.to_string(), *depth)).collect::<Vec<_>>();
         assert_eq!(
-            contents(&[(2, "Preface"), (1, "Part One\nThe Sea"), (2, "Departure"), (3, "Aside"), (2, "Arrival"), (1, "TWO\nThe Land"), (2, "Prologue\nHome")]),
-            entries(&[("Preface", 0), ("Part One: The Sea", 0), ("Departure", 1), ("Arrival", 1), ("TWO: The Land", 0), ("Prologue: Home", 1)])
+            contents(&[(2, "Preface"), (1, "Part One.\nThe Sea"), (2, "Departure"), (3, "Aside"), (2, "Arrival"), (1, "— TWO —\nThe Land"), (2, "PROLOGUE:\nHome")]),
+            entries(&[("Preface", 0), ("Part One: The Sea", 0), ("Departure", 1), ("Arrival", 1), ("TWO: The Land", 0), ("PROLOGUE: Home", 1)])
         );
         assert_eq!(contents(&[(1, "The Book"), (2, "One"), (2, "Two")]), entries(&[("The Book", 0), ("One", 0), ("Two", 0)]));
         assert_eq!(contents(&[(2, "One"), (2, "Two")]), entries(&[("One", 0), ("Two", 0)]));
