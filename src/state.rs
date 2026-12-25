@@ -575,10 +575,10 @@ impl App {
         let mut series: Vec<(String, usize)> = by_series.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
         series.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let columns: Vec<(i64, String)> = self.data.columns.iter().map(|c| (c.id, column_name(&c.name))).collect();
-        let cx = Context { columns: &columns, now: self.time() };
+        let cx = Context { now: self.time() };
         let mut by_search = FastMap::with_capacity_and_hasher(self.data.searches.len(), Default::default());
         for saved in &self.data.searches {
-            let q = Query::parse(&saved.query);
+            let q = Query::parse(&saved.query, &columns);
             let count = self.data.books.iter().filter(|b| q.matches(b, &cx)).count();
             by_search.insert(saved.id, count);
         }
@@ -673,12 +673,12 @@ impl App {
                 return (cache.indices.clone(), cache.rev, cache.hero);
             }
         }
-        let cx = Context { columns: &self.index.columns, now: self.time() };
+        let cx = Context { now: self.time() };
         let saved = match &self.nav {
-            Nav::Search(id) => self.data.searches.iter().find(|s| s.id == *id).map(|s| Query::parse(&s.query)),
+            Nav::Search(id) => self.data.searches.iter().find(|s| s.id == *id).map(|s| Query::parse(&s.query, &self.index.columns)),
             _ => None,
         };
-        let query = Query::parse(&self.search.text);
+        let query = Query::parse(&self.search.text, &self.index.columns);
         let shelf_filter = self.shelf.as_deref();
         let mut indices: Vec<usize> = self
             .data

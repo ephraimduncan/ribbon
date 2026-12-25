@@ -37,30 +37,30 @@ enum Field {
     Rating(Option<(Cmp, f64)>),
     Status(Option<StatusAsk>),
     Added(Option<i64>),
-    Custom(String),
+    Custom,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Term {
     field: Field,
+    /// The custom columns with the name of the field. A column can have the name of a built-in field.
+    columns: Vec<i64>,
     value: String,
     exact: bool,
     negate: bool,
 }
 
-pub struct Context<'a> {
-    pub columns: &'a [(i64, String)],
+pub struct Context {
     pub now: i64,
 }
 
 impl Query {
-    pub fn parse(input: &str) -> Query {
-        if input.trim().is_empty() {
-            return Query { any: Vec::new() };
-        }
+    /// `columns` holds the id of each custom column with its name from `column_name`.
+    pub fn parse(input: &str, columns: &[(i64, String)]) -> Query {
         let mut any = vec![Vec::new()];
         let mut negate = false;
-        for word in words(input) {
+        let words = words(input);
+        for (at, word) in words.iter().enumerate() {
             if word.eq_ignore_ascii_case("or") {
                 any.push(Vec::new());
                 negate = false;
@@ -69,39 +69,19 @@ impl Query {
             if word.eq_ignore_ascii_case("and") {
                 continue;
             }
-            if word.eq_ignore_ascii_case("not") {
+            // Before a plain word, "not" is a word too, as in the title "Why I Am Not a Christian".
+            if word.eq_ignore_ascii_case("not")
+                && let Some(next) = words[at + 1..].iter().find(|w| !w.eq_ignore_ascii_case("not"))
+                && (next.starts_with('-') || Term::parse(next, columns).field != Field::Any)
+            {
                 negate = !negate;
                 continue;
             }
             let (minus, word) = word.strip_prefix('-').filter(|w| !w.is_empty()).map_or((false, word.as_str()), |w| (true, w));
-            let (field_name, value) = match word.split_once(':') {
-                Some((field, value)) if !field.is_empty() && !field.contains('"') => (Some(fold(field)), value),
-                _ => (None, word),
-            };
-            let (exact, value) = value.strip_prefix('=').map_or((false, value), |v| (true, v));
-            let value = fold(value.trim_matches('"'));
-            let field = match field_name.as_deref() {
-                None => Field::Any,
-                Some("title") => Field::Title,
-                Some("author" | "authors") => Field::Author,
-                Some("series") => Field::Series,
-                Some("tag" | "tags") => Field::Tag,
-                Some("format") => Field::Format,
-                Some("shelf") => Field::Shelf,
-                Some("translator") => Field::Translator,
-                Some("rating") => Field::Rating(parse_cmp(&value)),
-                Some("is" | "status") => Field::Status(match value.as_str() {
-                    "unread" => Some(StatusAsk::Unread),
-                    "reading" => Some(StatusAsk::Reading),
-                    "want" => Some(StatusAsk::Want),
-                    "finished" | "read" => Some(StatusAsk::Finished),
-                    _ => None,
-                }),
-                Some("added") => Field::Added(since(&value)),
-                Some(_) => Field::Custom(field_name.unwrap()),
-            };
+            let mut term = Term::parse(word, columns);
+            term.negate = negate ^ minus;
             if let Some(terms) = any.last_mut() {
-                terms.push(Term { field, value, exact, negate: negate ^ minus });
+                terms.push(term);
             }
             negate = false;
         }
@@ -124,17 +104,51 @@ impl Query {
 }
 
 impl Term {
+    fn parse(word: &str, columns: &[(i64, String)]) -> Term {
+        let (name, rest) = word.split_once(':').filter(|(name, _)| !name.contains('"')).unwrap_or(("", word));
+        let name = fold(name);
+        let columns: Vec<i64> = columns.iter().filter(|(_, column)| *column == name).map(|(id, _)| *id).collect();
+        let (exact, value) = asked(rest);
+        let field = match name.as_str() {
+            "title" => Field::Title,
+            "author" | "authors" => Field::Author,
+            "series" => Field::Series,
+            "tag" | "tags" => Field::Tag,
+            "format" => Field::Format,
+            "shelf" => Field::Shelf,
+            "translator" => Field::Translator,
+            "rating" if !value.is_empty() => Field::Rating(parse_cmp(&value)),
+            "is" | "status" if !value.is_empty() => Field::Status(match value.as_str() {
+                "unread" => Some(StatusAsk::Unread),
+                "reading" => Some(StatusAsk::Reading),
+                "want" => Some(StatusAsk::Want),
+                "finished" | "read" => Some(StatusAsk::Finished),
+                _ => None,
+            }),
+            "added" if !value.is_empty() => Field::Added(since(&value)),
+            _ if !columns.is_empty() => Field::Custom,
+            _ => {
+                let (exact, value) = asked(word);
+                return Term { field: Field::Any, columns, value, exact, negate: false };
+            }
+        };
+        Term { field, columns, value, exact, negate: false }
+    }
+
     fn cost(&self) -> u8 {
         match self.field {
             Field::Rating(_) | Field::Status(_) | Field::Added(_) => 0,
             Field::Format | Field::Shelf => 1,
             Field::Title | Field::Author | Field::Series | Field::Translator => 2,
-            Field::Tag | Field::Custom(_) => 3,
+            Field::Tag | Field::Custom => 3,
             Field::Any => 4,
         }
     }
 
     fn matches(&self, book: &BookRow, cx: &Context) -> bool {
+        if self.columns.iter().any(|id| book.custom.get(id).is_some_and(|v| self.text(v))) {
+            return true;
+        }
         match &self.field {
             Field::Any => {
                 self.text(&book.title)
@@ -168,7 +182,7 @@ impl Term {
                 None => false,
             },
             Field::Added(span) => span.is_some_and(|span| cx.now.saturating_sub(book.added) <= span),
-            Field::Custom(name) => cx.columns.iter().find(|(_, column)| column == name).is_some_and(|(id, _)| book.custom.get(id).is_some_and(|v| self.text(v))),
+            Field::Custom => false,
         }
     }
 
@@ -235,6 +249,12 @@ pub(crate) fn has_special_ascii_lower(hay: &[u8], has_i: bool, has_k: bool) -> b
         }
     }
     false
+}
+
+/// Reads `=` and the quotation marks of a value.
+fn asked(value: &str) -> (bool, String) {
+    let (exact, value) = value.strip_prefix('=').map_or((false, value), |v| (true, v));
+    (exact, fold(value.trim_matches('"')))
 }
 
 fn words(input: &str) -> Vec<String> {
@@ -314,8 +334,8 @@ mod tests {
     }
 
     fn finds(book: &BookRow, query: &str) -> bool {
-        let columns = [(7, "source".to_string())];
-        Query::parse(query).matches(book, &Context { columns: &columns, now: 1_000_000 + 10 * DAY })
+        let columns = [(6, "source"), (7, "source"), (8, "format")].map(|(id, name)| (id, name.to_string()));
+        Query::parse(query, &columns).matches(book, &Context { now: 1_000_000 + 10 * DAY })
     }
 
     #[test]
@@ -347,6 +367,26 @@ mod tests {
         assert!(hit("not or tag:sea"));
         assert!(hit("author:tolstoy or author:melville"));
         assert!(!hit("author:tolstoy or tag:poetry"));
+    }
+
+    #[test]
+    fn a_title_finds_its_book_as_it_is_written() {
+        for title in ["Why I Am Not a Christian", "Not Without Laughter", "Sapiens: A Brief History", "Status: Unknown", "Gulliver’s Travels"] {
+            let book = BookRow { title: title.into(), ..BookRow::default() };
+            assert!(finds(&book, title), "{title}");
+            assert!(finds(&book, &title.to_lowercase().replace('’', "'")), "{title}");
+            assert!(!finds(&book, &format!("{title} Tolstoy")), "{title}");
+        }
+        assert!(finds(&BookRow { title: "To Be or Not to Be".into(), ..BookRow::default() }, "to be or not to be"));
+        assert!(!hit("sapiens:sea"));
+    }
+
+    #[test]
+    fn columns_with_the_same_name_are_all_searched() {
+        let book = BookRow { custom: [(7, "Gutenberg".to_string()), (8, "Hardcover".to_string())].into(), ..book() };
+        assert!(finds(&book, "source:gutenberg") && finds(&book, "format:hardcover") && finds(&book, "format:epub"));
+        assert!(!finds(&book, "-source:gutenberg") && !finds(&book, "format:mobi"));
+        assert_eq!(column_name("Übersetzt von"), "ubersetzt-von");
     }
 
     #[test]
