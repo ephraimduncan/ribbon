@@ -508,7 +508,7 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
     let rating = if book.rating == 0 { row().w(84.0).child(muted("", 13.0, p, false)) } else { row().w(84.0).center_y().child(ui::stars(book.rating, p.ink)) };
     let time_str = s.index.pace.time_to_read(book).unwrap_or_default();
     let mut line = row().key(format!("row-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .child(row().key("check").role("checkbox").checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
+        .child(row().key("check").role("checkbox").label(book.title.clone()).checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
         .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
         .child(narrows(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink())))
         .child(narrows(row().w(170.0).pr(12.0).child(muted(&series, 13.0, p, true).shrink())))
