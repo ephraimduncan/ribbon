@@ -226,8 +226,9 @@ impl Scan<'_> {
                     "2" => &["second", "2nd", "2", "ii"],
                     _ => &["third", "3rd", "3", "iii"],
                 };
+                let figure = self.0.starts_with(|c: char| c.is_ascii_digit());
                 self.eat(written).then_some(())?;
-                self.spaces();
+                (self.spaces() || figure).then_some(())?;
                 name
             }
             _ => book.name,
@@ -399,6 +400,8 @@ mod tests {
         assert_eq!(found("2 Samuel 3:20, 21"), "2 Samuel 3:20–21");
         assert_eq!(found("Second Samuel 3:20"), "2 Samuel 3:20");
         assert_eq!(found("1 John 4:8"), "1 John 4:8");
+        assert_eq!(found("I John 4:8"), "1 John 4:8");
+        assert_eq!(found("Isa. 5:20"), "Isaiah 5:20");
         assert_eq!(found("2 Tim 4:10"), "2 Timothy 4:10");
         assert_eq!(found("Rev. 21:14"), "Revelation 21:14");
         assert_eq!(found("Song of Solomon 2:1"), "Song of Solomon 2:1");
