@@ -105,11 +105,16 @@ pub fn search(folder: &Path, words: &str, book: Option<i64>) {
 
 /// Opens the library in RIBBON_LIBRARY on the page that searches the text. The search starts when setup gives the app its waker.
 /// The index goes in the cache folder of HOME, so run the scene with HOME set to a scratch folder.
+/// A copy of a library must not have its backup: the daily backup would push the copy over the real one.
 pub fn text(s: &mut App) {
     let waker = s.waker.take();
     *s = App::blank(std::env::temp_dir());
     s.waker = waker;
     let Some(root) = std::env::var_os("RIBBON_LIBRARY") else { return };
+    if crate::library::backup::is_on(Path::new(&root)) {
+        eprintln!("{} has a backup. Remove .git from a copy of the library, then run the scene again.", root.display());
+        return;
+    }
     s.open_library(Path::new(&root));
     s.go(Nav::Text);
 }
