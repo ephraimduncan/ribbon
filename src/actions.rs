@@ -245,13 +245,15 @@ pub fn save_edit(s: &mut App) {
     let Some(lib) = &s.lib else { return };
     let one = form.ids.len() == 1;
     let typed = |edit: &TextEdit, old: &str| if one || !edit.text.trim().is_empty() { edit.text.trim().to_string() } else { old.to_string() };
+    let number = form.number.text.trim();
+    let wrong_number = !number.is_empty() && series_index(number).is_none();
     let save = |row: &BookRow| -> rusqlite::Result<()> {
         let tags = typed(&form.tags, &row.tags.join(", "));
         let meta = Meta {
             title: Some(typed(&form.title, &row.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| row.title.clone()),
             author: typed(&form.author, &row.author),
             series: typed(&form.series, &row.series),
-            series_index: typed(&form.number, &row.series_index.to_string()).parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
+            series_index: if one && number.is_empty() { 0.0 } else { series_index(number).unwrap_or(row.series_index) },
             description: row.description.clone(),
             published: row.published.clone(),
             translator: row.translator.clone(),
@@ -274,7 +276,14 @@ pub fn save_edit(s: &mut App) {
     };
     let books = rows(s, &form.ids);
     let result = lib.db.transaction(|_| books.iter().try_for_each(save)).map_err(|e| e.to_string());
+    if wrong_number {
+        s.notice = Some(format!("“{number}” is not a number, so the number in the series did not change. Type a number such as 2 or 2.5."));
+    }
     report(s, result);
+}
+
+fn series_index(typed: &str) -> Option<f64> {
+    typed.parse().ok().filter(|n: &f64| n.is_finite())
 }
 
 /// Splits the text of the Tags field at its commas, but keeps each tag of the book that has a comma in it.
@@ -375,6 +384,16 @@ mod tests {
         change(&mut app, &ids, |form| form.author = TextEdit::new("Gibbon"));
         assert_eq!((tags(&app, 0).as_str(), tags(&app, 1).as_str()), ("History, Ancient|sea", "Rome"));
         assert_eq!((number(&app, 0), number(&app, 1)), (2.0, 3.0));
+
+        for wrong in ["#3", "2,5", "inf"] {
+            change(&mut app, &ids, |form| form.number = TextEdit::new(wrong));
+            assert_eq!((number(&app, 0), number(&app, 1)), (2.0, 3.0));
+            assert!(app.notice.take().is_some_and(|n| n.contains(wrong)));
+        }
+        change(&mut app, &ids[..1], |form| form.number = TextEdit::new(" 2.5 "));
+        assert_eq!((number(&app, 0), app.notice.as_ref()), (2.5, None));
+        change(&mut app, &ids[..1], |form| form.number = TextEdit::new(""));
+        assert_eq!(number(&app, 0), 0.0);
         let _ = std::fs::remove_dir_all(&app.home);
     }
 
