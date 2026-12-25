@@ -773,16 +773,23 @@ impl Reader {
             lib.db.transaction(|db| {
                 db.save_place(self.row.id, self.place, progress, &reading, now)?;
                 self.log(db, progress, now)
-            })
+            })?;
         } else {
-            self.moved.set((now, progress));
-            lib.db.save_place(self.row.id, self.place, progress, &reading, now)
+            lib.db.save_place(self.row.id, self.place, progress, &reading, now)?;
         }
+        self.moved.set((now, progress));
+        Ok(())
     }
 
     /// Logs the reading time, and also saves the place from time to time, in case the app stops without a quit.
     pub fn keep_moving(&self, lib: &Library, now: i64) -> rusqlite::Result<()> {
-        if now - self.saved.get() >= SAVE_EVERY { self.save(lib, now) } else { self.log(&lib.db, self.through(), now) }
+        if now - self.saved.get() >= SAVE_EVERY {
+            return self.save(lib, now);
+        }
+        let progress = self.through();
+        self.log(&lib.db, progress, now)?;
+        self.moved.set((now, progress));
+        Ok(())
     }
 
     fn log(&self, db: &db::Db, progress: f64, now: i64) -> rusqlite::Result<()> {
@@ -794,7 +801,6 @@ impl Reader {
             let words = ((progress - from).max(0.0) * self.words as f64).min(seconds as f64 * FASTEST_WORDS_A_SECOND) as i64;
             db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words })?;
         }
-        self.moved.set((now, progress));
         Ok(())
     }
 
