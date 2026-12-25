@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Block, Book, Chapter, Kind, Meta, TocEntry};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry, place_of};
 use crate::hash::FastMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -20,7 +20,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let package = Package::parse(&opf, &opf_path);
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
-    let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
+    let mut placed: FastMap<String, (usize, Option<usize>, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
     let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
     let base_styles = html::Styles::parse(&css);
@@ -61,16 +61,17 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut notes = false;
     for (path, mut parsed) in read {
         parsed.settle(&usual);
-        if parsed.blocks.is_empty() {
-            continue;
-        }
+        let empty = parsed.blocks.is_empty();
         let note = is_note(&parsed.blocks);
         let (chapter, first) = match book.chapters.last() {
-            Some(last) if note && notes => (book.chapters.len() - 1, last.blocks.len()),
+            Some(last) if empty || (note && notes) => (book.chapters.len() - 1, last.blocks.len()),
             _ => (book.chapters.len(), 0),
         };
         parsed.anchors.values_mut().for_each(|block| *block += first);
-        placed.insert(path.clone(), (chapter, first, parsed.anchors));
+        placed.insert(path.clone(), (chapter, (!empty).then_some(first), parsed.anchors));
+        if empty {
+            continue;
+        }
         notes = note;
         files.push((path, chapter, first..first + parsed.blocks.len()));
         if first == 0 {
@@ -80,11 +81,11 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             book.chapters[chapter].blocks.append(&mut parsed.blocks);
         }
     }
-    let count = book.chapters.len();
+    let lengths: Vec<usize> = book.chapters.iter().map(|chapter| chapter.blocks.len()).collect();
     let find = |href: &str| {
         let (path, fragment) = href.split_once('#').unwrap_or((href, ""));
         let (chapter, first, anchors) = placed.get(path)?;
-        (*chapter < count).then(|| (*chapter, anchors.get(fragment).copied().unwrap_or(*first)))
+        place_of(&lengths, *chapter, anchors.get(fragment).copied().or(*first)?)
     };
     for (file, chapter, blocks) in files {
         for block in &mut book.chapters[chapter].blocks[blocks] {
@@ -478,6 +479,25 @@ mod tests {
         assert_eq!(book.meta.series_index, 0.0);
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
         assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
+    }
+
+    #[test]
+    fn an_id_after_the_last_text_of_a_file_leads_to_the_next_file() {
+        let opf = r#"<package><manifest>
+            <item id="c0" href="c0.xhtml"/><item id="c1" href="c1.xhtml"/><item id="c2" href="c2.xhtml"/><item id="c3" href="c3.xhtml"/>
+            </manifest><spine><itemref idref="c0"/><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>"#;
+        let links = ["c0.xhtml#blank", "c1.xhtml#in", "c1.xhtml#next", "c1.xhtml#none", "c2.xhtml#blank", "c2.xhtml", "c3.xhtml#end"].map(|href| format!("<a href='{href}'>{href}</a>")).concat();
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/c0.xhtml", "<p><a id='blank'></a></p>"),
+            ("OEBPS/c1.xhtml", &format!("<p>One</p><p id='in'>{links}</p><p><a id='next'></a></p>")),
+            ("OEBPS/c2.xhtml", "<p id='blank'></p>"),
+            ("OEBPS/c3.xhtml", "<h2>Two</h2><p>Last</p><p id='end'></p>"),
+        ]))
+        .unwrap();
+        let to: Vec<_> = book.chapters[0].blocks[1].links.iter().map(|link| link.to).collect();
+        assert_eq!(to, [Some((0, 0)), Some((0, 1)), Some((1, 0)), Some((0, 0)), Some((1, 0)), None, Some((1, 1))]);
     }
 
     #[test]

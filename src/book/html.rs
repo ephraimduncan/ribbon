@@ -1023,6 +1023,7 @@ fn font_size(value: &str) -> Option<Size> {
 pub struct Parsed {
     pub blocks: Vec<Block>,
     raw: Vec<Raw>,
+    /// The block that each id stands before, which is one past the last block for an id after the text.
     pub anchors: HashMap<String, usize>,
     pub starts: Vec<usize>,
     pub title: Option<String>,
@@ -1170,8 +1171,7 @@ fn read_tokens<'a>(mut all: Tokens<'a>, styles: &Styles, rename: impl Fn(&str) -
             }
         }
     }
-    b.flush();
-    b.out
+    b.finish()
 }
 
 pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
@@ -1197,8 +1197,7 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
             }
         }
     }
-    b.flush();
-    b.out
+    b.finish()
 }
 
 pub fn blocks(src: &str) -> Parsed {
@@ -1912,10 +1911,20 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    fn place(&mut self, at: usize, block: Block, raw: Raw) {
+    fn land(&mut self) {
         for id in self.waiting.drain(..) {
             self.out.anchors.entry(id).or_insert(self.out.blocks.len());
         }
+    }
+
+    fn finish(mut self) -> Parsed {
+        self.flush();
+        self.land();
+        self.out
+    }
+
+    fn place(&mut self, at: usize, block: Block, raw: Raw) {
+        self.land();
         self.out.starts.push(at);
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });

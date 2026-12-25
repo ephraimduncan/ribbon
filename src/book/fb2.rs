@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta};
+use super::{Book, Chapter, ImageStore, Meta, place_of};
 use crate::hash::FastMap;
 use base64::Engine;
 use std::borrow::Cow;
@@ -46,8 +46,9 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         ids.extend(parsed.anchors.into_iter().map(|(id, block)| (id, (book.chapters.len(), block))));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
     }
+    let lengths: Vec<usize> = book.chapters.iter().map(|chapter| chapter.blocks.len()).collect();
     for link in book.chapters.iter_mut().flat_map(|c| &mut c.blocks).flat_map(|b| &mut b.links) {
-        link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).copied();
+        link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).and_then(|&(chapter, block)| place_of(&lengths, chapter, block));
     }
     Ok(book)
 }
@@ -290,6 +291,13 @@ mod tests {
         assert_eq!(book.meta.description, "About War and Peace here.");
         let line = &book.chapters[0].blocks[0];
         assert_eq!((line.text.as_str(), line.marks[0].range.clone()), ("He read War and Peace twice.", 12..15));
+    }
+
+    #[test]
+    fn an_id_after_the_last_text_of_a_section_leads_to_the_next_section() {
+        let source = r##"<FictionBook><body><section><p><a l:href="#next">On</a> <a l:href="#end">Last</a></p><p id="next"/></section><section><p>One</p><p>Two</p><p id="end"/></section></body></FictionBook>"##;
+        let to: Vec<_> = read(source.as_bytes()).unwrap().chapters[0].blocks[0].links.iter().map(|link| link.to).collect();
+        assert_eq!(to, [Some((1, 0)), Some((1, 1))]);
     }
 
     #[test]
