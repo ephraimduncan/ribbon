@@ -192,7 +192,7 @@ struct Quote {
 
 const QUOTES: [Quote; 7] = [
     Quote { book: "Moby-Dick", text: "Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries.", note: "Everyone ends up at the water. Compare the pulpit in chapter 8.", label: "Chapter 1, Loomings", page: 23, days_ago: 2 },
-    Quote { book: "Moby-Dick", text: "Yes, as every one knows, meditation and water are wedded for ever.", note: "", label: "Chapter 1, Loomings", page: 24, days_ago: 2 },
+    Quote { book: "Moby-Dick", text: "Yes, as everyone knows, meditation and water are wedded forever.", note: "", label: "Chapter 1, Loomings", page: 24, days_ago: 2 },
     Quote { book: "Moby-Dick", text: "It is not down in any map; true places never are.", note: "", label: "Chapter 12, Biographical", page: 86, days_ago: 12 },
     Quote { book: "Middlemarch", text: "If we had a keen vision and feeling of all ordinary human life, it would be like hearing the grass grow and the squirrel’s heart beat, and we should die of that roar which lies on the other side of silence.", note: "", label: "Chapter 20", page: 181, days_ago: 18 },
     Quote { book: "Middlemarch", text: "It is a narrow mind which cannot look at a subject from various points of view.", note: "", label: "Chapter 7", page: 62, days_ago: 23 },
@@ -278,6 +278,12 @@ fn read(s: &mut App, layout: Layout) -> Option<&mut Reader> {
     let book = moby(&row.title, &row.author);
     let chapter = book.toc.iter().position(|t| t.title.ends_with("Loomings"))?;
     let mut reader = Reader::new(s.lib.as_ref()?, row, book, Place { chapter, block: 0, offset: 0 }, None);
+    for mark in &mut reader.highlights {
+        if let Some((start, end)) = find(&reader.book, &mark.text) {
+            (mark.start, mark.end) = (start, end);
+        }
+    }
+    reader.highlights.sort_by_key(|h| (h.start, h.end));
     reader.look.layout = layout;
     reader.retype();
     s.screen = Screen::Reader;
@@ -285,9 +291,8 @@ fn read(s: &mut App, layout: Layout) -> Option<&mut Reader> {
     s.reader.as_mut()
 }
 
-fn find(r: &Reader, phrase: &str) -> Option<(Place, Place)> {
-    let chapter = r.place.chapter;
-    r.book.chapters[chapter].blocks.iter().enumerate().find_map(|(block, b)| {
+fn find(book: &Book, phrase: &str) -> Option<(Place, Place)> {
+    book.chapters.iter().enumerate().flat_map(|(chapter, c)| c.blocks.iter().enumerate().map(move |(block, b)| (chapter, block, b))).find_map(|(chapter, block, b)| {
         let offset = b.text.find(phrase)?;
         Some((Place { chapter, block, offset }, Place { chapter, block, offset: offset + phrase.len() }))
     })
@@ -330,13 +335,11 @@ pub fn reader_scroll(s: &mut App) {
     r.panel = Some(Panel::Contents);
     r.bar = Bar::Shown;
     r.retype();
-    if let Some((start, end)) = find(r, "Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries.") {
-        r.highlights.push(Highlight { id: -1, start, end, note: "Everyone ends up at the water. Compare the pulpit in chapter 8.".into(), created: NOW - 2 * DAY, ..Highlight::default() });
-        r.highlights.sort_by_key(|h| (h.start, h.end));
+    if let Some(start) = r.highlights.first().map(|h| h.start) {
         r.go(Place { block: start.block - 1, offset: 0, ..start });
     }
     let chosen = "They must get just as nigh the water as they possibly can without falling in.";
-    if let Some((start, end)) = find(r, chosen) {
+    if let Some((start, end)) = find(&r.book, chosen) {
         r.picked = Some(Picked { start, end, text: chosen.into() });
     }
 }
