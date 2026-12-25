@@ -1,5 +1,9 @@
 # Ribbon manual
 
+## Add books
+
+**Add books** in the toolbar copies books to the library. Cmd-O does the same. On macOS, the **File** menu has the item **Add Books…**. You can also drop files on the window.
+
 ## Search
 
 The search field accepts words and `field:value` terms.
@@ -40,6 +44,8 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 
 ## Keys in the reader
 
+On Windows and Linux, press Ctrl in the place of Cmd.
+
 | Key | Action |
 | --- | --- |
 | Down, Up | Scroll one line down or up, or turn one page in paged layouts. Manual scrolling pauses auto-scroll. |
@@ -61,7 +67,7 @@ To stop the zen mode, press Escape or press **Zen** again. Then the window goes 
 
 ## Series
 
-At the end of a book, the scroll layout shows the next book of the series. A press on that book opens it. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
+The page of a series shows the books in the sequence of their numbers. The menu above the covers has other sequences. At the end of a book, the scroll layout shows the next book of the series. A press on that book opens it. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
 
 ## Zoom
 

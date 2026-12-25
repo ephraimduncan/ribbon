@@ -287,19 +287,22 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
     }
     if i + 1 == header {
         let sort = row().key("sort").h(20.0).gap(6.0).center_y()
-            .child(text(sort_name(s.grid_sort)).font(face(13.0, 500.0, 20.0)).color(p.ink))
+            .child(text(sort_name(s.sort())).font(face(13.0, 500.0, 20.0)).color(p.ink))
             .child(ui::chevron(p.ink))
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                let names = [("opened", "Recently opened"), ("added", "Recently added"), ("title", "Title"), ("author", "Author")];
-                let chosen = names.iter().find(|n| n.1 == sort_name(s.grid_sort)).map_or("opened", |n| n.0);
-                tx.popup_menu(PopupMenu::picker(names, chosen), "sort", |s: &mut App, picked, _| {
-                    s.grid_sort = match picked.as_deref() {
+                let in_series = matches!(s.nav, Nav::Series(_));
+                let names = in_series.then_some(("series", "Series order")).into_iter().chain([("opened", "Recently opened"), ("added", "Recently added"), ("title", "Title"), ("author", "Author")]);
+                let chosen = names.clone().find(|n| n.1 == sort_name(s.sort())).map_or("opened", |n| n.0);
+                tx.popup_menu(PopupMenu::picker(names, chosen), "sort", move |s: &mut App, picked, _| {
+                    let sort = match picked.as_deref() {
+                        Some("series") => Sort { by: SortBy::Series, down: false },
                         Some("added") => Sort { by: SortBy::Added, down: true },
                         Some("title") => Sort { by: SortBy::Title, down: false },
                         Some("author") => Sort { by: SortBy::Author, down: false },
                         Some(_) => Sort { by: SortBy::Opened, down: true },
-                        None => s.grid_sort,
+                        None => return,
                     };
+                    if in_series { s.series_sort = sort } else { s.grid_sort = sort }
                 });
             });
         return row().w_full().pb(20.0).items_start().child(sort);
@@ -332,6 +335,7 @@ fn sort_name(sort: Sort) -> &'static str {
         SortBy::Added => "Recently added",
         SortBy::Title => "Title",
         SortBy::Author => "Author",
+        SortBy::Series => "Series order",
         _ => "Recently opened",
     }
 }
