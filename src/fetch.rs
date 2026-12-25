@@ -65,6 +65,8 @@ pub struct Job {
 pub struct Fetch {
     pub jobs: Vec<Job>,
     pub at: usize,
+    /// The library did not save the last choice, and `App.notice` says why.
+    failed: bool,
     answers: Receiver<Answer>,
 }
 
@@ -158,7 +160,7 @@ impl Job {
 impl Fetch {
     pub fn start(books: Vec<BookRow>, waker: Option<Waker>, demo: bool) -> Fetch {
         let answers = search_all(if demo { &[] } else { &books }, waker, SOURCES);
-        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, answers }
+        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, failed: false, answers }
     }
 }
 
@@ -252,21 +254,24 @@ fn next(s: &mut App) {
 }
 
 fn apply(s: &mut App, all: bool) {
-    let Some(fetch) = &s.fetch else { return };
+    let Some(fetch) = &mut s.fetch else { return };
     let chosen: Vec<&Job> = if all { fetch.jobs.iter().collect() } else { fetch.jobs.get(fetch.at).into_iter().collect() };
     let result = if let Some(lib) = &s.lib {
         lib.db.transaction(|db| chosen.into_iter().try_for_each(|job| write(db, job))).map_err(|e| e.to_string())
     } else {
         Ok(())
     };
-    s.notice = result.err().map(|e| format!("Ribbon could not save the metadata: {e}. Try again."));
-    if s.notice.is_some() {
+    let failed_before = std::mem::replace(&mut fetch.failed, result.is_err());
+    if let Err(e) = result {
+        s.notice = Some(format!("Ribbon could not save the metadata: {e}. Try again."));
         return;
+    }
+    if failed_before {
+        s.notice = None;
     }
     if !all {
         return next(s);
     }
-    let Some(fetch) = &mut s.fetch else { return };
     let (searching, done) = std::mem::take(&mut fetch.jobs).into_iter().partition::<Vec<_>, _>(Job::searching);
     (fetch.jobs, fetch.at) = (searching, 0);
     if fetch.jobs.is_empty() {
@@ -344,7 +349,7 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
     }
     col().key("match").min_h(0.0).px(40.0).pt(28.0).pb(24.0).gap(28.0)
         .child(found_here)
-        .children(s.notice.as_ref().map(|notice| text(notice).key("fetch-notice").font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap()))
+        .children(s.notice.as_ref().filter(|_| fetch.failed).map(|notice| text(notice).key("fetch-notice").font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap()))
         .child(row().h(32.0).center_y().justify_between().child(counter).child(buttons))
 }
 
@@ -812,7 +817,7 @@ mod tests {
         app.lib = Some(lib);
         app.refresh();
         let (send, answers) = channel();
-        app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 1, answers });
+        app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 1, failed: false, answers });
         let titled = |title: &str| Ok((vec![Match { title: title.into(), ..Match::default() }], vec![None]));
 
         send.send((one, APPLE_BOOKS, titled("New one"))).unwrap();
@@ -829,7 +834,7 @@ mod tests {
         }
         disk.execute_batch("DROP TRIGGER full;").unwrap();
         apply(&mut app, true);
-        assert_eq!(app.notice, None);
+        assert_eq!(app.notice.replace("Two books have no file.".into()), None);
         assert!(app.data.books.iter().any(|b| b.title == "New one"));
         let fetch = app.fetch.as_ref().expect("the dialog stays open");
         assert_eq!((fetch.jobs.len(), fetch.at), (2, 0));
@@ -842,7 +847,7 @@ mod tests {
         }
         assert!(poll(&mut app));
         apply(&mut app, true);
-        assert!(app.fetch.is_none());
+        assert!(app.fetch.is_none() && app.notice.is_some());
         let mut titles: Vec<&str> = app.data.books.iter().map(|b| b.title.as_str()).collect();
         titles.sort();
         assert_eq!(titles, ["New one", "New two", "three"]);
