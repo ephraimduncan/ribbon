@@ -51,7 +51,8 @@ impl<'a> File<'a> {
         }
         let length = be32(head, 20).unwrap_or(0);
         let word = |at: usize| be32(head, at).filter(|_| at + 4 <= 16 + length);
-        let name = word(84).zip(word(88)).and_then(|(at, len)| head.get(at..at + len)).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+        let utf8 = word(28) == Some(65001);
+        let name = word(84).zip(word(88)).and_then(|(at, len)| head.get(at..at + len)).map(|n| label(n, utf8)).unwrap_or_default();
         let mut exth = Vec::new();
         let at = 16 + length;
         if word(128).is_some_and(|flags| flags & 0x40 != 0) && head.get(at..at + 4) == Some(b"EXTH") {
@@ -67,7 +68,7 @@ impl<'a> File<'a> {
             data,
             compression: be16(head, 0).ok_or_else(bad)?,
             text_records: be16(head, 8).ok_or_else(bad)?,
-            utf8: word(28) == Some(65001),
+            utf8,
             first_image: word(108).unwrap_or(NO_RECORD),
             huff: (word(112).unwrap_or(0), word(116).unwrap_or(0)),
             trailers: if length >= 0xE4 { be16(head, 0xF2).unwrap_or(0) } else { 0 },
@@ -83,7 +84,7 @@ impl<'a> File<'a> {
     }
 
     fn exth(&self, kind: u32) -> impl Iterator<Item = String> + '_ {
-        self.exth.iter().filter(move |(k, _)| *k == kind).map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+        self.exth.iter().filter(move |(k, _)| *k == kind).map(|(_, value)| label(value, self.utf8))
     }
 
     fn text(&self) -> Result<Vec<u8>, String> {
@@ -359,6 +360,11 @@ fn decode_bytes(bytes: &[u8], utf8: bool) -> Cow<'_, str> {
     }
 }
 
+/// A name in the header. Accents that are valid UTF-8 are not Windows-1252 by chance.
+fn label(bytes: &[u8], utf8: bool) -> String {
+    decode_bytes(bytes, utf8 || std::str::from_utf8(bytes).is_ok()).into_owned()
+}
+
 fn win1252_extra(byte: u8) -> usize {
     if byte < 0x80 {
         return 0;
@@ -537,17 +543,29 @@ mod tests {
     use super::*;
 
     fn mobi(records: &[&[u8]], trailers: u16, codepage: u32) -> Vec<u8> {
+        mobi_about(records, trailers, codepage, b"Title", &[])
+    }
+
+    fn mobi_about(records: &[&[u8]], trailers: u16, codepage: u32, name: &[u8], exth: &[(u32, &[u8])]) -> Vec<u8> {
         let mut head = vec![0u8; 16 + 232];
         head[0..2].copy_from_slice(&1u16.to_be_bytes());
         head[8..10].copy_from_slice(&(records.len() as u16).to_be_bytes());
         head[16..20].copy_from_slice(b"MOBI");
         head[20..24].copy_from_slice(&232u32.to_be_bytes());
         head[28..32].copy_from_slice(&codepage.to_be_bytes());
-        head[84..88].copy_from_slice(&248u32.to_be_bytes());
-        head[88..92].copy_from_slice(&5u32.to_be_bytes());
+        head[88..92].copy_from_slice(&(name.len() as u32).to_be_bytes());
         head[108..112].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
         head[0xF2..0xF4].copy_from_slice(&trailers.to_be_bytes());
-        head.extend(b"Title");
+        if !exth.is_empty() {
+            head[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+            head.extend([b"EXTH".as_slice(), &[0; 4], &(exth.len() as u32).to_be_bytes()].concat());
+            for (kind, value) in exth {
+                head.extend([&kind.to_be_bytes(), &(value.len() as u32 + 8).to_be_bytes(), *value].concat());
+            }
+        }
+        let name_at = head.len() as u32;
+        head[84..88].copy_from_slice(&name_at.to_be_bytes());
+        head.extend(name);
         let all: Vec<&[u8]> = std::iter::once(head.as_slice()).chain(records.iter().copied()).collect();
         let mut out = vec![0u8; 78 + 8 * all.len()];
         out[60..68].copy_from_slice(b"BOOKMOBI");
@@ -675,5 +693,18 @@ mod tests {
         lossy.extend_from_slice(mid);
         let lossy_book = read(mobi(&[&lossy], 0, 65001)).unwrap();
         assert_eq!(lossy_book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
+    }
+
+    #[test]
+    fn the_names_of_a_windows_1252_book_keep_their_accents() {
+        let read = |codepage: u32, name: &[u8], author: &[u8], about: &[u8]| {
+            let meta = read(mobi_about(&[b"<p>One</p>"], 0, codepage, name, &[(EXTH_AUTHOR, author), (EXTH_DESCRIPTION, about), (EXTH_SUBJECT, author)])).unwrap().meta;
+            (meta.title, meta.author.clone(), meta.description, meta.tags == [meta.author])
+        };
+        let expected = ("Les Misérables".to_string(), "Charlotte Brontë".to_string(), "“Reader” — I".to_string(), true);
+        assert_eq!(read(1252, b"Les Mis\xE9rables", b"Charlotte Bront\xEB", b"<p>\x93Reader\x94 \x97 I</p>"), expected);
+        for codepage in [1252, 65001] {
+            assert_eq!(read(codepage, "Les Misérables".as_bytes(), "Charlotte Brontë".as_bytes(), "<p>“Reader” — I</p>".as_bytes()), expected, "{codepage}");
+        }
     }
 }
