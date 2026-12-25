@@ -41,7 +41,7 @@ impl Library {
     fn record(&self, file: &Path, format: &str, parsed: &book::Book, now: i64) -> Result<BookId, String> {
         let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
         let cover = parsed.cover.as_deref().and_then(thumbnail);
-        self.db.add_book(&self.relative(file), format, &parsed.meta, (size, parsed.words()), cover.as_deref(), now).map_err(|e| e.to_string())
+        self.db.transaction(|db| db.add_book(&self.relative(file), format, &parsed.meta, (size, parsed.words()), cover.as_deref(), now)).map_err(|e| e.to_string())
     }
 
     pub(crate) fn relative(&self, file: &Path) -> String {
@@ -347,6 +347,16 @@ mod tests {
         assert_eq!(books[1].path, "Heart of Darkness, Joseph Conrad 2.fb2");
         assert!(lib.path_of(&books[1]).exists());
         assert!(lib.root.join(DB_NAME).exists());
+    }
+
+    #[test]
+    fn a_book_that_cannot_be_recorded_leaves_nothing() {
+        let (lib, source) = library("tags");
+        fs::write(&source, FB2.replace("<book-title>", "<genre>sea</genre><book-title>")).unwrap();
+        assert!(!book::open(&source).unwrap().meta.tags.is_empty());
+        lib.db.conn.execute_batch("CREATE TRIGGER full BEFORE INSERT ON tags BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        assert!(lib.add(&source, "", 10).is_err());
+        assert!(lib.db.books().unwrap().is_empty() && lib.files().is_empty());
     }
 
     #[test]
