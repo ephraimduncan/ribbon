@@ -372,7 +372,7 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, Option<String>, usize)> {
                 ("nav", true) => in_toc = ncx,
                 ("li", _) if !ncx => label = (in_toc && !tag.close).then(String::new),
                 ("a", false) if !ncx && in_toc => {
-                    href = tag.attr("href");
+                    href = tag.attr("href").filter(|href| !matches!(href.as_str(), "" | "#"));
                     if href.is_some() {
                         label = Some(String::new());
                     }
@@ -700,6 +700,9 @@ mod tests {
             <li><span>Empty</span><ol><li><span>Nothing</span></li></ol></li><li><a href='c.xhtml'>C</a></li></ol></nav>
             <nav epub:type='page-list'><ol><li><span>Pages</span><ol><li><a href='a.xhtml'>1</a></li></ol></li></ol></nav>";
         assert_eq!(read_toc("nav.xhtml", nav), want(&[("Part One", 0, 0), ("Book One", 0, 1), ("A", 0, 2), ("Part Two", 1, 0), ("B", 1, 1), ("B 1", 1, 2), ("C", 2, 0)]));
+
+        let nowhere = toc_links("<nav><ol><li><a href='#'>Part One</a><ol><li><a href=''>Part</a></li></ol></li></ol></nav>", "nav.xhtml");
+        assert_eq!(nowhere, [("Part One".to_string(), None, 0)]);
 
         let point = |title: &str, src: &str, inner: &str| format!("<navPoint><navLabel><text>{title}</text></navLabel>{src}{inner}</navPoint>");
         let [a, b, c] = ["a", "b", "c"].map(|name| point(&name.to_uppercase(), &format!("<content src='{name}.xhtml'/>"), ""));
