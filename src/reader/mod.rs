@@ -204,6 +204,8 @@ pub struct Reader {
     pub sought: Option<Sought>,
     pub auto: bool,
     pub swipe: f32,
+    /// The fingers turned the page, so the momentum after them must not turn it again.
+    flicked: bool,
     pub window: Cell<(f32, f32)>,
     pub scroll: Rc<Cell<f32>>,
     pub scroll_end: Rc<Cell<f32>>,
@@ -427,6 +429,7 @@ impl Reader {
             found: Vec::new(),
             auto: false,
             swipe: 0.0,
+            flicked: false,
             window: Cell::new(init_window),
             scroll: Rc::new(Cell::new(0.0)),
             scroll_end: Rc::new(Cell::new(f32::INFINITY)),

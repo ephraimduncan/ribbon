@@ -392,6 +392,33 @@ mod tests {
     }
 
     #[test]
+    fn a_flick_turns_one_spread() {
+        use rune::{GesturePhase, WheelEvent};
+        let (dir, mut rt) = reading("flick", Layout::Pages);
+        let mut flick = |fingers: &[f32], coast: &[f32]| {
+            let spread = |rt: &mut Runtime<App>| {
+                let r = open(rt);
+                r.local_page(r.place) / 2
+            };
+            let first = spread(&mut rt);
+            [(fingers, false), (coast, true)].map(|(deltas, momentum)| {
+                let last = [(0.0, GesturePhase::Ended)];
+                let moves = deltas.iter().enumerate().map(|(i, dx)| (*dx, if i == 0 { GesturePhase::Began } else { GesturePhase::Moved }));
+                for (dx, phase) in moves.chain(last) {
+                    rt.wheel_event(WheelEvent::new(dx, 0.0).at(700.0, 400.0).phase(phase).precise(true).momentum(momentum));
+                    rt.frame(0.016);
+                }
+                spread(&mut rt) - first
+            })
+        };
+        let coast: Vec<f32> = (0..40).map(|i| -90.0 * 0.92f32.powi(i)).collect();
+        assert_eq!(flick(&[-20.0, -90.0, -150.0, -150.0], &coast), [1, 1]);
+        assert_eq!(flick(&[-20.0, -90.0], &coast), [0, 1]);
+        assert_eq!(flick(&[-20.0, -90.0, -150.0, -150.0], &[]), [1, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_scroll_counts_the_words_that_the_user_had_the_time_to_read() {
         let (dir, mut rt) = reading("speed", Layout::Scroll);
         (rt.state.demo, rt.state.now) = (true, crate::state::now());

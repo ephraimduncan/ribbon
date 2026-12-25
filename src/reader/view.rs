@@ -244,7 +244,7 @@ fn paged(r: &Reader, p: &Palette) -> El {
     let mut sheet = col().key("spread").grow(1.0).min_w(0.0).h_full().child(heads).child(pages.offset(r.swipe, 0.0)).child(numbers)
         .child(edge("previous", false))
         .child(edge("next", true))
-        .on_wheel(|s: &mut App, wheel, tx: &mut Tx| swipe(s, wheel.dx, wheel.dy, wheel.phase, tx));
+        .on_wheel(|s: &mut App, wheel, tx: &mut Tx| swipe(s, wheel, tx));
     if r.bookmark_here().is_some() {
         static RIBBON: OnceLock<Area> = OnceLock::new();
         let area = RIBBON.get_or_init(|| Area::new(&Path::from_svg("M0 0h14v52l-7-6-7 6z"), FillRule::NonZero));
@@ -257,13 +257,20 @@ fn paged(r: &Reader, p: &Palette) -> El {
     row().w_full().h_full().children(r.panel.map(|_| side_panel(r, p))).child(sheet).children(r.bible.open.then(|| bible::view::pane(r, p)))
 }
 
-fn swipe(s: &mut App, dx: f32, dy: f32, phase: rune::GesturePhase, tx: &mut Tx) -> bool {
+fn swipe(s: &mut App, wheel: rune::WheelEvent, tx: &mut Tx) -> bool {
     let Some(r) = &mut s.reader else { return false };
+    if wheel.momentum && r.flicked {
+        tx.live_only();
+        return true;
+    }
+    r.flicked = false;
+    let (dx, dy) = (wheel.dx, wheel.dy);
     let width = r.window.get().0;
-    match phase {
+    match wheel.phase {
         rune::GesturePhase::Ended => {
             let pulled = std::mem::take(&mut r.swipe);
             if pulled.abs() > width * 0.25 {
+                r.flicked = true;
                 turn(s, pulled < 0.0, tx);
             }
             true
