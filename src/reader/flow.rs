@@ -164,6 +164,8 @@ pub struct Laid {
     pub marker: String,
     pub marker_link: Option<String>,
     pub hang: f32,
+    /// The space at the left of an item in a list inside another list.
+    pub left: f32,
     pub height: f32,
     pub air: f32,
     pub align: Align,
@@ -183,6 +185,7 @@ impl Laid {
             marker: String::new(),
             marker_link: None,
             hang: 0.0,
+            left: 0.0,
             height,
             air: 0.0,
             align: Align::Start,
@@ -1596,7 +1599,13 @@ fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mu
     for list in blocks.chunk_by(|a, b| item(a) == item(b)) {
         let slice = &mut hangs[at..at + list.len()];
         if item(&list[0]) {
-            slice.fill(slice.iter().copied().fold(0.0, f32::max));
+            let mut widest = vec![0.0f32; list.iter().map(|block| block.level + 1).max().unwrap_or(0)];
+            for (block, hang) in list.iter().zip(slice.iter()) {
+                widest[block.level] = widest[block.level].max(*hang);
+            }
+            for (block, hang) in list.iter().zip(slice) {
+                *hang = widest[block.level];
+            }
         }
         at += list.len();
     }
@@ -1652,7 +1661,8 @@ fn lay_text_block(
     let small = block.small && !heading;
     let bty = if small { small_ty } else { ty };
     let quote = shape == Shape::Text { quote: true };
-    let width = ty.column - hang - if quote { 2.0 * ty.indent() } else { 0.0 };
+    let left = if heading { 0.0 } else { (block.level as f32 * ty.indent()).min(ty.column / 4.0) };
+    let width = ty.column - left - hang - if quote { 2.0 * ty.indent() } else { 0.0 };
     let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
     let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
     let base_style = if heading { ty.heading() } else { bty.body() };
@@ -1749,6 +1759,7 @@ fn lay_text_block(
         marker,
         marker_link,
         hang,
+        left,
         height,
         air,
         align: if heading { Align::Start } else { block.align },
@@ -2444,6 +2455,20 @@ mod tests {
         let band = "The Adventure of the Speckled Band";
         assert_eq!((height(band, false, 0.0, 700.0), height(band, true, 0.0, 700.0)), (145.0, 87.0));
         assert_eq!((height(band, false, 0.0, 800.0), height(band, false, 2.0, 800.0)), (87.0, 87.0));
+    }
+
+    #[test]
+    fn a_list_inside_a_list_stands_further_in() {
+        let item = |text: &str, level: usize, kind: Kind| Block { kind, text: text.into(), marker: text.find(' ').unwrap() + 1, level, ..Block::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: None, tallest: 667.0 };
+        for kind in [Kind::Para, Kind::Quote] {
+            let blocks = vec![item("9. Plan", 0, kind), item("• Sort", 1, kind), item("• Draft", 2, kind), item("10. Write", 0, kind)];
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+            let column = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+            assert_eq!(column.blocks.iter().map(|laid| laid.left).collect::<Vec<_>>(), [0.0, 27.0, 54.0, 0.0]);
+            assert_eq!(column.blocks[0].hang, column.blocks[3].hang);
+            assert!(column.blocks[1].hang < column.blocks[0].hang);
+        }
     }
 
     #[test]

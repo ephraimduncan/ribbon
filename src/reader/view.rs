@@ -528,7 +528,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let font = if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() };
                 let hung = if laid.marker.is_empty() { laid.hang } else { 0.0 };
                 let mut words = rich(composed.display.clone(), spans.chain(rules).chain(underlines).collect()).font(font).color(p.ink)
-                    .w(width - 2.0 * inset - laid.hang + hung).pl(hung).wrap_greedy().selectable(true).selection_color(p.selection());
+                    .w(width - 2.0 * inset - laid.left - laid.hang + hung).pl(hung).wrap_greedy().selectable(true).selection_color(p.selection());
                 words = match laid.align {
                     Side::Center => words.align(Align::Center),
                     Side::End => words.align(Align::End),
@@ -560,9 +560,9 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                     if let Some(target) = laid.marker_link.clone() {
                         marker = marker.role("link").cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx: &mut Tx| follow(s, &target, tx));
                     }
-                    row().key(key.clone()).w(width).px(inset).items_start().child(marker).child(words.key("words"))
-                } else if quote {
-                    el().key(key.clone()).w(width).px(inset).child(words.key("words"))
+                    row().key(key.clone()).w(width).px(inset).pl(inset + laid.left).items_start().child(marker).child(words.key("words"))
+                } else if quote || laid.left > 0.0 {
+                    el().key(key.clone()).w(width).px(inset).pl(inset + laid.left).child(words.key("words"))
                 } else {
                     words.key(key.clone())
                 }
