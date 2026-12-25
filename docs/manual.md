@@ -65,6 +65,10 @@ On Windows and Linux, press Ctrl in the place of Cmd.
 
 To stop the zen mode, press Escape or press **Zen** again. Then the window goes out of full screen. Cmd-Shift-F also starts and stops the zen mode. On macOS, the **View** menu has the item **Zen Mode**.
 
+## Shelves
+
+To move a book to a shelf, drag its cover to the shelf in the sidebar. In the table, drag the row of the book. If the book is one of the selected books, all of the selected books move. **Not on a shelf** removes a book from its shelf. **Move to shelf** in the menu of a book does the same.
+
 ## Series
 
 The page of a series shows the books in the sequence of their numbers. The menu above the covers has other sequences. At the end of a book, the scroll layout shows the next book of the series. A press on that book opens it. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
