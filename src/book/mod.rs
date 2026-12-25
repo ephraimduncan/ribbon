@@ -384,7 +384,7 @@ impl Book {
         }
         for (i, chapter) in self.chapters.iter_mut().enumerate() {
             if chapter.title.is_empty() {
-                chapter.title = self.toc.iter().rev().find(|t| t.chapter <= i).map(|t| t.title.clone()).unwrap_or_default();
+                chapter.title = self.toc.iter().filter(|t| t.chapter <= i).max_by_key(|t| (t.chapter, t.block)).map(|t| t.title.clone()).unwrap_or_default();
             }
         }
     }

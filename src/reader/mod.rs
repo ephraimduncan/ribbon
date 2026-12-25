@@ -720,7 +720,7 @@ impl Reader {
         if self.toc_sorted {
             self.book.toc.partition_point(|t| (t.chapter, t.block) <= target).checked_sub(1)
         } else {
-            self.book.toc.iter().rposition(|t| (t.chapter, t.block) <= target)
+            self.book.toc.iter().enumerate().filter(|(_, t)| (t.chapter, t.block) <= target).max_by_key(|(_, t)| (t.chapter, t.block)).map(|(i, _)| i)
         }
     }
 
@@ -1225,6 +1225,17 @@ mod tests {
     fn prose(chapters: &[&[&str]]) -> Book {
         let block = |text: &&str| crate::book::html::Block { kind: Kind::Para, text: (*text).into(), paragraph: true, ..Default::default() };
         Book { chapters: chapters.iter().map(|blocks| crate::book::Chapter { title: String::new(), blocks: blocks.iter().map(block).collect() }).collect(), ..Book::default() }
+    }
+
+    #[test]
+    fn a_place_belongs_to_the_nearest_entry_of_an_unordered_contents_list() {
+        let entry = |title: &str, chapter, block| crate::book::TocEntry { title: title.into(), chapter, block, depth: 0 };
+        let mut book = prose(&[&["a", "b"], &["c", "d"]]);
+        book.toc = vec![entry("One", 0, 1), entry("Two", 1, 0), entry("Late", 1, 1), entry("Cover", 0, 0)];
+        let (dir, _, r) = open("toc", book, None);
+        let labels = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(chapter, block)| r.label_at(Place { chapter, block, offset: 0 }));
+        assert_eq!(labels, ["Cover", "One", "Two", "Late"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

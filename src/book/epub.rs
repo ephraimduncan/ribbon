@@ -246,7 +246,9 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
                 ("navpoint", false) => (depth, label) = (depth + 1, None),
                 ("navpoint", true) => depth = depth.saturating_sub(1),
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
-                ("content", false) if ncx => {
+                ("navmap", false) if ncx => in_toc = true,
+                ("pagelist" | "navlist", close) if ncx => in_toc = close,
+                ("content", false) if ncx && in_toc => {
                     if let (Some(title), Some(src)) = (label.take(), tag.attr("src")) {
                         out.push((html::squash(&title), join(path, &src), depth.saturating_sub(1)));
                     }
@@ -405,6 +407,14 @@ mod tests {
         assert_eq!(book.toc[2], TocEntry { title: "Inside".into(), chapter: 1, block: 2, depth: 1 });
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((1, 2)));
         assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
+    }
+
+    #[test]
+    fn the_page_list_of_an_ncx_is_not_part_of_the_contents() {
+        let ncx = r#"<ncx><navList/><pageList><navLabel><text>Pages</text></navLabel><pageTarget><navLabel><text>{10}</text></navLabel><content src="a.xhtml#p10"/></pageTarget></pageList>
+            <navMap><navPoint><navLabel><text>One</text></navLabel><content src="a.xhtml"/></navPoint></navMap>
+            <navList><navTarget><navLabel><text>Map</text></navLabel><content src="a.xhtml#map"/></navTarget></navList></ncx>"#;
+        assert_eq!(toc_links(ncx, "toc.ncx"), [("One".to_string(), "a.xhtml".to_string(), 0)]);
     }
 
     #[test]
