@@ -125,9 +125,11 @@ impl Job {
         let found = self.shown()?;
         let pick = |i: usize| if self.take[i] && !found.field(i).is_empty() { found.field(i) } else { held(&self.book, i) };
         let tags = if self.take[4] && !found.tags.is_empty() { found.tags.clone() } else { self.book.tags.clone() };
-        let (series, series_index) = match (found.series.as_str(), found.series_index) {
-            (series, number) if self.take[5] && !series.is_empty() && (number > 0.0 || series != self.book.series) => (series, number),
-            _ => (self.book.series.as_str(), self.book.series_index),
+        let same = found.series.to_lowercase() == self.book.series.to_lowercase();
+        let (series, series_index) = match found.series_index {
+            _ if !self.take[5] || found.series.is_empty() => (&self.book.series, self.book.series_index),
+            0.0 if same => (&found.series, self.book.series_index),
+            number => (&found.series, number),
         };
         let meta = Meta {
             title: pick(0),
@@ -135,7 +137,7 @@ impl Job {
             translator: pick(2),
             published: pick(3),
             tags,
-            series: series.to_string(),
+            series: series.clone(),
             series_index,
             description: pick(6),
             language: String::new(),
@@ -495,7 +497,7 @@ fn goodreads(found: &Value) -> Vec<(Match, (String, Option<String>))> {
         let series = full.strip_prefix(bare).and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')).unwrap_or_default();
         let (series, number) = series.split_once(", #").unwrap_or((series, ""));
         // A book in two series has "(One, #2; Two, #5)".
-        let number = number.split(';').next().and_then(|n| n.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
+        let number = number.split(';').next().and_then(|n| n.trim().parse::<f64>().ok()).filter(|n| n.is_finite() && *n > 0.0);
         let m = Match {
             source: GOODREADS,
             title: bare.to_string(),
@@ -623,7 +625,7 @@ mod tests {
         ]);
         let found = goodreads(&answer);
         assert_eq!((found[0].0.title.as_str(), found[0].0.series.as_str(), found[0].0.series_index), ("Barchester Towers", "Chronicles of Barsetshire", 2.0));
-        for (series, name, number) in [("One, #1.5", "One", 1.5), ("One, #1-3", "One", 0.0), ("One", "One", 0.0), ("One, #2; Two, #5", "One", 2.0), ("One, #inf", "One", 0.0)] {
+        for (series, name, number) in [("One, #1.5", "One", 1.5), ("One, #1-3", "One", 0.0), ("One", "One", 0.0), ("One, #2; Two, #5", "One", 2.0), ("One, #inf", "One", 0.0), ("One, #-1", "One", 0.0)] {
             let answer = serde_json::json!([{"title": format!("A ({series})"), "bookTitleBare": "A"}]);
             let (m, _) = goodreads(&answer).remove(0);
             assert_eq!((m.series.as_str(), m.series_index), (name, number), "{series}");
@@ -683,6 +685,7 @@ mod tests {
         assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 2.0), true), is("Barsetshire", 2.0));
         assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 0.0), true), is("Barsetshire", 0.0));
         assert_eq!(merged(("Barsetshire", 2.0), ("Barsetshire", 0.0), true), is("Barsetshire", 2.0));
+        assert_eq!(merged(("émile zola", 2.0), ("Émile Zola", 0.0), true), is("Émile Zola", 2.0));
         assert_eq!(merged(("Penguin", 12.0), ("", 0.0), true), is("Penguin", 12.0));
         assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 2.0), false), is("Penguin", 12.0));
     }
@@ -712,7 +715,7 @@ mod tests {
         let mut ids: Vec<i64> = answers.iter().map(|(id, _)| id).collect();
         ids.sort();
         assert_eq!(ids, (0..40).collect::<Vec<_>>());
-        assert!(MOST.load(SeqCst) <= SEARCHES);
+        assert!((2..=SEARCHES).contains(&MOST.load(SeqCst)));
 
         drop(search_all(&books, None, |_, _| {
             CLOSED.fetch_add(1, SeqCst);
