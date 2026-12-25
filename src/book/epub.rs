@@ -145,9 +145,12 @@ impl Package {
                 Token::Tag(tag) if tag.close => field = None,
                 Token::Tag(tag) => match tag.name.as_ref() {
                     "item" => {
-                        let href = tag.attr("href").unwrap_or_default();
+                        let path = join(opf_path, &tag.attr("href").unwrap_or_default());
+                        if [".ttf", ".otf"].iter().any(|ext| path.to_ascii_lowercase().ends_with(ext)) {
+                            p.fonts.push(path.clone());
+                        }
                         manifest.insert(tag.attr("id").unwrap_or_default(), (
-                            join(opf_path, &href),
+                            path,
                             tag.attr("media-type").unwrap_or_default(),
                             tag.attr("properties").unwrap_or_default(),
                         ));
@@ -228,15 +231,6 @@ impl Package {
         let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
         let by_name = || pictures().filter(|(id, item)| named(id) || named(&item.0)).min_by_key(|(_, item)| (item.0.len(), &item.0));
         p.styles = manifest.values().filter(|item| item.1 == "text/css" || item.0.ends_with(".css")).map(|item| item.0.clone()).collect();
-        p.fonts = manifest
-            .values()
-            .map(|item| &item.0)
-            .filter(|path| {
-                let b = path.as_bytes();
-                b.len() >= 4 && (b[b.len() - 4..].eq_ignore_ascii_case(b".ttf") || b[b.len() - 4..].eq_ignore_ascii_case(b".otf"))
-            })
-            .cloned()
-            .collect();
         p.cover = by_property.or(by_meta).or_else(by_name).map(|(_, item)| item.0.clone());
         p
     }

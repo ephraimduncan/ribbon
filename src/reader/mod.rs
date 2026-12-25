@@ -239,6 +239,31 @@ fn picture_worker() -> &'static Sender<Box<dyn FnOnce() + Send>> {
     })
 }
 
+/// Registers each font of the book, and names the family that is most like the one of its body text:
+/// it has a regular face, and the most faces.
+fn publisher_family(fonts: &[Vec<u8>]) -> Option<&'static str> {
+    let mut families: Vec<(&'static str, bool, usize)> = Vec::new();
+    for font in fonts {
+        let Some(name) = register_publisher_font(font) else { continue };
+        match families.iter_mut().find(|family| family.0 == name) {
+            Some(family) => (family.1, family.2) = (family.1 || is_regular(font), family.2 + 1),
+            None => families.push((name, is_regular(font), 1)),
+        }
+    }
+    families.into_iter().rev().max_by_key(|family| (family.1, family.2)).map(|family| family.0)
+}
+
+/// Reads the weight and the italic bit in the OS/2 table of a font file.
+fn is_regular(font: &[u8]) -> bool {
+    let number = |at: usize| Some(u16::from_be_bytes(font.get(at..at + 2)?.try_into().ok()?));
+    let regular = || {
+        let entry = (0..usize::from(number(4)?)).map(|i| 12 + 16 * i).find(|&at| font.get(at..at + 4) == Some(b"OS/2"))?;
+        let table = usize::from(number(entry + 8)?) << 16 | usize::from(number(entry + 10)?);
+        Some((300..=500).contains(&number(table + 4)?) && number(table + 62)? & 1 == 0)
+    };
+    regular().unwrap_or(false)
+}
+
 fn register_publisher_font(bytes: &[u8]) -> Option<&'static str> {
     thread_local! {
         static REGISTERED: RefCell<FastMap<(usize, u64), Option<&'static str>>> = RefCell::new(FastMap::default());
@@ -273,7 +298,7 @@ impl Reader {
     pub fn new(lib: &Library, row: BookRow, book: Book, place: Place, waker: Option<Waker>) -> Reader {
         let mut look: Look = lib.db.setting("look").and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
         look.size = if look.size.is_finite() { look.size.clamp(SIZES.0, SIZES.1) } else { Look::default().size };
-        let publisher = book.fonts.iter().find_map(|bytes| register_publisher_font(bytes));
+        let publisher = publisher_family(&book.fonts);
         let mut starts = Vec::with_capacity(book.chapters.len());
         let mut chapter_bytes = Vec::with_capacity(book.chapters.len());
         let mut chapter_byte_prefix = Vec::with_capacity(book.chapters.len() + 1);
@@ -1169,5 +1194,14 @@ mod tests {
         r.keep_moving(&lib, 1_060).unwrap();
         assert_eq!(kept(), 30);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_typeface_of_a_book_is_the_family_with_a_regular_face() {
+        let [regular, italic, other] = [include_bytes!("../../assets/fonts/Inter.ttf").to_vec(), include_bytes!("../../assets/fonts/Inter-Italic.ttf").to_vec(), include_bytes!("../../assets/fonts/Newsreader-Italic.ttf").to_vec()];
+        assert_eq!([&regular, &italic, &other].map(|font| is_regular(font)), [true, false, false]);
+        assert_eq!(publisher_family(&[other.clone(), italic, regular]), Some("Inter"));
+        assert_eq!(publisher_family(&[b"no font".to_vec(), other]), Some("Newsreader"));
+        assert!(!is_regular(b"\0\x01\0\0\xff\xff"));
     }
 }
