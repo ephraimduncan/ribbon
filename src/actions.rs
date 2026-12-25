@@ -135,7 +135,7 @@ fn set_status(s: &mut App, ids: &[BookId], status: Status) {
     report(s, result);
 }
 
-fn shelve(s: &mut App, ids: &[BookId], shelf: &str) {
+pub fn shelve(s: &mut App, ids: &[BookId], shelf: &str) {
     let Some(lib) = &s.lib else { return };
     let result = rows(s, ids).iter().try_for_each(|row| lib.shelve(row, shelf));
     s.selected.clear();

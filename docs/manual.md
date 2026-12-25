@@ -1,5 +1,9 @@
 # Ribbon manual
 
+## Add books
+
+**Add books** in the toolbar copies books to the library. Cmd-O does the same. On macOS, the **File** menu has the item **Add Books…**. You can also drop files on the window.
+
 ## Search
 
 The search field accepts words and `field:value` terms.
@@ -42,6 +46,8 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 
 ## Keys in the reader
 
+On Windows and Linux, press Ctrl in the place of Cmd.
+
 | Key | Action |
 | --- | --- |
 | Down, Up | Scroll one line down or up, or turn one page in paged layouts. Manual scrolling pauses auto-scroll. |
@@ -49,6 +55,8 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 | Left, Page Up, Shift-Space | Previous page |
 | Space (auto-scroll layout) | Start or stop the scroll |
 | Cmd-Z | Remove the last highlight |
+| Cmd-[ | Go back to the page that you left with a link, the contents or the search |
+| Cmd-D | Add a bookmark to the page, or remove it |
 | Cmd-F | Search in the book. **Search all books** in that panel looks for the same words in each book. |
 | Cmd-Shift-F | Start or stop the zen mode |
 | Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |
@@ -58,6 +66,14 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 **Zen** in the toolbar of the reader starts the zen mode. The window goes to full screen and shows only the text of the book. Ribbon does not show the running heads, the page numbers or the progress through the book. To see the toolbar, move the pointer to the top of the screen.
 
 To stop the zen mode, press Escape or press **Zen** again. Then the window goes out of full screen. Cmd-Shift-F also starts and stops the zen mode. On macOS, the **View** menu has the item **Zen Mode**.
+
+## Shelves
+
+To move a book to a shelf, drag its cover to the shelf in the sidebar. In the table, drag the row of the book. If the book is one of the selected books, all of the selected books move. **Not on a shelf** removes a book from its shelf. **Move to shelf** in the menu of a book does the same.
+
+## Series
+
+The page of a series shows the books in the sequence of their numbers. The menu above the covers has other sequences. At the end of a book, the scroll layout shows the next book of the series. A press on that book opens it. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
 
 ## Zoom
 
@@ -77,11 +93,13 @@ Select a reference in a book, for example `John 14:12` or `Luke 22:28, 29`. The 
 
 The name of the chapter at the top of the Bible opens a panel with three lists: **Book**, **Chapter** and **Verse**. The two arrows go to the chapter before and to the chapter after. The short name of the version opens the list of the 31 versions. Ribbon remembers the version and the chapter.
 
-Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
+Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. **Copy** puts the reference and the version below the words, for example `John 14:12 KJV`. Cmd-C copies only the words. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
 
 ## Statistics
 
 Ribbon counts the time from one move through a book to the next, and the words that you pass in that time. A pause of more than five minutes is not counted. **Statistics** in the sidebar shows the totals, the last 30 days and each book. **Statistics…** in the menu of a book shows that book only.
+
+**Year** at the top of the page shows one year: the totals, the time of each week, the books that you finished and the other books that you read. The two arrows go to the other years. Ribbon uses the words that you read to find the day on which you finished a book. A later look into the book does not change that day. A book that you set to **Finished** but did not read in Ribbon does not show here.
 
 ## Backup
 

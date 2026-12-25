@@ -7,7 +7,7 @@ use crate::hash::FastHasher;
 use crate::library::Library;
 use crate::library::db::{Highlight, Pen, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
-use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, old_style, small_caps, tabular, tracked};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, old_style, small_caps, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
@@ -122,6 +122,7 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
     let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press_tx(close);
+    let return_to = r.back.map(|back| ui::word("go-back", &format!("Back to page {}", r.page_number(back.from)), false, p).on_press_tx(go_back));
     let toggle = |panel: Panel| move |s: &mut App| {
         if let Some(r) = &mut s.reader {
             r.panel = if r.panel == Some(panel) { None } else { Some(panel) };
@@ -156,7 +157,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         .child(text(&r.row.title).font(face(13.0, 500.0, 16.0)).color(p.ink))
         .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label));
     row().key("toolbar").absolute(0.0, 0.0).w_full().h(BAR_HEIGHT).pl(20.0).pr(12.0).center_y().fill(p.wall).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).window_drag()
-        .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back))
+        .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back).children(return_to))
         .child(title)
         .child(tools)
 }
@@ -640,7 +641,9 @@ fn scroll_row(s: &App, i: usize) -> El {
     let p = r.look.palette();
     let line = r.look.line();
     if i == r.rows() {
-        return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).items_center().child(el().w(40.0).h(1.0).fill(p.leader));
+        return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).gap(24.0).items_center()
+            .child(el().w(40.0).h(1.0).fill(p.leader))
+            .children(next_in_series(s, r, &p));
     }
     let (chapter, index) = r.block_of(i);
     let column = r.column(chapter);
@@ -664,6 +667,27 @@ fn scroll_row(s: &App, i: usize) -> El {
     }
     let lead = if index == 0 && chapter > 0 && !labels_next(&r.book, chapter - 1) { 3.0 * line } else { 0.0 };
     row().w_full().pt(lead).justify_center().child(cell)
+}
+
+fn next_in_series(s: &App, r: &Reader, p: &Palette) -> Option<El> {
+    let read = &r.row;
+    if read.series.is_empty() || read.series_index <= 0.0 {
+        return None;
+    }
+    let next = s.data.books.iter().filter(|b| b.series == read.series && b.series_index > read.series_index).min_by(|a, b| a.series_index.total_cmp(&b.series_index))?;
+    let id = next.id;
+    let about = col().max_w(280.0).gap(2.0).pt(2.0)
+        .child(text(format!("Next in {}", next.series)).font(italic(12.0, 16.0)).color(p.label).truncate())
+        .child(text(&next.title).font(face(15.0, 500.0, 20.0)).color(p.ink).w_full().wrap().max_lines(2))
+        .child(text(&next.author).font(face(13.0, 400.0, 18.0)).color(p.label).truncate());
+    Some(ui::pressable(row().key("next-in-series").role("button").label(format!("Open {}, the next book in {}", next.title, next.series)).padding(10.0).gap(16.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+        .child(crate::views::cover(s, next, 56.0, 84.0, false))
+        .child(about))
+        .focus_ring(2.0, 2.0, p.ink)
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            close(s, tx);
+            crate::actions::open(s, id);
+        }))
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {
@@ -698,14 +722,45 @@ pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) 
 
 fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
     move |s: &mut App, tx: &mut Tx| {
-        if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
-            tx.instant();
+        go(s, tx, |r| r.leap(place));
+        if let Some(r) = s.reader.as_mut().filter(|r| r.back.is_some()) {
+            glimpse_bar(r, tx);
         }
-        act(s, |r, lib, now| {
-            r.go(place);
-            r.save(lib, now);
-        });
     }
+}
+
+/// A scroll has no ribbon on the page, so the toolbar shows the change.
+pub fn bookmark(s: &mut App, tx: &mut Tx) {
+    act(s, |r, lib, now| {
+        r.toggle_bookmark(lib, now);
+        if !r.look.pages() {
+            glimpse_bar(r, tx);
+        }
+    });
+}
+
+fn glimpse_bar(r: &mut Reader, tx: &mut Tx) {
+    if !r.zen {
+        r.show_bar();
+        r.leave_bar(tx.clock(), tx);
+    }
+}
+
+pub fn go_back(s: &mut App, tx: &mut Tx) {
+    if let Some(back) = s.reader.as_mut().and_then(|r| r.back.take()) {
+        go(s, tx, |r| r.go(back.from));
+        tx.request_poll();
+    }
+}
+
+fn go(s: &mut App, tx: &mut Tx, to: impl FnOnce(&mut Reader)) {
+    if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
+        tx.instant();
+    }
+    act(s, |r, lib, now| {
+        to(r);
+        r.save(lib, now);
+    });
 }
 
 struct Entry<'a> {
