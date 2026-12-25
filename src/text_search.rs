@@ -2,7 +2,7 @@ use crate::actions;
 use crate::bible::books::Passage;
 use crate::bible::reference;
 use crate::hash::FastMap;
-use crate::library::db::{BookId, Place};
+use crate::library::db::BookId;
 use crate::library::text::{BookHits, Cite, Hit, Progress, TextIndex};
 use crate::reader::{self, Panel, Sought};
 use crate::state::{App, Nav};
@@ -171,19 +171,14 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
         Some(Found::Quotes(passage, books)) => (books.iter().filter(|b| b.book == hit.book).flat_map(|b| b.cites.iter().map(|c| c.hit.clone())).collect(), Some(passage.clone())),
         _ => (t.index.as_ref().and_then(|index| index.hits_in(hit.book, &words).ok()).unwrap_or_default(), None),
     };
-    // A quotation that stands in the block before its reference opens at that block, so that the quotation shows first.
-    let at = match &passage {
-        Some(_) if hit.marks.is_empty() => Place { block: hit.place.block.saturating_sub(1), offset: 0, ..hit.place },
-        _ => hit.place,
-    };
-    actions::open_at(s, hit.book, at);
+    actions::open_at(s, hit.book, hit.opens);
     let Some(r) = &mut s.reader else { return };
     r.find = TextEdit::new(words);
-    r.found = places.into_iter().map(|h| reader::Found { place: h.place, label: h.head, snippet: h.text, marks: h.marks }).collect();
+    r.found = places.into_iter().map(|h| reader::Found { place: h.opens, label: h.head, snippet: h.text, marks: h.marks }).collect();
     r.sought = Some(Sought { place: hit.place, words: hit.found.clone() });
     r.panel = Some(Panel::Search);
     r.retype();
-    r.jump = Some(at);
+    r.jump = Some(hit.opens);
     if let Some(passage) = passage {
         crate::bible::view::show(s, passage, tx);
     }

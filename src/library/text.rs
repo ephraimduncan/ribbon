@@ -57,6 +57,8 @@ pub struct Hit {
     pub marks: Vec<Range<usize>>,
     /// The found words as bytes of the whole block, where `marks` are bytes of `text`.
     pub found: Vec<Range<usize>>,
+    /// Where the book opens: at `place`, or at the quotation that stands before it.
+    pub opens: Place,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,11 +202,14 @@ impl TextIndex {
             let book = row >> BOOK_BITS;
             let place = Place { chapter: chapter as usize, block: block as usize, offset: start };
             let found: Vec<Range<usize>> = std::iter::once(start..end).collect();
-            let (text, marks) = match quote {
-                Some(quote) => clip(&self.text(quote)?, &[]),
-                None => clip(text, &found),
+            let (opens, (text, marks)) = match quote {
+                Some(quote) => {
+                    let (block, text) = self.quotation(quote)?;
+                    (Place { block, offset: 0, ..place }, clip(&text, &[]))
+                }
+                None => (place, clip(text, &found)),
             };
-            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found };
+            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found, opens };
             cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses }, hit });
         }
         Ok(cites)
@@ -240,7 +245,7 @@ impl TextIndex {
         let book = row >> BOOK_BITS;
         let place = Place { chapter: chapter as usize, block: block as usize, offset: found.first().map_or(0, |m| m.start) };
         let (text, marks) = clip(&whole, &found);
-        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found })
+        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found, opens: place })
     }
 
     fn head(&self, book: BookId, place: Place) -> rusqlite::Result<String> {
@@ -252,8 +257,9 @@ impl TextIndex {
         Ok(title.unwrap_or_default())
     }
 
-    fn text(&self, row: i64) -> rusqlite::Result<String> {
-        self.conn.prepare_cached("SELECT text FROM blocks WHERE rowid = ?1")?.query_row([row], |r| r.get(0))
+    /// The block and the text of a quotation, which is in the chapter of its reference.
+    fn quotation(&self, row: i64) -> rusqlite::Result<(usize, String)> {
+        self.conn.prepare_cached("SELECT block, text FROM blocks WHERE rowid = ?1")?.query_row([row], |r| Ok((r.get::<_, i64>(0)? as usize, r.get(1)?)))
     }
 
     /// The books that the index does not have in their present size.
@@ -696,10 +702,17 @@ mod tests {
         ]);
         assert_eq!(marked(&cites[1].hit), ["John 14:13"]);
         assert_eq!(cites[0].hit.head, "Chapter 3, Greater Works");
+        assert_eq!(cites.iter().map(|c| c.hit.opens.block).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(index.citing(&reference::find("John 14:13").unwrap()).unwrap().len(), 1);
         assert!(index.citing(&reference::find("Acts 2").unwrap()).unwrap().is_empty());
         index.add(&listed(8), &book(&[("One", &["See John 14:12-14."])])).unwrap();
         assert_eq!(index.quoted(john.book, 14).unwrap(), [(12, 2), (13, 2), (14, 1)]);
+
+        let mut apart = book(&[("One", &["He went home."]), ("Two", &["John 14:12", quotation, "", "John 14:12"])]);
+        apart.chapters[1].blocks[2].kind = Kind::Break;
+        index.add(&listed(7), &apart).unwrap();
+        let opens: Vec<_> = index.citing(&john).unwrap().iter().filter(|c| c.hit.book == 7).map(|c| (c.hit.text.clone(), c.hit.opens.chapter, c.hit.opens.block)).collect();
+        assert_eq!(opens, [("John 14:12".to_string(), 1, 0), (quotation.to_string(), 1, 1)]);
     }
 
     #[test]
