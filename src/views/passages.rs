@@ -46,7 +46,8 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
     }));
     let words_read: u64 = s.data.books.iter().filter_map(|b| b.words).sum();
     let state = match t.reading() {
-        Progress { done, total } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
+        Progress { done, total, .. } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
+        Progress { failed, .. } if failed > 0 => format!("Ribbon could not read {failed} of {}. It tries again when you open the library.", plural(books, "book", "books")),
         _ => format!("Ribbon has read all {}, {:.1} million words.", plural(books, "book", "books"), words_read as f64 / 1e6),
     };
     col().key("text-welcome").max_w(620.0).pt(36.0).gap(12.0)

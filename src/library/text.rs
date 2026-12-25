@@ -3,7 +3,7 @@ use super::par_map;
 use crate::bible::books::Passage;
 use crate::bible::reference;
 use crate::book::{self, Block, Book, Kind, count_words};
-use crate::hash::FastMap;
+use crate::hash::{FastMap, FastSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,8 @@ pub struct Listed {
 pub struct Progress {
     pub done: usize,
     pub total: usize,
+    /// Books that the last run could not put in the index.
+    pub failed: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,7 +198,7 @@ impl TextIndex {
 
     /// Each verse of a chapter that the books quote, with the number of books that quote it.
     pub fn quoted(&self, bible: usize, chapter: u16) -> rusqlite::Result<Vec<(u16, usize)>> {
-        let mut books: std::collections::BTreeMap<u16, crate::hash::FastSet<BookId>> = std::collections::BTreeMap::new();
+        let mut books: std::collections::BTreeMap<u16, FastSet<BookId>> = std::collections::BTreeMap::new();
         let mut find = self.conn.prepare_cached(&format!("SELECT DISTINCT row >> {BOOK_BITS}, first, last FROM verses WHERE bible = ?1 AND chapter = ?2"))?;
         for row in find.query_map(params![bible as i64, chapter], |r| Ok((r.get::<_, BookId>(0)?, r.get::<_, u16>(1)?, r.get::<_, u16>(2)?)))? {
             let (book, first, last) = row?;
@@ -242,13 +244,19 @@ impl TextIndex {
         }
         self.conn.prepare_cached("SELECT text FROM blocks WHERE rowid = ?1")?.query_row([row - 1], |r| r.get(0)).optional()
     }
+
+    /// The books that the index does not have in their present size.
+    fn missing<'a>(&self, books: &'a [Listed]) -> rusqlite::Result<Vec<&'a Listed>> {
+        let known = self.sizes()?;
+        Ok(books.iter().filter(|b| known.get(&b.id) != Some(&b.size)).collect())
+    }
 }
 
 /// Brings the index level with the books of the library: it reads the new and changed books, and forgets the books that went.
+/// A book that it cannot read stays missing, so that the next update tries it again.
 pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Progress)) -> rusqlite::Result<()> {
-    let known = index.sizes()?;
-    let listed: FastMap<BookId, u64> = books.iter().map(|b| (b.id, b.size)).collect();
-    let gone: Vec<BookId> = known.keys().filter(|id| !listed.contains_key(id)).copied().collect();
+    let listed: FastSet<BookId> = books.iter().map(|b| b.id).collect();
+    let gone: Vec<BookId> = index.sizes()?.into_keys().filter(|id| !listed.contains(id)).collect();
     if !gone.is_empty() {
         let tx = index.conn.unchecked_transaction()?;
         for id in gone {
@@ -256,16 +264,16 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
         }
         tx.commit()?;
     }
-    let todo: Vec<&Listed> = books.iter().filter(|b| known.get(&b.id) != Some(&b.size)).collect();
+    let todo = index.missing(books)?;
     if todo.is_empty() {
         return Ok(());
     }
-    let mut progress = Progress { done: 0, total: todo.len() };
+    let mut progress = Progress { total: todo.len(), ..Progress::default() };
     tell(progress);
     for some in todo.chunks(AT_ONCE) {
         let parsed = par_map(some, |listed| {
             let file = listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
-            Some((*listed, book::open(&file).unwrap_or_default()))
+            Some((*listed, book::open(&file).ok()?))
         });
         for (listed, book) in &parsed {
             index.add(listed, book)?;
@@ -282,29 +290,34 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
 /// Keeps the index of one library level with it on a thread of its own.
 pub struct Indexer {
     ask: Sender<Vec<Listed>>,
-    sent: Vec<Listed>,
 }
 
 impl Indexer {
     pub fn start(file: PathBuf, root: PathBuf, tell: impl Fn(Progress) + Send + 'static) -> Indexer {
         let (ask, asked) = channel::<Vec<Listed>>();
         std::thread::spawn(move || {
-            let Ok(index) = TextIndex::open(&file) else { return };
+            let mut index = None;
+            let mut level = None;
             while let Ok(mut books) = asked.recv() {
                 while let Ok(newer) = asked.try_recv() {
                     books = newer;
                 }
-                let _ = update(&index, &root, &books, &tell);
+                if level.as_ref() == Some(&books) {
+                    continue;
+                }
+                index = index.or_else(|| TextIndex::open(&file).ok());
+                let done = index.as_ref().is_some_and(|index| update(index, &root, &books, &tell).is_ok());
+                let failed = index.as_ref().and_then(|index| index.missing(&books).ok()).map_or(books.len(), |missing| missing.len());
+                tell(Progress { failed, ..Progress::default() });
+                level = done.then_some(books);
             }
         });
-        Indexer { ask, sent: Vec::new() }
+        Indexer { ask }
     }
 
-    pub fn keep(&mut self, books: Vec<Listed>) {
-        if books != self.sent {
-            let _ = self.ask.send(books.clone());
-            self.sent = books;
-        }
+    /// Asks for an index of these books. After a run that failed, the same list runs again.
+    pub fn keep(&self, books: Vec<Listed>) {
+        let _ = self.ask.send(books);
     }
 }
 
@@ -567,7 +580,7 @@ mod tests {
         let (a, b) = (write("a.fb2", "The shepherd leads."), write("bb.fb2", "The shepherd feeds."));
         let mut told = std::cell::RefCell::new(Vec::new());
         update(&index, &root, &[a.clone(), b.clone()], &|p| told.borrow_mut().push(p)).unwrap();
-        assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2 }));
+        assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2, failed: 0 }));
         assert_eq!(index.search("shepherd", 1).unwrap().len(), 2);
 
         let a = write("a.fb2", "The sheep follow the voice they know.");
@@ -581,6 +594,31 @@ mod tests {
         told.get_mut().clear();
         update(&index, &root, &[a], &|p| told.borrow_mut().push(p)).unwrap();
         assert!(told.get_mut().is_empty());
+    }
+
+    #[test]
+    fn a_book_or_an_index_that_cannot_be_read_is_told_and_tried_again() {
+        const FB2: &str = "<FictionBook><body><section><p>The shepherd leads.</p></section></body></FictionBook>";
+        let root = scratch("again");
+        let file = root.join("search.db");
+        let (told, tells) = channel();
+        let indexer = Indexer::start(file.clone(), root.clone(), move |progress| told.send(progress).unwrap());
+        let end_of_run = || tells.iter().find(|progress| progress.total == 0).unwrap().failed;
+        let mut book = Listed { id: 1, path: "old/a.fb2".into(), size: FB2.len() as u64 };
+
+        std::fs::create_dir(&file).unwrap();
+        indexer.keep(vec![book.clone()]);
+        assert_eq!(end_of_run(), 1);
+        std::fs::remove_dir(&file).unwrap();
+        indexer.keep(vec![book.clone()]);
+        assert_eq!(end_of_run(), 1);
+        assert!(TextIndex::open(&file).unwrap().sizes().unwrap().is_empty());
+
+        std::fs::write(root.join("a.fb2"), FB2).unwrap();
+        book.path = "a.fb2".into();
+        indexer.keep(vec![book]);
+        assert_eq!(end_of_run(), 0);
+        assert_eq!(TextIndex::open(&file).unwrap().search("shepherd", 1).unwrap().len(), 1);
     }
 
     #[test]
