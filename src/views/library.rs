@@ -564,7 +564,7 @@ fn highlights(s: &App, p: &Palette) -> El {
     let export = ui::button("export", "Export…", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::export_highlights(s, tx));
     let search = ui::search_field("search", &s.highlight_search, "Search highlights and notes", 320.0, |s| &mut s.highlight_search);
     main("highlights", 28.0)
-        .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
+        .child(row().key("toolbar").h(32.0).gap(12.0).justify_between().center_y().window_drag().child(search.shrink()).child(row().gap(12.0).center_y().child(export)))
         .child(col().grow(1.0).min_h(0.0).child(head).child(col().w_full().grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
 }
 
@@ -576,10 +576,10 @@ fn quote(h: &Highlight, p: &Palette) -> El {
     }
     parts.push(day(h.created));
     let mut block = col().key(format!("highlight-{}", h.id)).gap(8.0)
-        .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap());
+        .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap_anywhere());
     if !h.note.is_empty() {
         let note = format!("Note. {}", h.note);
-        block = block.child(rich(note, vec![Span::new(0, 6).italic().color(p.label)]).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap());
+        block = block.child(rich(note, vec![Span::new(0, 6).italic().color(p.label)]).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap_anywhere());
     }
     let meta = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     block.child(text(meta).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)).on_press(move |s: &mut App| actions::open_at(s, book, place))

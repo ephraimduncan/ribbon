@@ -135,7 +135,7 @@ fn group(s: &App, t: &TextSearch, book: &BookRow, hits: Vec<(&Hit, Option<String
 
 fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
     let bands = hit.marks.iter().map(|m| TextHighlight::new(m.clone(), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
-    let words = rich(&hit.text, Vec::new()).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().text_highlights(bands);
+    let words = rich(&hit.text, Vec::new()).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap_anywhere().text_highlights(bands);
     let mut meta: Vec<String> = cite.iter().cloned().collect();
     meta.extend([hit.head.clone(), format!("{:.0}%", hit.through * 100.0)].into_iter().filter(|part| !part.is_empty()));
     let line = meta.join(" · ");
