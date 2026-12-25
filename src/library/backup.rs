@@ -924,7 +924,7 @@ fn commit(lib: &Library) -> Result<bool, String> {
     // A machine where git does not know its user still makes the commit.
     let named = run(root, "git", &["config", "user.email"]).is_ok_and(|email| !email.trim().is_empty());
     let who: &[&str] = if named { &[] } else { &["-c", "user.name=Ribbon", "-c", "user.email=ribbon@localhost"] };
-    run(root, "git", &[who, &["commit", "-q", "-m", "Back up the library"]].concat())?;
+    run(root, "git", &[who, &["commit", "--no-gpg-sign", "-q", "-m", "Back up the library"]].concat())?;
     Ok(true)
 }
 
@@ -1034,6 +1034,9 @@ mod tests {
         run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
+        for (key, value) in [("commit.gpgsign", "true"), ("gpg.format", "openpgp"), ("gpg.program", "false")] {
+            run(&first, "git", &["config", key, value]).unwrap();
+        }
         assert_eq!(last(&first), None);
         save(&lib, 40).unwrap();
         assert_eq!(last(&first), Some(40));
