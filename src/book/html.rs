@@ -621,19 +621,21 @@ pub struct Styles {
     rules: Vec<Rule>,
     by_tag: FastMap<String, (Declared, Vec<usize>)>,
     by_class: FastMap<String, Vec<usize>>,
+    by_id: FastMap<String, Vec<usize>>,
 }
 
 #[derive(Clone)]
 struct Rule {
     steps: Vec<Step>,
     style: Declared,
-    weight: (usize, usize),
+    weight: (usize, usize, usize),
 }
 
 #[derive(Clone)]
 struct Step {
     child: bool,
     tag: String,
+    id: Option<String>,
     classes: Vec<String>,
 }
 
@@ -653,17 +655,23 @@ impl Step {
     }
 
     fn parse(text: &str, child: bool) -> Option<Step> {
-        if text.contains(['#', '[', ':', '*', '@']) {
+        if text.contains(['[', ':', '*', '@']) {
             return None;
         }
-        let mut parts = text.split('.');
-        let tag = parts.next()?.to_ascii_lowercase();
-        Some(Step { child, tag, classes: parts.map(String::from).collect() })
+        let mut id = None;
+        let mut names = text.split('.').map(|part| {
+            let (name, own) = part.split_once('#').map_or((part, None), |(name, own)| (name, Some(own.to_string())));
+            id = id.take().or(own);
+            name
+        });
+        let tag = names.next()?.to_ascii_lowercase();
+        let classes = names.map(String::from).collect();
+        Some(Step { child, tag, id, classes })
     }
 
     #[inline]
-    fn fits(&self, tag: &str, classes: &str) -> bool {
-        if !self.tag.is_empty() && self.tag != tag {
+    fn fits(&self, tag: &str, id: &str, classes: &str) -> bool {
+        if (!self.tag.is_empty() && self.tag != tag) || self.id.as_deref().is_some_and(|own| own != id) {
             return false;
         }
         match self.classes.as_slice() {
@@ -681,7 +689,7 @@ fn surrounded(mut outer: &[Step], mut child: bool, mut open: &[Open<'_>]) -> boo
         let (rest, run) = outer.split_at(outer.iter().rposition(|step| !step.child).unwrap_or(0));
         let Some(inmost) = open.len().checked_sub(run.len()) else { return false };
         let lowest = if child { inmost } else { 0 };
-        let fits = |at: &usize| run.iter().zip(&open[*at..]).all(|(step, el)| step.fits(&el.name, &el.classes));
+        let fits = |at: &usize| run.iter().zip(&open[*at..]).all(|(step, el)| step.fits(&el.name, &el.id, &el.classes));
         let Some(at) = (lowest..=inmost).rev().find(fits) else { return false };
         (outer, open, child) = (rest, &open[..at], false);
     }
@@ -690,6 +698,7 @@ fn surrounded(mut outer: &[Step], mut child: bool, mut open: &[Open<'_>]) -> boo
 
 struct Open<'a> {
     name: Cow<'a, str>,
+    id: Cow<'a, str>,
     classes: Cow<'a, str>,
     display: Option<Display>,
     computed: Style,
@@ -740,14 +749,16 @@ impl Styles {
             for selector in selectors.split(',').filter(|selector| !selector.contains(['+', '~'])) {
                 let Some(steps) = Step::all(selector) else { continue };
                 let Some(last) = steps.last() else { continue };
-                if steps.len() == 1 && last.classes.is_empty() && !last.tag.is_empty() {
+                if steps.len() == 1 && last.classes.is_empty() && last.id.is_none() && !last.tag.is_empty() {
                     let slot = self.by_tag.entry(last.tag.clone()).or_default();
                     slot.0 = slot.0.over(style);
                     continue;
                 }
-                let weight = (steps.iter().map(|step| step.classes.len()).sum(), steps.iter().filter(|step| !step.tag.is_empty()).count());
+                let weight = (steps.iter().filter(|step| step.id.is_some()).count(), steps.iter().map(|step| step.classes.len()).sum(), steps.iter().filter(|step| !step.tag.is_empty()).count());
                 let idx = self.rules.len();
-                if let Some(class) = last.classes.first() {
+                if let Some(id) = &last.id {
+                    self.by_id.entry(id.clone()).or_default().push(idx);
+                } else if let Some(class) = last.classes.first() {
                     self.by_class.entry(class.clone()).or_default().push(idx);
                 } else {
                     self.by_tag.entry(last.tag.clone()).or_default().1.push(idx);
@@ -771,28 +782,32 @@ impl Styles {
     }
 
     #[inline]
-    fn of(&self, tag: &str, classes: &str, open: &[Open<'_>], scratch: &mut Vec<usize>) -> Declared {
-        if self.by_tag.is_empty() && self.by_class.is_empty() {
+    fn of(&self, tag: &str, id: &str, classes: &str, open: &[Open<'_>], scratch: &mut Vec<usize>) -> Declared {
+        if self.by_tag.is_empty() && self.by_class.is_empty() && self.by_id.is_empty() {
             return Declared::default();
         }
         let (base, complex) = match self.by_tag.get(tag) {
             Some((s, list)) => (*s, list.as_slice()),
             None => (Declared::default(), &[][..]),
         };
-        if complex.is_empty() && (classes.is_empty() || self.by_class.is_empty()) {
+        let named = if id.is_empty() { None } else { self.by_id.get(id) };
+        if complex.is_empty() && named.is_none() && (classes.is_empty() || self.by_class.is_empty()) {
             return base;
         }
         scratch.clear();
         let check = |indices: &[usize], scratch: &mut Vec<usize>| {
             for &i in indices {
                 let (last, outer) = self.rules[i].steps.split_last().expect("a rule has a step");
-                if last.fits(tag, classes) && surrounded(outer, last.child, open) {
+                if last.fits(tag, id, classes) && surrounded(outer, last.child, open) {
                     scratch.push(i);
                 }
             }
         };
         if !complex.is_empty() {
             check(complex, scratch);
+        }
+        if let Some(list) = named {
+            check(list, scratch);
         }
         if !classes.is_empty() {
             if !classes.as_bytes().iter().any(u8::is_ascii_whitespace) {
@@ -1279,6 +1294,7 @@ impl<'a, 's> Builder<'a, 's> {
             return self.close(name);
         }
         let attrs = TagAttrs::parse(tag.attrs);
+        let id = attrs.id.and_then(decode_attr).unwrap_or_default();
         if let Some(raw_id) = attrs.id.or_else(|| if name == "a" { attrs.name } else { None }) {
             self.waiting.push(decode_attr(raw_id).unwrap().into_owned());
         }
@@ -1315,7 +1331,7 @@ impl<'a, 's> Builder<'a, 's> {
                 if let Some(src) = src {
                     self.flush();
                     let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
-                    let sheet = self.styles.of(name, &classes, &self.open, &mut self.scratch);
+                    let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
                     let wide = sheet.plain.over(sheet.important).wide == Some(true) || attrs.width == Some("100%");
                     let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
                     self.place(tag.at, Block { kind: Kind::Image, text: alt, align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
@@ -1364,7 +1380,7 @@ impl<'a, 's> Builder<'a, 's> {
             };
             let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
             let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
-            let sheet = self.styles.of(name, &classes, &self.open, &mut self.scratch);
+            let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
             let style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
             match style.display {
                 Some(Display::None) => self.hidden += 1,
@@ -1391,6 +1407,7 @@ impl<'a, 's> Builder<'a, 's> {
             }
             self.open.push(Open {
                 name: name_cow,
+                id,
                 classes,
                 display: style.display,
                 computed,
@@ -2032,6 +2049,21 @@ mod tests {
             (".a > .b > p", false), (".a > .b .a p", true), (".b .b p", false), ("> p", false), ("blockquote >", false),
         ] {
             assert_eq!(bold(selector, nested), fits, "{selector}");
+        }
+    }
+
+    #[test]
+    fn a_rule_can_name_an_element_by_its_id() {
+        let align = |css: &str| blocks_with(r#"<div id="head" class="top"><p id="ded" class="a b">One.</p></div>"#, &Styles::parse(css), |name| name).blocks[0].align;
+        for css in [
+            "#ded { text-align: center }", "p#ded.a { text-align: center }", "p.b#ded { text-align: center }",
+            "#head p { text-align: center }", "div.top#head > #ded { text-align: center }",
+            "#ded { text-align: center } div.top p.a.b { text-align: right }", "p#ded { text-align: center } #ded { text-align: right }",
+        ] {
+            assert_eq!(align(css), Align::Center, "{css}");
+        }
+        for css in ["#head { font-style: italic } #other { text-align: center }", "div#ded { text-align: center }", "#ded #ded { text-align: center }", "p#other { text-align: center }", "#Ded { text-align: center }"] {
+            assert_eq!(align(css), Align::Start, "{css}");
         }
     }
 
