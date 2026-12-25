@@ -236,7 +236,11 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
         }
         let laid = &column.blocks[i];
         if y + laid.height > top {
-            frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
+            let shown = block(r, p, chapter, i, laid, block_key(prefix, chapter, i));
+            frame = frame.child(match laid.part(top - y, bottom - y, r.look.line()) {
+                Some((at, height, before)) => el().w(spread.column).h(height).clip_soft(0.0).child(shown.absolute(0.0, -before)).absolute(0.0, y - top + at),
+                None => shown.absolute(0.0, y - top),
+            });
         }
     }
     let mut leaf = selectable(el().key(format!("{prefix}page")).w(spread.column).h(spread.height).child(frame));

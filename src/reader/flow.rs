@@ -61,12 +61,16 @@ impl Type {
     }
 
     pub fn small(&self) -> Type {
-        Type { size: (self.size * 0.8).round(), line: (self.line * 0.8).round(), ..*self }
+        Type { size: (self.size * 0.8).round(), line: small_line(self.line), ..*self }
     }
 
     pub fn heading(&self) -> TextStyle {
         TextStyle { line_height: self.line, ..TextStyle::new((self.size * 1.15).round(), 600.0) }.family(Family::Named(self.family))
     }
+}
+
+fn small_line(line: f32) -> f32 {
+    (line * 0.8).round()
 }
 
 pub const LABEL_LINE: f32 = 16.0;
@@ -164,6 +168,8 @@ pub struct Laid {
     pub air: f32,
     pub align: Align,
     pub small: bool,
+    /// Small text in Pages: the room from its top to the end of the page, and the height of a page.
+    room: Option<(f32, f32)>,
     composed: OnceCell<Composed>,
 }
 
@@ -181,6 +187,7 @@ impl Laid {
             air: 0.0,
             align: Align::Start,
             small: false,
+            room: None,
             composed: OnceCell::new(),
         }
     }
@@ -201,8 +208,33 @@ impl Laid {
     }
 
     pub fn line_top(&self, source: usize, line: f32) -> f32 {
-        let lead = if self.shape == Shape::Heading { line } else { 0.0 };
-        lead + self.line_of(source) as f32 * if self.small { (line * 0.8).round() } else { line }
+        self.row_top(self.line_of(source), line)
+    }
+
+    /// A line of small text that does not fit at the end of a page starts the next page.
+    fn row_top(&self, row: usize, line: f32) -> f32 {
+        if !self.small {
+            return row as f32 * line + if self.shape == Shape::Heading { line } else { 0.0 };
+        }
+        let step = small_line(line);
+        let Some((room, page)) = self.room else { return row as f32 * step };
+        let fit = |height: f32| ((height + 0.5) / step) as usize;
+        match row.checked_sub(fit(room)) {
+            Some(rest) => {
+                let each = fit(page).max(1);
+                room + (rest / each) as f32 * page + (rest % each) as f32 * step
+            }
+            None => row as f32 * step,
+        }
+    }
+
+    /// If only some lines of small text are between `from` and `to`: their top, their height, and the height of the lines before them.
+    pub fn part(&self, from: f32, to: f32, line: f32) -> Option<(f32, f32, f32)> {
+        self.room?;
+        let before = |y: f32| (0..self.lines.len()).take_while(|&row| self.row_top(row, line) < y - 0.5).count();
+        let (first, end) = (before(from), before(to));
+        let step = small_line(line);
+        (end - first < self.lines.len()).then(|| (self.row_top(first, line), (end - first) as f32 * step, first as f32 * step))
     }
 
     pub fn composed(&self, block: &Block) -> &Composed {
@@ -272,13 +304,11 @@ impl Column {
     pub fn at(&self, y: f32, line: f32) -> (usize, usize) {
         let block = self.tops.partition_point(|top| *top <= y + 0.5).saturating_sub(1);
         let Some(laid) = self.blocks.get(block) else { return (0, 0) };
-        let lead = if laid.shape == Shape::Heading { line } else { 0.0 };
-        let step = if laid.small { (line * 0.8).round() } else { line };
-        let row = if step > 0.0 { ((y - self.tops[block] - lead - 0.5) / step).ceil().max(0.0) as usize } else { 0 };
-        if !laid.lines.is_empty() && row >= laid.lines.len() && block + 1 < self.blocks.len() {
-            return (block + 1, 0);
+        match (0..laid.lines.len()).find(|&row| laid.row_top(row, line) >= y - self.tops[block] - 0.5) {
+            Some(row) => (block, laid.lines[row].start()),
+            None if block + 1 < self.blocks.len() => (block + 1, 0),
+            None => (block, laid.last_line_start()),
         }
-        (block, laid.lines.get(row.min(laid.lines.len().saturating_sub(1))).map_or(0, |l| l.start()))
     }
 }
 
@@ -1723,6 +1753,7 @@ fn lay_text_block(
         air,
         align: if heading { Align::Start } else { block.align },
         small,
+        room: None,
         composed: OnceCell::new(),
     }
 }
@@ -1967,15 +1998,15 @@ fn break_multi_from_words(
     lines
 }
 
-fn stack_blocks(blocks: Vec<Laid>, ty: Type) -> Column {
+fn stack_blocks(mut blocks: Vec<Laid>, ty: Type) -> Column {
     let mut tops = Vec::with_capacity(blocks.len());
     let mut height: f32 = 0.0;
     let mut last: f32 = 0.0;
-    for laid in &blocks {
-        let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Missing { .. } | Shape::Opening { .. });
+    for i in 0..blocks.len() {
         if let Some(page) = ty.page {
             let used = height % page;
-            if whole && used > 0.5 && used + laid.height > page + 0.5 {
+            let whole = matches!(blocks[i].shape, Shape::Picture { .. } | Shape::Missing { .. } | Shape::Opening { .. });
+            if whole && used > 0.5 && used + blocks[i].height > page + 0.5 {
                 let start = height - used;
                 height = start + page;
                 if last < start - 0.5 {
@@ -1985,6 +2016,14 @@ fn stack_blocks(blocks: Vec<Laid>, ty: Type) -> Column {
             }
         }
         tops.push(height);
+        let laid = &mut blocks[i];
+        if let Some(page) = ty.page.filter(|_| laid.small) {
+            laid.room = Some((page - height % page, page));
+            let inked = laid.row_top(laid.lines.len().saturating_sub(1), ty.line) + small_line(ty.line);
+            laid.height = (inked / ty.line).ceil() * ty.line + ty.line;
+        } else {
+            laid.room = None;
+        }
         if laid.shape != Shape::Gap {
             last = height + laid.line_top(laid.last_line_start(), ty.line);
         }
@@ -2336,6 +2375,31 @@ mod tests {
             let blocks = vec![text(rows), Block { kind: Kind::Break, ..Block::default() }, picture()];
             let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
             assert_eq!(Flow::new(ty, &book).column(&book, 0, &mut |_| Some((600.0, 400.0))).tops, tops, "{rows}");
+        }
+    }
+
+    #[test]
+    fn a_page_holds_whole_lines_of_small_text() {
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: Some(638.0), tallest: 638.0 };
+        let text = |rows: usize, small: bool| Block { text: vec!["whale"; rows].join("\n"), small, ..Block::default() };
+        for before in 0..25 {
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![text(before.max(1), false), text(60, true), text(1, false)] }], ..Book::default() };
+            let mut flow = Flow::new(Type { page: Some(580.0), ..ty }, &book);
+            flow.column(&book, 0, &mut |_| None);
+            flow.retype(ty, &book);
+            let column = flow.column(&book, 0, &mut |_| None);
+            let small = &column.blocks[1];
+            let mut last = f32::MIN;
+            for row in 0..60 {
+                let top = column.tops[1] + small.row_top(row, 29.0);
+                assert!(top % 638.0 + 23.0 <= 638.0, "{before} {row}");
+                assert!(top >= last + 23.0);
+                assert_eq!(column.at(top, 29.0), (1, row * 6));
+                last = top;
+            }
+            assert!(column.tops[2] >= last + 23.0 + 29.0);
+            let shown: f32 = (0..column.pages(638.0)).filter_map(|page| small.part(page as f32 * 638.0 - column.tops[1], (page + 1) as f32 * 638.0 - column.tops[1], 29.0)).map(|(_, height, _)| height).sum();
+            assert_eq!(shown, 60.0 * 23.0);
         }
     }
 
