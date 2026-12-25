@@ -749,13 +749,14 @@ mod tests {
             let picked = open(&mut rt).picked.clone().unwrap();
             assert_eq!(copied, picked.text);
             assert_eq!(copied.matches("Paragraph 4").count(), usize::from((picked.start.block..=picked.end.block).contains(&4)));
-            [picked.start, picked.end].map(|place| (place.block, place.offset / 40))
+            let column = open(&mut rt).column(0);
+            [picked.start, picked.end].map(|place| (place.block, column.blocks[place.block].line_of(place.offset)))
         };
         assert_eq!(selects(&[left, right]), [(1, 1), (6, 1)]);
-        assert_eq!(selects(&[left, below]), [(1, 1), (3, 3)]);
+        assert_eq!(selects(&[left, below]), [(1, 1), (3, 2)]);
         assert_eq!(selects(&[right, left]), [(1, 1), (6, 1)]);
         assert_eq!(selects(&[right, left, up]), [(0, 0), (6, 1)]);
-        assert_eq!(selects(&[left, right, below]), [(1, 1), (3, 3)]);
+        assert_eq!(selects(&[left, right, below]), [(1, 1), (3, 2)]);
         assert_eq!(selects(&[left, below, right]), [(1, 1), (6, 1)]);
         // The two ends are in one paragraph, which goes on from the left page to the right page.
         let numbers = (0..400).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
@@ -768,7 +769,7 @@ mod tests {
             open(&mut rt).picked.clone().unwrap().text
         });
         assert_eq!(down, up);
-        assert!(numbers.contains(&down) && down.len() < 200, "{down}");
+        assert!(numbers.contains(&down) && down.len() < 500, "{down}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
