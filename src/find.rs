@@ -1,15 +1,18 @@
 use crate::book::html::{self, Token};
 use crate::fetch::AGENT;
 use crate::state::{App, Nav};
-use crate::theme::{Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
 use crate::ui;
 use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Waker, col, row, text};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 pub const SOURCE: &str = "Project Gutenberg";
 const SITE: &str = "https://www.gutenberg.org";
 const EPUB: &str = "application/epub+zip";
+/// Books with many pictures are larger than the 10 MB that ureq reads.
+const LARGEST: u64 = 1 << 30;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Book {
@@ -41,6 +44,7 @@ pub struct Find {
     pub results: Results,
     pub getting: BTreeSet<String>,
     pub added: BTreeSet<String>,
+    failed: BTreeMap<String, String>,
     send: Sender<Answer>,
     answers: Receiver<Answer>,
     waker: Option<Waker>,
@@ -55,6 +59,7 @@ impl Find {
             results: Results::Idle,
             getting: BTreeSet::new(),
             added: BTreeSet::new(),
+            failed: BTreeMap::new(),
             send,
             answers,
             waker,
@@ -77,6 +82,7 @@ impl Find {
         self.results = Results::Searching;
         self.getting.clear();
         self.added.clear();
+        self.failed.clear();
     }
 
     fn fetch(&mut self, book: &Book) {
@@ -84,6 +90,7 @@ impl Find {
         if !self.getting.insert(key.clone()) {
             return;
         }
+        self.failed.remove(&key);
         let (send, waker) = (self.send.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let result = fetch_epub(&key);
@@ -125,37 +132,36 @@ pub fn poll(s: &mut App) -> bool {
 }
 
 fn take_in(s: &mut App, key: String, result: Result<Vec<u8>, String>) {
-    let bytes = match result {
-        Ok(bytes) => bytes,
-        Err(e) => return notice(s, e),
-    };
-    let Some(lib) = &s.lib else { return };
+    let added = result.and_then(|bytes| add(s, &bytes));
+    if added.is_ok() {
+        s.refresh();
+    }
+    let Some(find) = &mut s.find else { return };
+    match added {
+        Ok(()) => {
+            find.added.insert(key);
+        }
+        Err(e) => {
+            find.failed.insert(key, e);
+        }
+    }
+}
+
+fn add(s: &App, bytes: &[u8]) -> Result<(), String> {
+    let Some(lib) = &s.lib else { return Ok(()) };
     let shelf = match &s.nav {
-        Nav::Shelf(shelf) => shelf.clone(),
-        _ => String::new(),
+        Nav::Shelf(shelf) => shelf.as_str(),
+        _ => "",
     };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let scratch = std::env::temp_dir().join(format!("ribbon-find-{stamp}.epub"));
-    let added = match std::fs::write(&scratch, &bytes) {
-        Ok(()) => lib.add(&scratch, &shelf, s.time()),
-        Err(e) => Err(format!("Could not save the download: {e}")),
-    };
+    let added = std::fs::write(&scratch, bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|()| lib.add(&scratch, shelf, s.time()));
     let _ = std::fs::remove_file(&scratch);
-    match added {
-        Ok(_) => {
-            if let Some(find) = &mut s.find {
-                find.added.insert(key);
-            }
-            s.refresh();
-        }
-        Err(e) => notice(s, e),
-    }
-}
-
-fn notice(s: &mut App, e: String) {
-    s.notice = Some(e);
+    added.map(drop).map_err(|e| format!("Could not add this book: {e}"))
 }
 
 pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
@@ -289,6 +295,13 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
                 .truncate(),
         )
     };
+    let caption = caption.children(find.failed.get(&book.page).map(|e| {
+        text(e)
+            .font(face(12.0, 400.0, 16.0))
+            .color(theme::ribbon())
+            .w_full()
+            .wrap()
+    }));
     let button = ui::pressable(
         text(label)
             .font(face(13.0, 500.0, 16.0))
@@ -317,7 +330,9 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
 
 fn get(url: &str, seconds: u64) -> Result<ureq::Body, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(seconds)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_global(Some(Duration::from_secs(seconds)))
         .build()
         .into();
     let answer = agent
@@ -338,8 +353,11 @@ fn search(query: &str) -> Result<Vec<Book>, String> {
 }
 
 fn fetch_epub(page: &str) -> Result<Vec<u8>, String> {
-    let url = epub(&feed(page)?).ok_or(format!("{SOURCE} has no EPUB of this book. Try another one."))?;
-    get(&url, 60)?.read_to_vec().map_err(|e| e.to_string())
+    let broken = |e: String| format!("The download failed: {e}. Try again.");
+    let url = epub(&feed(page).map_err(broken)?).ok_or(format!("{SOURCE} has no EPUB of this book. Try another one."))?;
+    get(&url, 600)
+        .and_then(|mut file| file.with_config().limit(LARGEST).read_to_vec().map_err(|e| e.to_string()))
+        .map_err(broken)
 }
 
 /// The search feed names the page of each book, and only that page has the links to the files.
@@ -522,6 +540,11 @@ mod tests {
         app.lib = Some(crate::library::Library::open(&scratch.join("Books")).unwrap());
         app.find = Some(Find::new(None));
 
+        for wrong in [Err("no answer".to_string()), Ok(b"<html>".to_vec())] {
+            take_in(&mut app, "https://x.test/book.epub".into(), wrong);
+            let find = app.find.as_ref().unwrap();
+            assert!(find.failed.contains_key("https://x.test/book.epub") && find.added.is_empty());
+        }
         take_in(&mut app, "https://x.test/book.epub".into(), Ok(epub));
 
         let books = app.lib.as_ref().unwrap().db.books().unwrap();
