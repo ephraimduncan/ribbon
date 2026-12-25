@@ -1561,6 +1561,12 @@ fn is_void(name: &str) -> bool {
 const SUPERSCRIPTS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
 const SUBSCRIPTS: [char; 10] = ['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉'];
 
+/// A space in the text of a file. A vertical tab counts too, as it does for `char::is_whitespace`.
+#[inline]
+fn is_space(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0B
+}
+
 impl<'a, 's> Builder<'a, 's> {
     fn new(styles: &'s Styles) -> Builder<'a, 's> {
         Builder {
@@ -2098,7 +2104,7 @@ impl<'a, 's> Builder<'a, 's> {
             }
             while i < len {
                 let b = bytes[i];
-                if b <= b' ' && b.is_ascii_whitespace() {
+                if b <= b' ' && is_space(b) {
                     if !self.text.is_empty() && !matches!(self.text.as_bytes().last(), Some(b' ' | b'\n')) {
                         if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
                             self.mend(" ");
@@ -2106,7 +2112,7 @@ impl<'a, 's> Builder<'a, 's> {
                         self.text.push(' ');
                     }
                     i += 1;
-                    while i < len && bytes[i].is_ascii_whitespace() {
+                    while i < len && is_space(bytes[i]) {
                         i += 1;
                     }
                     continue;
@@ -2154,7 +2160,7 @@ impl<'a, 's> Builder<'a, 's> {
                                 }
                                 break;
                             }
-                            if cur.is_ascii_whitespace() {
+                            if is_space(cur) {
                                 break;
                             }
                             i += 1;
@@ -2183,7 +2189,7 @@ impl<'a, 's> Builder<'a, 's> {
                         }
                         if b1 == 0x80 && b2 == 0x9D {
                             i += 3;
-                            if i < len && !bytes[i].is_ascii_whitespace() {
+                            if i < len && !is_space(bytes[i]) {
                                 break;
                             }
                             continue;
@@ -2198,7 +2204,7 @@ impl<'a, 's> Builder<'a, 's> {
                 if i > run_start {
                     self.text.push_str(&s[run_start..i]);
                 }
-                if i < len && !bytes[i].is_ascii_whitespace() {
+                if i < len && !is_space(bytes[i]) {
                     let next = |at: usize| s[at..].char_indices().find(|(_, c)| *c != '\u{ad}').map(|(skipped, c)| (c, at + skipped + c.len_utf8()));
                     if self.text.ends_with(['.', '!', '?']) {
                         if let Some((c, after)) = next(i).filter(|(c, _)| matches!(c, '"' | '\'' | ')' | '’')) {
@@ -2914,6 +2920,12 @@ mod tests {
         }
         let css = Styles::parse(".c { font-family: 'Courier New', monospace }");
         assert_eq!(blocks_with("<p><span class='c'>list.Add x</span></p>", &css, |name| name).blocks[0].text, "list.Add x");
+    }
+
+    #[test]
+    fn a_vertical_tab_is_a_space() {
+        let p = blocks("<ul><li>\u{b}</li><li>Two\u{b}words</li></ul>");
+        assert_eq!(p.blocks.iter().map(|block| block.text.as_str()).collect::<Vec<_>>(), ["• Two words"]);
     }
 
     #[test]
