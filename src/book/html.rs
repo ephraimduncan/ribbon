@@ -547,6 +547,8 @@ impl Declared {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Size {
+    /// In the size of the `html` element.
+    Root(f32),
     Times(f32),
     Fixed(f32),
 }
@@ -604,7 +606,7 @@ impl Style {
     #[inline]
     fn scale(&self) -> f32 {
         match self.size {
-            Some(Size::Times(scale) | Size::Fixed(scale)) => scale,
+            Some(Size::Root(scale) | Size::Times(scale) | Size::Fixed(scale)) => scale,
             None => 1.0,
         }
     }
@@ -953,6 +955,7 @@ fn declared(body: &str) -> Declared {
 
 const PAGE_WIDTH: f32 = 30.0;
 const PAGE_HEIGHT: f32 = 42.0;
+const SIZES: Range<f32> = 0.3..6.0;
 
 fn length_or_auto(value: &str) -> Option<f32> {
     if value == "auto" { Some(0.0) } else { length(value) }
@@ -1022,13 +1025,16 @@ fn font_size(value: &str) -> Option<Size> {
         "x-small" | "xx-small" => Size::Fixed(0.75),
         "larger" => Size::Times(1.2),
         "smaller" => Size::Times(0.83),
-        _ => number("rem").or_else(|| number("em")).map(Size::Times)
+        _ => number("rem").map(Size::Root)
+            .or_else(|| number("em").map(Size::Times))
             .or_else(|| number("%").map(|n| Size::Times(n / 100.0)))
             .or_else(|| number("px").map(|n| Size::Fixed(n / 16.0)))
             .or_else(|| number("pt").map(|n| Size::Fixed(n / 12.0)))?,
     };
-    let (Size::Times(scale) | Size::Fixed(scale)) = size;
-    (0.3..6.0).contains(&scale).then_some(size)
+    match size {
+        Size::Root(_) => Some(size),
+        Size::Times(scale) | Size::Fixed(scale) => SIZES.contains(&scale).then_some(size),
+    }
 }
 
 #[derive(Default)]
@@ -1394,7 +1400,11 @@ impl<'a, 's> Builder<'a, 's> {
             let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
             let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
             let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
-            let style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
+            let mut style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
+            if let Some(Size::Root(by)) = style.size {
+                let root = self.open.first().filter(|open| open.name == "html").map_or(1.0, |open| open.computed.scale());
+                style.size = Some(by * root).filter(|size| SIZES.contains(size)).map(Size::Fixed);
+            }
             match style.display {
                 Some(Display::None) => self.hidden += 1,
                 Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
@@ -2200,6 +2210,22 @@ mod tests {
     fn a_fixed_size_does_not_grow_inside_another() {
         let p = blocks("<p style=\"font-size: 14pt\"><span style=\"font-size: 14pt\">Body text set large all through, in a paragraph and in the span inside it.</span></p><p style=\"font-size: 14pt\"><span style=\"font-size: 120%\">A head</span></p>");
         assert_eq!((p.blocks[0].kind, p.blocks[1].kind), (Kind::Para, Kind::Heading(3)));
+    }
+
+    #[test]
+    fn a_size_in_rem_counts_from_the_html_element() {
+        let body = "<p>A paragraph of ordinary text, which is long enough to be the usual text of the book.</p>";
+        let seen = |css: &str| {
+            let page = format!("<html><body><aside><p>A line aside</p></aside><h1><span>A head</span></h1><div>A plain line</div>{body}</body></html>");
+            blocks_with(&page, &Styles::parse(css), |name| name).blocks.iter().map(|b| (b.kind, b.small)).collect::<Vec<_>>()
+        };
+        let plain = [(Kind::Para, false), (Kind::Heading(1), false), (Kind::Para, false), (Kind::Para, false)];
+        assert_eq!(seen("aside { font-size: 0.8rem } p { font-size: 1rem }"), plain);
+        assert_eq!(seen("aside { font-size: 1.2rem } p { font-size: 1rem }"), plain);
+        assert_eq!(seen("html { font-size: 20px } p { font-size: 1rem }"), plain);
+        assert_eq!(seen("html { font-size: 62.5% } body { font-size: 1.6rem } p { font-size: 1.6rem }"), plain);
+        assert_eq!(seen("html { font-size: 62.5% } body { font-size: 1.6rem } div { font-size: 8rem }")[2], (Kind::Heading(2), false));
+        assert_eq!(seen("html { font-size: 1.25rem } div { font-size: 1.5rem }")[2], (Kind::Heading(2), false));
     }
 
     #[test]
