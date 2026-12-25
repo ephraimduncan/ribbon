@@ -126,10 +126,18 @@ impl Scan<'_> {
         };
         std::iter::once(&name).chain(book.short).find_map(|name| {
             self.attempt(|scan| {
+                let written = scan.0;
                 scan.eat(&[*name]).then_some(())?;
-                (!scan.0.starts_with(char::is_alphabetic)).then_some(())
+                let strict = book.short.contains(name) && name.starts_with(char::is_uppercase);
+                (!scan.0.starts_with(char::is_alphabetic) && (!strict || written.starts_with(*name) && scan.then_a_verse())).then_some(())
             })
         })
+    }
+
+    fn then_a_verse(mut self) -> bool {
+        self.eat(&["."]);
+        self.spaces();
+        self.number().is_some() && self.eat(&[":"]) && self.spaces_then_digit()
     }
 
     fn before_a_verse(&mut self) -> bool {
@@ -181,7 +189,21 @@ mod tests {
         assert_eq!(found("2 Tim 4:10"), "2 Timothy 4:10");
         assert_eq!(found("Rev. 21:14"), "Revelation 21:14");
         assert_eq!(found("Song of Solomon 2:1"), "Song of Solomon 2:1");
+        assert_eq!(found("Song of Sol. 2:1"), "Song of Solomon 2:1");
+        assert_eq!(found("1 Sm 3:1"), "1 Samuel 3:1");
+        assert_eq!(found("Phlm 6"), "Philemon 1:6");
         assert_eq!(found("…this do in remembrance of me.\nLuke 22:19"), "Luke 22:19");
+    }
+
+    #[test]
+    fn a_short_name_that_is_also_a_word_needs_its_capital_and_a_verse() {
+        assert_eq!(found("Is. 53:5"), "Isaiah 53:5");
+        assert_eq!(found("Is 53:5"), "Isaiah 53:5");
+        assert_eq!(found("Am 5:24"), "Amos 5:24");
+        assert_eq!(found("1 Pt 3:1"), "1 Peter 3:1");
+        for text in ["Is 5 enough?", "it is 5:30", "I am 6:1", "1 pt 3:1", "Is. 53"] {
+            assert_eq!(found(text), "none", "{text}");
+        }
     }
 
     #[test]
