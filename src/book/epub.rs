@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Block, Book, Chapter, Kind, Meta, TocEntry, read_parts, unread};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry, inline_picture, read_parts, unread};
 use crate::hash::FastMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -79,7 +79,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             for link in block.links.iter_mut().filter(|l| !l.href.split('#').next().unwrap_or_default().contains(':')) {
                 link.to = find(file, &link.href);
             }
-            block.image = block.image.take().map(|src| join(file, &src));
+            block.image = block.image.take().map(|src| if src.starts_with("data:") { src } else { join(file, &src) });
         }
     }
     if let Some((path, source)) = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))) {
@@ -99,7 +99,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         _ => None,
     });
     let cover = package.cover.clone().or_else(opening);
-    book.cover = cover.and_then(|path| bytes_of(&mut zip, &path));
+    book.cover = cover.and_then(|path| inline_picture(&path).or_else(|| bytes_of(&mut zip, &path)));
     book.fonts = package.fonts.iter().filter_map(|path| bytes_of(&mut zip, path)).collect();
     Ok(book)
 }
@@ -362,7 +362,7 @@ fn join(from: &str, href: &str) -> String {
     }
 }
 
-fn percent_decode(s: &str) -> Cow<'_, str> {
+pub(super) fn percent_decode(s: &str) -> Cow<'_, str> {
     if !s.as_bytes().contains(&b'%') {
         return Cow::Borrowed(s);
     }

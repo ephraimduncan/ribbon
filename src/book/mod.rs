@@ -97,6 +97,9 @@ impl ImageStore {
     }
 
     pub fn read(&self, fallback_file: &Path, name: &str) -> Option<Vec<u8>> {
+        if name.starts_with("data:") {
+            return inline_picture(name);
+        }
         let mut guard = self.inner.lock().ok()?;
         match &mut *guard {
             ImageSource::Epub { path, archive } => {
@@ -146,6 +149,9 @@ impl ImageStore {
     }
 
     pub fn read_dimensions(&self, fallback_file: &Path, name: &str) -> Option<(f32, f32)> {
+        if name.starts_with("data:") {
+            return dimensions_from_bytes(&inline_picture(name)?);
+        }
         let mut guard = self.inner.lock().ok()?;
         match &mut *guard {
             ImageSource::Epub { path, archive } => {
@@ -203,6 +209,12 @@ impl ImageStore {
             ImageSource::None => dimensions_from_bytes(&image(fallback_file, name)?),
         }
     }
+}
+
+/// The picture in a `data:` address, which holds the bytes and not a file name.
+fn inline_picture(name: &str) -> Option<Vec<u8>> {
+    let (kind, data) = name.strip_prefix("data:")?.split_once(',')?;
+    kind.ends_with(";base64").then(|| fb2::decode_base64(epub::percent_decode(data).as_bytes()))?
 }
 
 fn fast_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -514,6 +526,18 @@ mod tests {
             let expected: Vec<_> = parts.iter().map(|&part| (part != 1).then_some(part)).collect();
             assert_eq!(read, expected);
         }
+    }
+
+    #[test]
+    fn a_picture_in_a_data_address_is_read_from_the_address() {
+        let mut png = Vec::new();
+        RgbaImage::new(3, 2).write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&png).replace('+', "%2B");
+        let name = format!("data:image/png;base64,{}\n  {}", &data[..20], &data[20..]);
+        let images = ImageStore::epub(PathBuf::new());
+        assert_eq!(images.read(Path::new(""), &name), Some(png));
+        assert_eq!(images.read_dimensions(Path::new(""), &name), Some((3.0, 2.0)));
+        assert_eq!(images.read(Path::new(""), "data:image/svg+xml,<svg/>"), None);
     }
 
     #[test]

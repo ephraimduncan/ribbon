@@ -50,7 +50,7 @@ pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     decode_base64(&bytes[start as usize..start as usize + len])
 }
 
-fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
     let mut packed = Vec::with_capacity(raw.len());
     packed.extend(raw.iter().copied().filter(|b| !b.is_ascii_whitespace()));
     base64::engine::general_purpose::STANDARD.decode(&packed).ok()
