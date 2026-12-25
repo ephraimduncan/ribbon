@@ -1405,6 +1405,10 @@ impl<'a, 's> Builder<'a, 's> {
                 let root = self.open.first().filter(|open| open.name == "html").map_or(1.0, |open| open.computed.scale());
                 style.size = Some(by * root).filter(|size| SIZES.contains(size)).map(Size::Fixed);
             }
+            // Many sheets take `sup` back to the baseline and then lift it with `top`.
+            if (style.raised, style.lowered) == (Some(false), Some(false)) {
+                (style.raised, style.lowered) = (own.raised, own.lowered);
+            }
             match style.display {
                 Some(Display::None) => self.hidden += 1,
                 Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
@@ -2241,6 +2245,16 @@ mod tests {
         let texts: Vec<_> = p.blocks.iter().map(|b| b.text.as_str()).collect();
         assert_eq!(texts, ["• One", "• Two", "1. First", "2. Verse¹²\nNext line"]);
         assert_eq!(p.blocks[1].links[0].range, 4..7);
+    }
+
+    #[test]
+    fn a_note_number_stays_raised_wherever_the_sheet_aligns_it() {
+        let read = |css: &str| blocks_with(r#"<p>In 1905<sup><a class="n">12</a></sup> H<sub>2</sub>O<span class="up">3</span><span class="up off">4</span></p>"#, &Styles::parse(css), |name| name).blocks[0].text.clone();
+        let up = ".up { vertical-align: super } .up.off { vertical-align: baseline }";
+        for css in ["", "sub, sup { vertical-align: baseline; position: relative } sup { top: -0.5em }", "sup { vertical-align: text-top } sub { vertical-align: text-bottom }", "sup { vertical-align: 0.5em }", "a { vertical-align: baseline }"] {
+            assert_eq!(read(&format!("{up} {css}")), "In 1905¹² H₂O³4", "{css}");
+        }
+        assert_eq!(read("sup { vertical-align: sub } sub { vertical-align: super }"), "In 1905₁₂ H²O34");
     }
 
     #[test]
