@@ -288,13 +288,16 @@ fn series_index(typed: &str) -> Option<f64> {
 
 /// Splits the text of the Tags field at its commas, but keeps each tag of the book that has a comma in it.
 fn split_tags(text: &str, known: &[String]) -> Vec<String> {
+    if text == known.join(", ") {
+        return known.to_vec();
+    }
     let mut tags = Vec::new();
     let mut rest = text.trim_start();
     while !rest.is_empty() {
-        let ends = |tag: &&String| rest.strip_prefix(tag.as_str()).is_some_and(|after| after.is_empty() || after.starts_with(','));
-        let end = known.iter().filter(|tag| tag.contains(',')).filter(ends).map(String::len).max().or_else(|| rest.find(',')).unwrap_or(rest.len());
+        let ends = |tag: &&String| rest.strip_prefix(tag.as_str()).map(str::trim_start).is_some_and(|after| after.is_empty() || after.starts_with(','));
+        let end = known.iter().filter(ends).map(String::len).max().or_else(|| rest.find(',')).unwrap_or(rest.len());
         tags.push(rest[..end].trim().to_string());
-        rest = rest[end..].trim_start_matches(',').trim_start();
+        rest = rest[end..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     }
     tags.retain(|tag| !tag.is_empty());
     tags
@@ -405,7 +408,9 @@ mod tests {
     fn a_known_tag_with_a_comma_stays_whole() {
         let known = ["History, Ancient".to_string(), "sea".to_string()];
         assert_eq!(split_tags("History, Ancient, sea, new", &known), ["History, Ancient", "sea", "new"]);
-        assert_eq!(split_tags(" new ,, sea,History, Ancient", &known), ["new", "sea", "History, Ancient"]);
+        assert_eq!(split_tags(" new ,, sea,History, Ancient , old", &known), ["new", "sea", "History, Ancient", "old"]);
+        let crossed = ["History", "Ancient, Rome", "History, Ancient"].map(String::from);
+        assert_eq!(split_tags(&crossed.join(", "), &crossed), crossed);
         assert_eq!(split_tags("History, Ancient Rome,", &known), ["History", "Ancient Rome"]);
         assert!(split_tags(" , ", &known).is_empty());
     }
