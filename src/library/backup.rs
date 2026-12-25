@@ -19,10 +19,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 pub const RECORDS: &str = "library.json";
+const MESSAGE: &str = "Back up the library";
 const COVERS: &str = ".ribbon/covers";
 const ABOUT_BOOKS: [&str; 5] = ["books", "columns", "tags", "cells", "shelves"];
 const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_index", "description", "published", "translator"];
 /// GitHub takes no file larger than 100 MB.
+const GITHUB_LIMIT: u64 = 100 << 20;
 const LARGEST: u64 = 95_000_000;
 const LARGE_START: &str = "# Ribbon: files that are too large for GitHub\n";
 const LARGE_END: &str = "# Ribbon: end\n";
@@ -293,7 +295,7 @@ fn escape_exclude(path: &str) -> String {
         if matches!(c, '\\' | '*' | '?' | '[' | ']' | '#' | '!') {
             out.push('\\');
         }
-        out.push(c);
+        out.push(if c == '\n' { '?' } else { c });
     }
     out.push('\n');
     out
@@ -907,12 +909,28 @@ fn ignore_database(root: &Path) -> Result<(), String> {
     write_if_changed(&file, text.as_bytes())
 }
 
+fn large_files(root: &Path) -> Vec<PathBuf> {
+    let mut large = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten().filter(|entry| entry.file_name() != ".git") {
+            let Ok(about) = entry.metadata() else { continue };
+            if about.is_dir() {
+                folders.push(entry.path());
+            } else if about.is_file() && about.len() > LARGEST {
+                large.push(entry.path());
+            }
+        }
+    }
+    large
+}
+
 fn exclude_large(lib: &Library) -> Result<(), String> {
     let folder = lib.root.join(".git/info");
     // Git makes this folder from a template, and the user can have a different one.
     fs::create_dir_all(&folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
     let file = folder.join("exclude");
-    let large: String = lib.files().iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| exclude(&lib.relative(file))).collect();
+    let large: String = large_files(&lib.root).iter().map(|file| exclude(&lib.relative(file))).collect();
     let text = read_rules(&file)?;
     let mut rules = match text.split_once(LARGE_START) {
         Some((before, rest)) => before.to_string() + rest.split_once(LARGE_END).map_or(rest, |(_, after)| after),
@@ -928,6 +946,48 @@ fn exclude_large(lib: &Library) -> Result<(), String> {
     write_if_changed(&file, rules.as_bytes())
 }
 
+/// The rules have no effect on a file that git has already, and a rule of the user can overrule them.
+fn keep_out(root: &Path) -> Result<(), String> {
+    let tree = run(root, "git", &["write-tree"])?;
+    let files = run(root, "git", &["ls-tree", "-r", "-l", "-z", tree.trim()])?;
+    let out: Vec<&str> = files
+        .split('\0')
+        .filter_map(|file| {
+            let (about, path) = file.split_once('\t')?;
+            let large = about.rsplit(' ').next()?.parse::<u64>().is_ok_and(|size| size > GITHUB_LIMIT);
+            (large || DB_FILES.contains(&path)).then_some(path)
+        })
+        .collect();
+    if out.is_empty() {
+        return Ok(());
+    }
+    // Git must find each path as it wrote it, so it does not compose the accents.
+    let remove = ["-c", "core.precomposeunicode=false", "--literal-pathspecs", "rm", "--cached", "-q", "-f", "--"];
+    run(root, "git", &[&remove[..], &out].concat()).map(drop)
+}
+
+/// GitHub refuses each push that has a commit with a file it does not take, also when a later commit removes the file.
+/// Only commits of Ribbon go. Those of the user stay.
+fn undo_large_commits(root: &Path) -> Result<(), String> {
+    if run(root, "git", &["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
+        return Ok(());
+    }
+    let new = run(root, "git", &["rev-list", "--objects", &format!("--filter=blob:limit={}", GITHUB_LIMIT + 1), "--filter-print-omitted", "HEAD", "--not", "--remotes=origin"])?;
+    if !new.lines().any(|object| object.starts_with('~')) {
+        return Ok(());
+    }
+    let messages = run(root, "git", &["log", "--no-show-signature", "--format=%s", "HEAD", "--not", "--remotes=origin"])?;
+    if messages.lines().any(|message| message != MESSAGE) {
+        return Ok(());
+    }
+    let branch = run(root, "git", &["symbolic-ref", "--short", "HEAD"])?;
+    match run(root, "git", &["merge-base", "HEAD", &format!("refs/remotes/origin/{}", branch.trim())]) {
+        Ok(pushed) => run(root, "git", &["reset", "-q", "--soft", pushed.trim()]),
+        Err(_) => run(root, "git", &["update-ref", "-d", "HEAD"]),
+    }
+    .map(drop)
+}
+
 fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
     refuse_links(root)?;
@@ -937,20 +997,21 @@ fn commit(lib: &Library) -> Result<bool, String> {
         let books = lib.db.book_paths().map_err(fail)?;
         export(lib)?;
         exclude_large(lib)?;
-        let added = run(root, "git", &["add", "-A"]);
+        let added = run(root, "git", &["add", "-A"]).and_then(|_| keep_out(root));
         let now: FastSet<_> = lib.db.book_paths().map_err(fail)?.into_iter().collect();
         if books.iter().all(|book| now.contains(book)) {
             added?;
             break;
         }
     }
-    if run(root, "git", &["status", "--porcelain"])?.trim().is_empty() {
+    undo_large_commits(root)?;
+    if run(root, "git", &["diff", "--cached", "--name-only"])?.trim().is_empty() {
         return Ok(false);
     }
     // A machine where git does not know its user still makes the commit.
     let named = run(root, "git", &["config", "user.email"]).is_ok_and(|email| !email.trim().is_empty());
     let who: &[&str] = if named { &[] } else { &["-c", "user.name=Ribbon", "-c", "user.email=ribbon@localhost"] };
-    run(root, "git", &[who, &["commit", "--no-gpg-sign", "-q", "-m", "Back up the library"]].concat())?;
+    run(root, "git", &[who, &["commit", "--no-gpg-sign", "-q", "-m", MESSAGE]].concat())?;
     Ok(true)
 }
 
@@ -1234,6 +1295,48 @@ mod tests {
     }
 
     #[test]
+    fn a_large_file_leaves_the_commits_that_github_does_not_have() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-blocked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let root = scratch.join("library");
+        let git = |args: &[&str]| run(&root, "git", args).unwrap();
+        let grow = |name: &str| fs::File::create(root.join(name)).unwrap().set_len(105_000_000).unwrap();
+        let commit_all = |message: &str| {
+            git(&["add", "-A", "-f"]);
+            git(&["-c", "user.name=Ada", "-c", "user.email=ada@localhost", "commit", "--no-gpg-sign", "-q", "-m", message]);
+        };
+        let files = |commit: &str| run(&root, "git", &["ls-tree", "-r", "--name-only", "-z", commit]).unwrap().replace('\0', "\n");
+        let lib = Library::open(&root).unwrap();
+        fs::create_dir_all(root.join("Sea/Atlas")).unwrap();
+        fs::write(root.join("Sea/Atlas/[Map] caf\u{e9}.pdf"), "small").unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["remote", "add", "origin", "../remote.git"]);
+
+        grow("talk.mp3");
+        commit_all(MESSAGE);
+        assert!(files("HEAD").contains("library.db\n"));
+        save(&lib, 10).unwrap();
+        assert_eq!(git(&["rev-list", "--count", "origin/main"]), "1\n", "the first commit had the large file");
+        assert_eq!(files("origin/main"), ".gitignore\nSea/Atlas/[Map] caf\u{e9}.pdf\nlibrary.json\n");
+
+        grow("Sea/Atlas/[Map] caf\u{e9}.pdf");
+        fs::write(root.join(".gitignore"), "!*.mp3\n").unwrap();
+        commit_all(MESSAGE);
+        fs::write(root.join("notes.txt"), "new").unwrap();
+        save(&lib, 20).unwrap();
+        assert_eq!(git(&["rev-list", "--count", "origin/main"]), "2\n", "a pushed commit stays");
+        assert_eq!(files("origin/main"), ".gitignore\nlibrary.json\nnotes.txt\n");
+        assert!(root.join("talk.mp3").exists() && root.join("Sea/Atlas/[Map] caf\u{e9}.pdf").exists());
+        assert!(!commit(&lib).unwrap());
+
+        commit_all("My own commit");
+        assert!(commit(&lib).unwrap());
+        assert_eq!(git(&["rev-list", "--count", "HEAD"]), "4\n", "a commit of the user stays");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
     fn the_exclude_file_keeps_the_rules_of_the_user() {
         let scratch = std::env::temp_dir().join(format!("ribbon-backup-exclude-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
@@ -1241,12 +1344,12 @@ mod tests {
         let rules = || fs::read_to_string(scratch.join(".git/info/exclude")).unwrap();
         let resize = |name: &str, size: u64| fs::File::create(scratch.join(name)).unwrap().set_len(size).unwrap();
         exclude_large(&lib).unwrap();
-        resize("big.fb2", LARGEST + 1);
-        fs::write(scratch.join(".git/info/exclude"), "private/\n/big.fb2\n*.tmp").unwrap();
+        resize("big.pdf", LARGEST + 1);
+        fs::write(scratch.join(".git/info/exclude"), "private/\n/big.pdf\n*.tmp").unwrap();
         exclude_large(&lib).unwrap();
-        assert_eq!(rules(), format!("private/\n*.tmp\n{LARGE_START}/big.fb2\n{LARGE_END}"));
+        assert_eq!(rules(), format!("private/\n*.tmp\n{LARGE_START}/big.pdf\n{LARGE_END}"));
         fs::write(scratch.join(".git/info/exclude"), rules() + "diary.txt\n").unwrap();
-        resize("big.fb2", 5);
+        resize("big.pdf", 5);
         exclude_large(&lib).unwrap();
         assert_eq!(rules(), "private/\n*.tmp\ndiary.txt\n");
         let _ = fs::remove_dir_all(&scratch);
