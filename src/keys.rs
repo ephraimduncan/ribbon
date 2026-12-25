@@ -1222,4 +1222,27 @@ mod tests {
         assert!(bands(&rt).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn the_text_stays_when_its_layout_does_not_change() {
+        let (dir, mut rt) = reading("paper", Layout::Scroll);
+        settle(&mut rt);
+        for dy in [-900.0, 300.0] {
+            rt.wheel(700.0, 500.0, dy);
+            (0..4).for_each(|_| { rt.frame(0.2); });
+        }
+        open(&mut rt).appearance = true;
+        rt.invalidate();
+        rt.frame(0.2);
+        let block = open(&mut rt).place.block;
+        let top = |rt: &Runtime<App>| rect(rt, &format!("text-b0-{block}"))[1];
+        let before = top(&rt);
+        for (key, stays) in [("Dusk", true), ("Literata", true), ("Auto-scroll", true), ("Inter", false)] {
+            tap(&mut rt, key);
+            settle(&mut rt);
+            assert_eq!((top(&rt) - before).abs() < 0.5, stays, "{key}");
+        }
+        assert_eq!(open(&mut rt).look.paper, crate::reader::Paper::Dusk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

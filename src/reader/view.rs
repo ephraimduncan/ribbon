@@ -53,9 +53,13 @@ pub fn keep_place(s: &mut App) {
 
 fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
     act(s, |r, lib, _| {
+        let before = r.ty();
         f(r);
-        r.retype();
-        r.jump = Some(r.place);
+        // The text stays where it is when its layout does not change.
+        if r.ty() != before {
+            r.retype();
+            r.jump = Some(r.place);
+        }
         r.save_look(lib);
     });
 }
