@@ -1,3 +1,6 @@
+// Without this, a release build opens a console window on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod bible;
 mod book;

@@ -66,3 +66,16 @@ The script signs the app, sends it to Apple for the notarization, and puts `Ribb
 - `assets/bibles`: the text of each version of the Bible, as gzip of JSON. The World English Bible comes from bible.helloao.org. The other versions come from FlowCast, and most of them have a copyright.
 - `fixtures/moby-dick.html`: the first chapters of Moby-Dick from the Standard Ebooks edition (CC0).
 - `fixtures/covers`: the cover or the title page of the first edition of each book. `fixtures/covers/README.md` gives the source of each picture.
+
+## Windows installer
+
+The `Windows` workflow makes the installer on GitHub for each pull request and for each push to `main`. To get it, open a run of the workflow and download `Ribbon-<version>-setup.exe` from the artifacts.
+
+To make the installer on a Windows computer, install [Inno Setup](https://jrsoftware.org/isinfo.php). Then run these commands:
+
+```sh
+cargo build --release --locked
+iscc scripts/windows-installer.iss
+```
+
+The installer has no signature, thus Windows SmartScreen shows a warning when you open it.

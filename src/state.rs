@@ -929,8 +929,8 @@ impl App {
 
     pub fn tilde(&self, path: &Path) -> String {
         match path.strip_prefix(&self.home) {
-            Ok(rest) => format!("~/{}", rest.display()),
-            Err(_) => path.display().to_string(),
+            Ok(rest) if !cfg!(windows) => format!("~/{}", rest.display()),
+            _ => path.display().to_string(),
         }
     }
 
