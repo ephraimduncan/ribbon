@@ -864,15 +864,16 @@ impl Reader {
         out.join("\n")
     }
 
-    pub fn highlight(&mut self, lib: &Library, now: i64) -> Option<i64> {
-        let picked = self.picked.take()?;
+    pub fn highlight(&mut self, lib: &Library, now: i64) -> rusqlite::Result<Option<i64>> {
+        let Some(picked) = &self.picked else { return Ok(None) };
         let (tint, stroke) = self.pen;
-        let mark = Highlight { id: 0, book: self.row.id, start: picked.start, end: picked.end, text: picked.text, note: String::new(), created: now, label: self.label_at(picked.start), page: self.page_number(picked.start) as u32, tint, stroke };
-        let id = lib.db.add_highlight(&mark).ok()?;
+        let mark = Highlight { id: 0, book: self.row.id, start: picked.start, end: picked.end, text: picked.text.clone(), note: String::new(), created: now, label: self.label_at(picked.start), page: self.page_number(picked.start) as u32, tint, stroke };
+        let id = lib.db.add_highlight(&mark)?;
+        self.picked = None;
         self.highlights.push(Highlight { id, ..mark });
         self.highlights.sort_by_key(|h| (h.start, h.end));
         self.undo.push(id);
-        Some(id)
+        Ok(Some(id))
     }
 
     pub fn set_pen(&mut self, lib: &Library, pen: Pen) {
@@ -880,26 +881,24 @@ impl Reader {
         let _ = lib.db.set_setting("pen", &format!("{},{}", pen.0 as u8, pen.1 as u8));
     }
 
-    pub fn repen(&mut self, lib: &Library, id: i64, pen: Pen) {
-        if lib.db.set_pen(id, pen).is_ok()
-            && let Some(mark) = self.highlights.iter_mut().find(|h| h.id == id)
-        {
+    pub fn repen(&mut self, lib: &Library, id: i64, pen: Pen) -> rusqlite::Result<()> {
+        lib.db.set_pen(id, pen)?;
+        if let Some(mark) = self.highlights.iter_mut().find(|h| h.id == id) {
             (mark.tint, mark.stroke) = pen;
         }
+        Ok(())
     }
 
-    pub fn remove_highlight(&mut self, lib: &Library, id: i64) {
-        if lib.db.delete_highlight(id).is_ok() {
-            self.marked = None;
-            self.highlights.retain(|h| h.id != id);
-            self.undo.retain(|u| *u != id);
-        }
+    pub fn remove_highlights(&mut self, lib: &Library, ids: &[i64]) -> rusqlite::Result<()> {
+        lib.db.transaction(|db| ids.iter().try_for_each(|id| db.delete_highlight(*id)))?;
+        self.marked = None;
+        self.highlights.retain(|h| !ids.contains(&h.id));
+        self.undo.retain(|id| !ids.contains(id));
+        Ok(())
     }
 
-    pub fn undo(&mut self, lib: &Library) -> bool {
-        let Some(id) = self.undo.last().copied() else { return false };
-        self.remove_highlight(lib, id);
-        true
+    pub fn undo(&mut self, lib: &Library) -> rusqlite::Result<()> {
+        self.undo.last().copied().map_or(Ok(()), |id| self.remove_highlights(lib, &[id]))
     }
 
     pub fn save_note(&mut self, lib: &Library) -> rusqlite::Result<()> {
@@ -913,19 +912,22 @@ impl Reader {
         Ok(())
     }
 
-    pub fn toggle_bookmark(&mut self, lib: &Library, now: i64) {
+    pub fn remove_bookmark(&mut self, lib: &Library, id: i64) -> rusqlite::Result<()> {
+        lib.db.delete_bookmark(id)?;
+        self.bookmarks.retain(|b| b.id != id);
+        Ok(())
+    }
+
+    pub fn toggle_bookmark(&mut self, lib: &Library, now: i64) -> rusqlite::Result<()> {
         if let Some(id) = self.bookmark_here() {
-            if lib.db.delete_bookmark(id).is_ok() {
-                self.bookmarks.retain(|b| b.id != id);
-            }
-            return;
+            return self.remove_bookmark(lib, id);
         }
         let (_, reading) = self.reading();
         let mark = Bookmark { id: 0, book: self.row.id, place: self.place, label: reading.label, page: reading.page, created: now };
-        if let Ok(id) = lib.db.add_bookmark(&mark) {
-            self.bookmarks.push(Bookmark { id, ..mark });
-            self.bookmarks.sort_by_key(|b| b.place);
-        }
+        let id = lib.db.add_bookmark(&mark)?;
+        self.bookmarks.push(Bookmark { id, ..mark });
+        self.bookmarks.sort_by_key(|b| b.place);
+        Ok(())
     }
 
     pub fn bookmark_here(&self) -> Option<i64> {
@@ -1315,7 +1317,7 @@ mod tests {
         let (dir, lib, mut r) = open("failed", prose(&[&["Call me Ishmael."]]), None);
         let other = rusqlite::Connection::open(dir.join(crate::library::DB_NAME)).unwrap();
         r.picked = Some(Picked { start: Place::default(), end: Place { offset: 4, ..Place::default() }, text: "Call".into() });
-        let highlight = r.highlight(&lib, 1).unwrap();
+        let highlight = r.highlight(&lib, 1).unwrap().unwrap();
         r.note = Some(NoteDraft { highlight, edit: TextEdit::new("mine") });
         r.moved.set(Moved { time: 1_000, progress: 0.0, spare: 0.0 });
         other.execute_batch("CREATE TRIGGER a BEFORE UPDATE ON highlights BEGIN SELECT RAISE(ABORT, 'full'); END; CREATE TRIGGER b BEFORE INSERT ON reading BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();

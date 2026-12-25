@@ -90,11 +90,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if r.bible.open => crate::bible::view::toggle(s, tx),
         Key::Escape if r.zen => view::toggle_zen(s, tx),
         Key::Escape => view::close(s, tx),
-        Key::Command('z') if !event.mods.shift => {
-            if let Some(lib) = &s.lib {
-                r.undo(lib);
-            }
-        }
+        Key::Command('z') if !event.mods.shift => view::keep(s, |r, lib, _| r.undo(lib)),
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
         Key::Command('f') => view::find(s, tx),
         Key::Right | Key::PageDown if paged => view::turn(s, true, tx),
@@ -149,7 +145,7 @@ mod tests {
             let reader = reader.as_mut().unwrap();
             let start = Place { offset, ..Place::default() };
             reader.picked = Some(Picked { start, end: Place { offset: offset + 5, ..start }, text: "words".into() });
-            reader.highlight(lib.as_ref().unwrap(), 1).unwrap();
+            reader.highlight(lib.as_ref().unwrap(), 1).unwrap().unwrap();
         }
         press(&mut rt, Key::Command('z'), false);
         press(&mut rt, Key::Command('z'), true);
@@ -193,7 +189,7 @@ mod tests {
         let reader = reader.as_mut().unwrap();
         let start = reader.place;
         reader.picked = Some(Picked { start, end: Place { offset: 9, ..start }, text: "Paragraph".into() });
-        let highlight = reader.highlight(lib.as_ref().unwrap(), 1).unwrap();
+        let highlight = reader.highlight(lib.as_ref().unwrap(), 1).unwrap().unwrap();
         reader.note = Some(NoteDraft { highlight, edit: TextEdit::new(note) });
         rt.invalidate();
         rt.frame(0.2);
@@ -288,6 +284,14 @@ mod tests {
         rt.frame(0.2);
     }
 
+    fn select(rt: &mut Runtime<App>, from: &str, to: &str) {
+        let (from, to) = (rt.find(from).unwrap(), rt.find(to).unwrap());
+        rt.pointer_down(from.0 - 100.0, from.1);
+        rt.pointer_move(to.0, to.1 + 40.0);
+        rt.pointer_up(to.0, to.1 + 40.0);
+        rt.frame(0.2);
+    }
+
     #[test]
     fn a_scroll_counts_the_words_that_the_user_had_the_time_to_read() {
         let (dir, mut rt) = reading("speed", Layout::Scroll);
@@ -326,7 +330,7 @@ mod tests {
             let (lib, reader) = (lib.as_ref().unwrap(), reader.as_mut().unwrap());
             let here = reader.place;
             reader.place.block = 170;
-            reader.toggle_bookmark(lib, 1);
+            reader.toggle_bookmark(lib, 1).unwrap();
             reader.place = here;
             reader.show_panel(Some(crate::reader::Panel::Bookmarks));
             rt.invalidate();
@@ -365,6 +369,41 @@ mod tests {
             press(&mut rt, Key::Enter, false);
             assert_eq!(open(&mut rt).found.len(), places, "{words}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_written_keeps_the_selection_and_tells_the_user() {
+        let (dir, mut rt) = reading("full", Layout::Scroll);
+        settle(&mut rt);
+        let block = open(&mut rt).place.block + 1;
+        let other = rusqlite::Connection::open(dir.join(crate::library::DB_NAME)).unwrap();
+        let refuse = |what: &str| other.execute_batch(&format!("CREATE TRIGGER a BEFORE {what} BEGIN SELECT RAISE(ABORT, 'full'); END;")).unwrap();
+        let let_in = || other.execute_batch("DROP TRIGGER a;").unwrap();
+
+        refuse("INSERT ON highlights");
+        select(&mut rt, &format!("b0-{block}"), &format!("b0-{block}"));
+        for item in ["tint-Green", "menu-note"] {
+            tap(&mut rt, item);
+            assert!(rt.state.notice.take().is_some());
+            assert!(rt.find("selection-menu").is_some() && open(&mut rt).note.is_none());
+        }
+        let_in();
+        tap(&mut rt, "tint-Green");
+        assert_eq!((open(&mut rt).highlights.len(), &rt.state.notice), (1, &None));
+
+        refuse("DELETE ON highlights");
+        press(&mut rt, Key::Command('z'), false);
+        assert_eq!(open(&mut rt).highlights.len(), 1);
+        assert!(rt.state.notice.take().is_some());
+        let_in();
+
+        refuse("INSERT ON bookmarks");
+        open(&mut rt).show_bar();
+        rt.invalidate();
+        rt.frame(0.2);
+        tap(&mut rt, "tool-bookmark");
+        assert!(rt.state.notice.take().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

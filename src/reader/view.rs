@@ -28,7 +28,7 @@ pub(crate) fn act(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64)) {
 }
 
 /// Runs a change that writes to the library, and tells the user when the write fails.
-fn keep(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64) -> rusqlite::Result<()>) {
+pub(crate) fn keep(s: &mut App, f: impl FnOnce(&mut Reader, &Library, i64) -> rusqlite::Result<()>) {
     let mut kept = Ok(());
     act(s, |r, lib, now| kept = f(r, lib, now));
     if let Err(e) = kept {
@@ -186,7 +186,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
                 r.appearance = false;
             }
         }))
-        .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
+        .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| keep(s, |r, lib, now| r.toggle_bookmark(lib, now))))
         .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).on_press_tx(bible::view::toggle)))
         .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
             keep(s, |r, lib, now| r.save(lib, now));
@@ -339,25 +339,23 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
     let colours = Tint::ALL.into_iter().map(|t| {
         tint_dot(t, (tint, stroke))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                act(s, |r, lib, now| {
+                keep(s, |r, lib, now| {
                     r.set_pen(lib, (t, stroke));
                     match on {
                         Some(id) => r.repen(lib, id, (t, stroke)),
-                        None => drop(r.highlight(lib, now)),
+                        None => r.highlight(lib, now).map(drop),
                     }
                 });
                 if on.is_none() {
-                    tx.clear_text_selection();
+                    drop_selection(s, tx);
                 }
             })
     });
     let strokes = Stroke::ALL.into_iter().map(|st| {
         stroke_letter(st, (tint, stroke)).on_press(move |s: &mut App| {
-            act(s, |r, lib, _| {
+            keep(s, |r, lib, _| {
                 r.set_pen(lib, (tint, st));
-                if let Some(id) = on {
-                    r.repen(lib, id, (tint, st));
-                }
+                on.map_or(Ok(()), |id| r.repen(lib, id, (tint, st)))
             })
         })
     });
@@ -371,13 +369,14 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
         let under: Vec<i64> = r.picked.iter().flat_map(|picked| r.highlights.iter().filter(move |h| h.start.chapter == picked.start.chapter && h.start < picked.end && picked.start < h.end)).map(|h| h.id).collect();
         return bar.keeps_text_selection()
             .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
-                act(s, |r, lib, now| {
-                    if let Some(id) = r.highlight(lib, now) {
-                        r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new("") });
-                    }
+                keep(s, |r, lib, now| {
+                    r.note = r.highlight(lib, now)?.map(|highlight| NoteDraft { highlight, edit: TextEdit::new("") });
+                    Ok(())
                 });
-                tx.clear_text_selection();
-                tx.focus("note", false);
+                drop_selection(s, tx);
+                if s.reader.as_ref().is_some_and(|r| r.note.is_some()) {
+                    tx.focus("note", false);
+                }
             }))
             .child(ui::bar_item("menu-copy", "Copy").on_press_tx(|s: &mut App, tx: &mut Tx| {
                 if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
@@ -392,13 +391,12 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                 tx.clear_text_selection();
             }))
             .children((!under.is_empty()).then(|| ui::bar_item("menu-remove", "Remove highlight").on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                act(s, |r, lib, _| {
-                    for id in &under {
-                        r.remove_highlight(lib, *id);
-                    }
+                keep(s, |r, lib, _| {
+                    r.remove_highlights(lib, &under)?;
                     r.picked = None;
+                    Ok(())
                 });
-                tx.clear_text_selection();
+                drop_selection(s, tx);
             })))
             .children(passage.map(|passage| {
                 let item = ui::bar_item("menu-bible", &format!("Open {}", passage.label())).on_press_tx(move |s: &mut App, tx: &mut Tx| bible::view::open(s, passage.clone(), tx));
@@ -419,7 +417,7 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                 r.marked = None;
             }
         }))
-        .child(ui::bar_item("menu-remove", "Remove").on_press(move |s: &mut App| act(s, |r, lib, _| r.remove_highlight(lib, id))))
+        .child(ui::bar_item("menu-remove", "Remove").on_press(move |s: &mut App| keep(s, |r, lib, _| r.remove_highlights(lib, &[id]))))
         .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
             let outside = at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h;
             match s.reader.as_mut().filter(|_| outside) {
@@ -427,6 +425,13 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                 None => tx.live_only(),
             }
         })
+}
+
+/// Takes the selection away when its words are marked. After a failed write it stays, so that the user can try again.
+fn drop_selection(s: &App, tx: &mut Tx) {
+    if s.reader.as_ref().is_none_or(|r| r.picked.is_none()) {
+        tx.clear_text_selection();
+    }
 }
 
 pub(crate) fn tint_dot(tint: Tint, pen: Pen) -> El {
@@ -844,11 +849,7 @@ fn bookmarks(r: &Reader, p: &Palette) -> El {
             .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
                 tx.popup_menu(PopupMenu::new().item(PopupItem::new("remove", "Remove bookmark")), press, move |s: &mut App, picked, _| {
                     if picked.is_some() {
-                        act(s, |r, lib, _| {
-                            if lib.db.delete_bookmark(id).is_ok() {
-                                r.bookmarks.retain(|b| b.id != id);
-                            }
-                        });
+                        keep(s, |r, lib, _| r.remove_bookmark(lib, id));
                     }
                 });
             })
@@ -892,8 +893,8 @@ fn marked(r: &Reader, p: &Palette) -> El {
                         let colours = Tint::ALL.into_iter().fold(PopupMenu::new(), |menu, t| menu.item(PopupItem::new(format!("tint:{}", t as u8), t.name()).checked(t == pen.0)));
                         let strokes = Stroke::ALL.into_iter().fold(PopupMenu::new(), |menu, st| menu.item(PopupItem::new(format!("stroke:{}", st as u8), st.name()).checked(st == pen.1)));
                         let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).submenu("Colour", colours).submenu("Style", strokes).separator().item(PopupItem::new("remove", "Remove highlight"));
-                        tx.popup_menu(menu, press, move |s: &mut App, picked, _| act(s, |r, lib, _| match picked.as_deref().map(|picked| picked.split_once(':').unwrap_or((picked, ""))) {
-                            Some(("remove", _)) => r.remove_highlight(lib, id),
+                        tx.popup_menu(menu, press, move |s: &mut App, picked, _| keep(s, |r, lib, _| match picked.as_deref().map(|picked| picked.split_once(':').unwrap_or((picked, ""))) {
+                            Some(("remove", _)) => r.remove_highlights(lib, &[id]),
                             Some(("tint", n)) => r.repen(lib, id, (n.parse().ok().and_then(|n: usize| Tint::ALL.get(n).copied()).unwrap_or(pen.0), pen.1)),
                             Some(("stroke", n)) => r.repen(lib, id, (pen.0, n.parse().ok().and_then(|n: usize| Stroke::ALL.get(n).copied()).unwrap_or(pen.1))),
                             Some(_) if r.note.is_none() => {
@@ -902,8 +903,9 @@ fn marked(r: &Reader, p: &Palette) -> El {
                                     let start = mark.start;
                                     r.go(start);
                                 }
+                                Ok(())
                             }
-                            _ => {}
+                            _ => Ok(()),
                         }));
                     })
             },
