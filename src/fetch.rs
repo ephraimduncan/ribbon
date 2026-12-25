@@ -3,7 +3,7 @@ use crate::book::html::{self, Token};
 use crate::library::db::BookRow;
 use crate::library::search::fold;
 use crate::state::{App, decode};
-use crate::theme::{self, Palette, RADIUS_COVER, RADIUS_SHEET, face, italic, tabular};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_COVER, RADIUS_SHEET, face, italic, tabular};
 use crate::ui;
 use crate::views;
 use icu_normalizer::ComposingNormalizerBorrowed;
@@ -20,6 +20,8 @@ pub const APPLE_BOOKS: &str = "Apple Books";
 pub const GOODREADS: &str = "Goodreads";
 pub const OPEN_LIBRARY: &str = "Open Library";
 pub const LIBGEN: &str = "Library Genesis";
+/// The room beside the scrolled part of the dialog for the rings around its first cover.
+const RINGS: f32 = 6.0;
 /// Library Genesis mirrors come and go.
 const LIBGEN_SITE: &str = "https://libgen.li";
 pub const AGENT: &str = concat!("Ribbon/", env!("CARGO_PKG_VERSION"), " (ebook reader)");
@@ -323,14 +325,14 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
         };
         found_here = found_here.child(text(words).font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
     }
-    let found_here = found_here.scroll(ScrollSpec::default()).shrink().min_h(0.0);
+    let found_here = found_here.mx(-RINGS).px(RINGS).scroll(ScrollSpec::default()).shrink().min_h(0.0);
     let found_here = if many { found_here.grow(1.0) } else { found_here };
     let count = job.matches.len();
     let more = if job.waiting > 0 { ", searching…" } else { "" };
     let place = if count > 0 { format!("Match {} of {count}{more}", job.pick + 1) } else { String::new() };
     let mut counter = row().key("match-count").h(32.0).center_y().child(text(place).font(tabular(face(13.0, 400.0, 16.0))).color(p.label));
     if count > 1 {
-        counter = counter.role("button").label("Next match").on_press(|s: &mut App| step_match(s, 1));
+        counter = counter.role("button").label("Next match").radius(RADIUS_CONTROL).focusable(true).focus_ring(2.0, 2.0, p.ink).on_press(|s: &mut App| step_match(s, 1));
     }
     let mut buttons = row().gap(12.0).child(ui::button("skip", "Skip", s).on_press(next));
     if found.is_some() {
@@ -346,25 +348,29 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
 
 fn covers(s: &App, job: &Job, found: &Match, p: &Palette) -> El {
     let chosen = |on: bool, frame: El| if on { frame.box_shadow(theme::ring(2.0, p.wall)).box_shadow(theme::ring(4.0, p.ink)) } else { frame };
-    let tile = |key: &'static str, picture: El, caption: &str, on: bool, take: bool| {
+    let picture = job.covers.get(job.pick).and_then(Option::as_ref);
+    let tile = |key: &'static str, picture: El, caption: &str, on: bool| {
         col().key(key).role("radio").checked(on).w(96.0).gap(10.0)
             .child(chosen(on, el().size(96.0, 144.0).radius(RADIUS_COVER).child(picture)))
             .child(text(caption).font(face(12.0, 400.0, 16.0)).color(if on { p.ink } else { p.label }))
-            .on_press(move |s: &mut App| {
-                if let Some(job) = s.fetch.as_mut().and_then(|f| f.jobs.get_mut(f.at)) {
-                    job.take_cover = take;
-                }
-            })
     };
-    let mut choices = row().gap(24.0);
-    if let Some(Some(pixels)) = job.covers.get(job.pick) {
-        let picture = el().size(96.0, 144.0).pixels_fit(pixels, rune::SurfaceFit::Fill).clip_rounded(RADIUS_COVER);
-        choices = choices.child(tile("cover-found", picture, found.source, job.take_cover, true));
-    }
+    let choice = |tile: El, take: bool| {
+        tile.focusable(true).focus_ring(2.0, 4.0, p.ink).focus_ring_radius(RADIUS_CONTROL).on_press(move |s: &mut App| {
+            if let Some(job) = s.fetch.as_mut().and_then(|f| f.jobs.get_mut(f.at)) {
+                job.take_cover = take;
+            }
+        })
+    };
     let has = job.book.has_cover;
     let mine = views::cover(s, &job.book, 96.0, 144.0, false);
-    let kept = !job.take_cover || !matches!(job.covers.get(job.pick), Some(Some(_)));
-    choices = choices.child(tile("cover-kept", mine, if has { "In your library" } else { "None in the file" }, kept, false));
+    let mine = tile("cover-kept", mine, if has { "In your library" } else { "None in the file" }, !job.take_cover || picture.is_none());
+    let mut choices = row().gap(24.0);
+    if let Some(pixels) = picture {
+        let picture = el().size(96.0, 144.0).pixels_fit(pixels, rune::SurfaceFit::Fill).clip_rounded(RADIUS_COVER);
+        choices = choices.child(choice(tile("cover-found", picture, found.source, job.take_cover), true)).child(choice(mine, false));
+    } else {
+        choices = choices.child(mine);
+    }
     col().gap(12.0).child(text("Cover").font(italic(12.0, 16.0)).color(p.label)).child(choices)
 }
 
@@ -377,23 +383,26 @@ fn fields(job: &Job, found: &Match, p: &Palette) -> El {
     let dash = |value: String| if value.is_empty() { "—".to_string() } else { value };
     let rows = FIELDS.iter().enumerate().map(|(i, name)| {
         let value = found.field(i);
-        let on = job.take[i] && !value.is_empty();
+        let empty = value.is_empty();
+        let on = job.take[i] && !empty;
         let long = *name == "Description";
-        let found_cell = if value.is_empty() {
+        let found_cell = if empty {
             text("Nothing found").font(face(13.0, 400.0, 16.0)).color(p.label)
         } else {
             text(value).font(face(13.0, 400.0, if long { 19.0 } else { 16.0 })).color(p.ink).wrap().max_lines(if long { 6 } else { 2 })
         };
-        let line = row().key(format!("field-{name}")).role("checkbox").checked(on).min_h(38.0).gap(16.0).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        let mut line = row().key(format!("field-{name}")).min_h(38.0).gap(16.0).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
             .child(ui::checkbox(on))
             .child(text(*name).font(italic(12.0, 16.0)).color(p.label).w(88.0))
             .child(text(dash(held(&job.book, i))).font(face(13.0, 400.0, 16.0)).color(p.label).w(150.0).truncate())
-            .child(found_cell.grow(1.0).min_w(0.0))
-            .on_press(move |s: &mut App| {
+            .child(found_cell.grow(1.0).min_w(0.0));
+        if !empty {
+            line = line.role("checkbox").checked(on).focusable(true).focus_ring(2.0, 2.0, p.ink).focus_ring_radius(RADIUS_CONTROL).on_press(move |s: &mut App| {
                 if let Some(job) = s.fetch.as_mut().and_then(|f| f.jobs.get_mut(f.at)) {
                     job.take[i] = !job.take[i];
                 }
             });
+        }
         if long { line.items_start().py(10.0) } else { line.center_y() }
     });
     col().key("fields").child(head).children(rows)

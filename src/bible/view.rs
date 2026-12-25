@@ -305,7 +305,7 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
 fn books(r: &Reader, p: &Palette) -> El {
     let here = r.bible.place.book;
     let book = |i: usize| {
-        let line = row().key(format!("bible-book-{i}")).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL)
+        let line = row().key(format!("bible-book-{i}")).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).focusable(true).focus_ring(2.0, -2.0, p.ink)
             .child(text(BOOKS[i].name).font(face(13.0, if i == here { 500.0 } else { 400.0 }, 16.0)).color(p.ink))
             .child(ui::leader(p))
             .child(text(BOOKS[i].chapters.to_string()).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
@@ -333,7 +333,7 @@ fn part(title: &str, p: &Palette) -> El {
 }
 
 fn cell(number: u16, here: bool, p: &Palette) -> El {
-    let cell = row().key(format!("bible-cell-{number}")).role("button").size(CELL, 32.0).center().radius(RADIUS_CONTROL)
+    let cell = row().key(format!("bible-cell-{number}")).role("button").size(CELL, 32.0).center().radius(RADIUS_CONTROL).focusable(true).focus_ring(2.0, -2.0, p.ink)
         .child(text(number.to_string()).font(tabular(face(13.0, if here { 500.0 } else { 400.0 }, 16.0))).color(p.ink));
     if here { cell.fill(p.plinth) } else { cell.hover_fill(p.hover()) }
 }
