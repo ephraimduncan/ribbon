@@ -615,4 +615,17 @@ mod tests {
         assert_eq!((open(&mut rt).swipe, open(&mut rt).place), (0.0, place));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn statistics_stop_the_auto_scroll() {
+        let (dir, mut rt) = reading("stats", Layout::AutoScroll);
+        settle(&mut rt);
+        rt.pointer_move(700.0, 20.0);
+        rt.frame(0.2);
+        open(&mut rt).auto = true;
+        tap(&mut rt, "tool-stats");
+        assert!(rt.state.sheet.is_some());
+        assert!(!open(&mut rt).auto);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -195,7 +195,10 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| keep(s, |r, lib, now| r.toggle_bookmark(lib, now))))
         .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).on_press_tx(bible::view::toggle)))
         .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
-            keep(s, |r, lib, now| r.save(lib, now));
+            keep(s, |r, lib, now| {
+                r.pause();
+                r.save(lib, now)
+            });
             s.refresh();
             s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
         }))
@@ -524,6 +527,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut App| {
                         if let Some(r) = &mut s.reader {
+                            r.pause();
                             r.zoomed = Some(opened.clone());
                         }
                     }),
