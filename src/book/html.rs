@@ -1938,6 +1938,7 @@ impl<'a, 's> Builder<'a, 's> {
             let mut i = 0usize;
             let before_len = self.text.len();
             let mut marker_added = 0usize;
+            let mut had_non_ws = false;
             if let Some(&last) = self.text.as_bytes().last()
                 && (matches!(last, b'.' | b'!' | b'?' | b'"' | b'\'' | b')' | b'A'..=b'Z') || last >= 0x80)
             {
@@ -1972,10 +1973,10 @@ impl<'a, 's> Builder<'a, 's> {
                         break;
                     }
                     self.text.push(c);
+                    had_non_ws = true;
                     steps += 1;
                 }
             }
-            let mut had_non_ws = self.text.len() > before_len && !self.text[before_len..].bytes().all(|b| b == b' ');
             while i < len {
                 let b = bytes[i];
                 if b <= b' ' && b.is_ascii_whitespace() {
@@ -2756,6 +2757,9 @@ mod tests {
         let p = blocks("<p>He fed them all.A small lunch! <b>I</b> say, “You!”Then he left.Whoever has a Ph.D or a B.Sc knows www.Example.com.</p>");
         assert_eq!(p.blocks[0].text, "He fed them all. A small lunch! I say, “You!” Then he left. Whoever has a Ph.D or a B.Sc knows www.Example.com.");
         assert_eq!(&p.blocks[0].text[p.blocks[0].marks[0].range.clone()], "I");
+        for (page, text) in [("Il a fini.<b>É</b>coute-moi.", "Il a fini. Écoute-moi."), ("Er kam an.<i>&Uuml;</i>ber Nacht.", "Er kam an. Über Nacht."), ("Он ушёл.О<a id='p'></a>на осталась.", "Он ушёл. Она осталась.")] {
+            assert_eq!(blocks(&format!("<p>{page}</p>")).blocks[0].text, text);
+        }
     }
 
     #[test]
