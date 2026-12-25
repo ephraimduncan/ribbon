@@ -194,6 +194,15 @@ pub(super) fn main(key: &'static str, gap: f32) -> El {
     col().key(key).grow(1.0).min_w(0.0).h_full().pl(56.0).pr(56.0 - PAGE_INSET).pt(20.0 - PAGE_INSET).gap(gap)
 }
 
+/// Keeps the width of this element as the width of the page.
+pub(super) fn measured(e: El) -> El {
+    e.on_layout(|s: &mut App, [_, _, w, _]| {
+        if w > 0.0 && (s.page_width.get() - w).abs() > 1.0 {
+            s.page_width.set(w);
+        }
+    })
+}
+
 fn empty(s: &App, p: &Palette) -> El {
     let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
     let (title, more) = if s.data.unread {
@@ -224,21 +233,15 @@ fn cover_cols(width: f32) -> usize {
 fn covers(s: &App, p: &Palette) -> El {
     let (shown, shown_rev, hero) = s.shown_with_hero();
     let rest_count = shown.len() - usize::from(hero.is_some());
-    let cols = cover_cols(s.covers_width.get());
+    let cols = cover_cols(s.page_width.get());
     let grid_rows = rest_count.div_ceil(cols);
     let header_rows = if hero.is_some() { 2 } else { 1 };
     let total_rows = header_rows + grid_rows;
     let hero_id = hero.map(|(_, i)| s.data.books[i].id);
     let version = (shown_rev, cols, hero_id);
-    let list = col()
-        .key("grid")
+    let list = measured(col().key("grid"))
         .w_full()
         .pb(56.0)
-        .on_layout(|s: &mut App, [_, _, w, _]| {
-            if w > 0.0 && (s.covers_width.get() - w).abs() > 1.0 {
-                s.covers_width.set(w);
-            }
-        })
         .growth(GrowthSpec::default())
         .virtual_overscan(0.5, 0.25)
         .virtual_rows_version(version)
@@ -255,7 +258,7 @@ fn covers(s: &App, p: &Palette) -> El {
                     return Cow::Borrowed("sort-bar");
                 }
                 let r = i - header;
-                let cols = cover_cols(s.covers_width.get());
+                let cols = cover_cols(s.page_width.get());
                 let first_pos = r * cols;
                 let shown_pos = match hero {
                     Some((hp, _)) if first_pos >= hp => first_pos + 1,
@@ -314,7 +317,7 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
         return row().w_full().pb(20.0).items_start().child(sort);
     }
     let r = i - header;
-    let cols = cover_cols(s.covers_width.get());
+    let cols = cover_cols(s.page_width.get());
     let rest_count = shown.len() - usize::from(hero.is_some());
     let last_row = r + 1 >= rest_count.div_ceil(cols);
     let start = r * cols;

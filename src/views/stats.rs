@@ -184,14 +184,14 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         let cell = row().grow(1.0).min_w(0.0).h(14.0);
         match DAYS - 1 - i {
             0 => cell.justify_end().child(text("Today").font(small).color(p.ink).nowrap()),
-            ago if ago % 7 == 0 => cell.justify_center().child(text(date(day_of(i), today)).font(small).color(p.label).nowrap()),
+            ago if ago % 7 == 0 => cell.justify_center().child(text(day_as(day_of(i), "%-d %b")).font(small).color(p.label).nowrap()),
             _ => cell,
         }
     });
     let total: i64 = seconds.iter().sum();
     let days_read = seconds.iter().filter(|read| **read > 0).count().max(1) as i64;
     let said = match pointed.and_then(|day| Some((day, *seconds.get(usize::try_from(day - day_of(0)).ok()?)?))) {
-        Some((day, read)) => text(format!("{} · {}", weekday(day), span(read))).color(p.ink),
+        Some((day, read)) => text(format!("{} · {}", day_as(day, "%a %-d %b"), span(read))).color(p.ink),
         None if total == 0 => text("No reading counted yet").color(p.label),
         None => text(format!("{} · {} on a day of reading", span(total), span(total / days_read))).color(p.label),
     };
@@ -203,8 +203,8 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         .child(row().pr(GUTTER).children(dates))
 }
 
-fn weekday(day: i32) -> String {
-    chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format("%a %-d %b").to_string()).unwrap_or_default()
+fn day_as(day: i32, format: &str) -> String {
+    chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format(format).to_string()).unwrap_or_default()
 }
 
 pub fn page(s: &App, p: &Palette) -> El {
@@ -234,25 +234,26 @@ pub fn page(s: &App, p: &Palette) -> El {
             },
             move |s: &App, i| stats_row(s, i, today),
         );
-    // A window too narrow for the table scrolls the page sideways.
+    // A window too narrow for the table scrolls it sideways. The figures and the chart keep the width of the page.
     let sheet = col().grow(1.0).min_w(TABLE).h_full().child(list).scroll(ScrollSpec::default());
     super::library::main("stats", 28.0)
         .child(col().gap(12.0)
             .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)))
             .children(notice(s)))
-        .child(row().key("stats-scroll").w_full().grow(1.0).min_h(0.0).scroll_x().child(sheet))
+        .child(super::library::measured(row().key("stats-scroll")).w_full().grow(1.0).min_h(0.0).scroll_x().child(sheet))
 }
 
-const TITLE: f32 = 168.0;
+const TITLE: f32 = 154.0;
 /// The columns after the title, each with its width and its least width in a narrow window.
-const COLUMNS: [(&str, f32, f32); 6] = [("Time", 120.0, 84.0), ("Words a minute", 130.0, 100.0), ("Words", 100.0, 64.0), ("Days", 64.0, 40.0), ("Progress", 84.0, 60.0), ("Last read", 84.0, 84.0)];
+const COLUMNS: [(&str, f32, f32); 6] = [("Time", 120.0, 90.0), ("Words a minute", 130.0, 100.0), ("Words", 100.0, 72.0), ("Days", 64.0, 40.0), ("Progress", 84.0, 60.0), ("Last read", 84.0, 84.0)];
 /// The least width of a row.
-const TABLE: f32 = 16.0 + TITLE + 84.0 + 100.0 + 64.0 + 40.0 + 60.0 + 84.0;
+const TABLE: f32 = 16.0 + TITLE + 90.0 + 100.0 + 72.0 + 40.0 + 60.0 + 84.0;
 
 fn stats_row(s: &App, i: usize, today: i32) -> El {
     let p = Palette::day();
     let st = s.stats_view(today);
     if i == 0 {
+        let width = s.page_width.get();
         let figures = memo("stats-figures", st.rev, || {
             let speed = (st.total_seconds >= 60 && st.total_words > 0).then(|| st.total_words * 60 / st.total_seconds);
             // Four in a line, or less if the window is too narrow.
@@ -268,14 +269,15 @@ fn stats_row(s: &App, i: usize, today: i32) -> El {
         });
         let foot = memo("stats-table-head", st.books.is_empty(), || {
             if st.books.is_empty() {
-                return text("Ribbon counts the time from one page turn to the next. Read for a while, and the figures of each book show here.").font(face(13.0, 400.0, 19.0)).color(p.label).w(520.0).wrap();
+                return text("Ribbon counts the time from one page turn to the next. Read for a while, and the figures of each book show here.").font(face(13.0, 400.0, 19.0)).color(p.label).max_w(520.0).wrap();
             }
             let head = |name: &str| text(name).font(italic(13.0, 16.0)).color(p.label);
             row().h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
                 .child(head("Book").grow(1.0).min_w(TITLE))
                 .children(COLUMNS.map(|(name, width, least)| head(name).w(width).shrink().min_w(least)))
         });
-        return col().w_full().gap(40.0).child(figures).child(chart_days(&st.days_30, today, s.pointed.filter(|_| s.sheet.is_none()), &p)).child(foot);
+        let chart = chart_days(&st.days_30, today, s.pointed.filter(|_| s.sheet.is_none()), &p);
+        return col().w_full().gap(40.0).child(col().max_w(width).child(figures)).child(chart.max_w(width)).child(foot);
     }
     let Some(stat) = st.books.get(i - 1) else { return el() };
     let book = &s.data.books[stat.book_idx];
