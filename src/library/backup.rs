@@ -24,6 +24,8 @@ const ABOUT_BOOKS: [&str; 5] = ["books", "columns", "tags", "cells", "shelves"];
 const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_index", "description", "published", "translator"];
 /// GitHub takes no file larger than 100 MB.
 const LARGEST: u64 = 95_000_000;
+const LARGE_START: &str = "# Ribbon: files that are too large for GitHub\n";
+const LARGE_END: &str = "# Ribbon: end\n";
 /// Most disks take no file name longer than 255 bytes.
 const LONGEST_NAME: usize = 255;
 const SIGN_IN: &str = "Sign in to GitHub first: run gh auth login in a terminal.";
@@ -883,12 +885,16 @@ fn refuse_links(root: &Path) -> Result<(), String> {
     }
 }
 
+fn read_rules(file: &Path) -> Result<String, String> {
+    match fs::read_to_string(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        read => read.map_err(|e| format!("Could not read {}: {e}", file.display())),
+    }
+}
+
 fn ignore_database(root: &Path) -> Result<(), String> {
     let file = root.join(".gitignore");
-    let mut text = match fs::read_to_string(&file) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        read => read.map_err(|e| format!("Could not read {}: {e}", file.display()))?,
-    };
+    let mut text = read_rules(&file)?;
     for name in DB_FILES.into_iter().chain([".DS_Store"]) {
         if !text.lines().any(|line| line == name) {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -901,6 +907,27 @@ fn ignore_database(root: &Path) -> Result<(), String> {
     write_if_changed(&file, text.as_bytes())
 }
 
+fn exclude_large(lib: &Library) -> Result<(), String> {
+    let folder = lib.root.join(".git/info");
+    // Git makes this folder from a template, and the user can have a different one.
+    fs::create_dir_all(&folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+    let file = folder.join("exclude");
+    let large: String = lib.files().iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| exclude(&lib.relative(file))).collect();
+    let text = read_rules(&file)?;
+    let mut rules = match text.split_once(LARGE_START) {
+        Some((before, rest)) => before.to_string() + rest.split_once(LARGE_END).map_or(rest, |(_, after)| after),
+        // Ribbon 0.2.0 wrote its lines with no marks.
+        None => text.split_inclusive('\n').filter(|line| !large.split_inclusive('\n').any(|own| own == *line)).collect(),
+    };
+    if !large.is_empty() {
+        if !rules.is_empty() && !rules.ends_with('\n') {
+            rules.push('\n');
+        }
+        rules = rules + LARGE_START + &large + LARGE_END;
+    }
+    write_if_changed(&file, rules.as_bytes())
+}
+
 fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
     refuse_links(root)?;
@@ -909,8 +936,7 @@ fn commit(lib: &Library) -> Result<bool, String> {
     loop {
         let books = lib.db.book_paths().map_err(fail)?;
         export(lib)?;
-        let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| exclude(&lib.relative(&file)));
-        write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
+        exclude_large(lib)?;
         let added = run(root, "git", &["add", "-A"]);
         let now: FastSet<_> = lib.db.book_paths().map_err(fail)?.into_iter().collect();
         if books.iter().all(|book| now.contains(book)) {
@@ -1204,6 +1230,25 @@ mod tests {
         run(&scratch, "git", &["init", "-q", "-b", "main"]).unwrap();
         commit(&lib).unwrap();
         assert_eq!(run(&scratch, "git", &["ls-files", "*.fb2"]).unwrap(), "");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn the_exclude_file_keeps_the_rules_of_the_user() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-exclude-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        let rules = || fs::read_to_string(scratch.join(".git/info/exclude")).unwrap();
+        let resize = |name: &str, size: u64| fs::File::create(scratch.join(name)).unwrap().set_len(size).unwrap();
+        exclude_large(&lib).unwrap();
+        resize("big.fb2", LARGEST + 1);
+        fs::write(scratch.join(".git/info/exclude"), "private/\n/big.fb2\n*.tmp").unwrap();
+        exclude_large(&lib).unwrap();
+        assert_eq!(rules(), format!("private/\n*.tmp\n{LARGE_START}/big.fb2\n{LARGE_END}"));
+        fs::write(scratch.join(".git/info/exclude"), rules() + "diary.txt\n").unwrap();
+        resize("big.fb2", 5);
+        exclude_large(&lib).unwrap();
+        assert_eq!(rules(), "private/\n*.tmp\ndiary.txt\n");
         let _ = fs::remove_dir_all(&scratch);
     }
 
