@@ -751,6 +751,7 @@ impl Reader {
             while !block.text.is_char_boundary(from) {
                 from += 1;
             }
+            let from = word_start(&block.text, from);
             let rest = &block.text[from..];
             let truncated = rest.chars().nth(170).is_some();
             let line: String = rest.chars().take(170).collect();
@@ -1065,6 +1066,16 @@ fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), ha
     Type { family, size: look.size, line: look.line(), column: spread.column, justify: look.justify, page, tallest }
 }
 
+/// The start of the word around an offset. Text without spaces between words stays where it is.
+fn word_start(text: &str, at: usize) -> usize {
+    const LONGEST: usize = 40;
+    if !text[at..].starts_with(char::is_alphanumeric) {
+        return at;
+    }
+    let start = text[..at].rfind(|c: char| !c.is_alphanumeric()).map_or(0, |i| i + text[i..].chars().next().map_or(0, char::len_utf8));
+    if text[start..at].chars().count() > LONGEST { at } else { start }
+}
+
 pub fn parse_key(key: &str) -> Option<(usize, usize)> {
     let (chapter, block) = key.rsplit_once('b')?.1.split_once('-')?;
     Some((chapter.parse().ok()?, block.parse().ok()?))
@@ -1236,6 +1247,17 @@ mod tests {
         let labels = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(chapter, block)| r.label_at(Place { chapter, block, offset: 0 }));
         assert_eq!(labels, ["Cover", "One", "Two", "Late"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_excerpt_starts_with_a_whole_word() {
+        assert_eq!(word_start("of regulating the", 6), 3);
+        assert_eq!(word_start("regulating", 3), 0);
+        assert_eq!(word_start("“regulating", 6), 3);
+        assert_eq!(word_start("of regulating the", 14), 14);
+        assert_eq!(word_start("a well-known man", 7), 7);
+        let unspaced = "字".repeat(100);
+        assert_eq!(word_start(&unspaced, 240), 240);
     }
 
     #[test]
