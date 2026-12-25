@@ -225,6 +225,13 @@ struct StatsCache {
     rev: u64,
 }
 
+/// The books that the pointer carries to a shelf.
+pub struct Carried {
+    pub books: Vec<BookId>,
+    pub at: [f32; 2],
+    pub over: Option<String>,
+}
+
 pub struct App {
     pub now: i64,
     pub screen: Screen,
@@ -244,6 +251,7 @@ pub struct App {
     pub shelf: Option<String>,
     pub selected: BTreeSet<BookId>,
     pub anchor: Option<BookId>,
+    pub carried: Option<Carried>,
     pub pointed: Option<i32>,
     pub folded: BTreeSet<String>,
     covers: RefCell<CoverCache>,
@@ -306,6 +314,7 @@ impl App {
             shelf: None,
             selected: BTreeSet::new(),
             anchor: None,
+            carried: None,
             pointed: None,
             folded: BTreeSet::new(),
             covers: RefCell::new(CoverCache::default()),

@@ -57,6 +57,10 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 
 To stop the zen mode, press Escape or press **Zen** again. Then the window goes out of full screen. Cmd-Shift-F also starts and stops the zen mode. On macOS, the **View** menu has the item **Zen Mode**.
 
+## Shelves
+
+To move a book to a shelf, drag its cover to the shelf in the sidebar. In the table, drag the row of the book. If the book is one of the selected books, all of the selected books move. **Not on a shelf** removes a book from its shelf. **Move to shelf** in the menu of a book does the same.
+
 ## Zoom
 
 Cmd-Plus and Cmd-Minus make all of the window larger or smaller, from 80% to 130%. Cmd-0 sets it back to 100%. On macOS, the **View** menu has the same three items. The text of a book also becomes larger, in addition to the size that you set in the reader. The library keeps the zoom.

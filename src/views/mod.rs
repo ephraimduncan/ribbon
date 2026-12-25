@@ -33,7 +33,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(sheet) = &s.sheet {
         window = window.child(sheets::view(s, sheet));
     }
-    window
+    window.children(library::carried(s))
 }
 
 pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
