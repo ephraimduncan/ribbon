@@ -89,12 +89,12 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             chapter.title = entry.title.clone();
         }
     }
-    let opening = || book.chapters.iter().take(3).find_map(|c| match c.blocks.as_slice() {
+    let opening = book.chapters.iter().take(3).find_map(|c| match c.blocks.as_slice() {
         [only] => only.image.clone(),
         _ => None,
     });
-    let cover = package.cover.clone().or_else(opening);
-    book.cover = cover.and_then(|path| inline_picture(&path).or_else(|| bytes_of(&mut zip, &path)));
+    let covers = [package.cover.clone(), opening, package.cover_guess.clone()];
+    book.cover = covers.into_iter().flatten().find_map(|path| inline_picture(&path).or_else(|| bytes_of(&mut zip, &path)));
     book.fonts = package.fonts.iter().filter_map(|path| bytes_of(&mut zip, path)).map(|font| unscramble(font, &package.ids)).collect();
     Ok(book)
 }
@@ -156,6 +156,8 @@ struct Package {
     spine: Vec<String>,
     toc_path: Option<String>,
     cover: Option<String>,
+    /// A picture with "cover" somewhere in its name. The picture on the first page is a better choice.
+    cover_guess: Option<String>,
     fonts: Vec<String>,
 }
 
@@ -309,8 +311,7 @@ impl Package {
         let pictures = || manifest.iter().filter(|item| item.kind.starts_with("image/"));
         let by_property = pictures().find(|item| item.is("cover-image"));
         let by_meta = cover_id.and_then(|id| pictures().find(|item| item.id == id));
-        let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
-        let by_name = || pictures().filter(|item| named(&item.id) || named(&item.path)).min_by_key(|item| (item.path.len(), &item.path));
+        let by_name = |fits: fn(&str) -> bool| pictures().filter(|item| fits(&item.id) || item.path.rsplit('/').next().is_some_and(fits)).min_by_key(|item| (item.path.len(), &item.path));
         p.fonts = manifest
             .iter()
             .map(|item| &item.path)
@@ -320,9 +321,16 @@ impl Package {
             })
             .cloned()
             .collect();
-        p.cover = by_property.or(by_meta).or_else(by_name).map(|item| item.path.clone());
+        p.cover = by_property.or(by_meta).or_else(|| by_name(names_a_cover)).map(|item| item.path.clone());
+        p.cover_guess = by_name(|name| name.to_lowercase().contains("cover")).map(|item| item.path.clone());
         p
     }
+}
+
+fn names_a_cover(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let words = || name.split(|c: char| !c.is_alphabetic());
+    words().any(|word| matches!(word, "cover" | "coverimage" | "coverimg" | "coverpage" | "coverart" | "frontcover" | "bookcover")) && !words().any(|word| matches!(word, "back" | "rear" | "inside" | "inner"))
 }
 
 fn is_page(media_type: &str) -> bool {
@@ -606,6 +614,27 @@ mod tests {
             let opf = format!("<package><manifest><item id='{}' href='a.ttf'/><item id='{}' href='b.OTF'/></manifest></package>", ids[0], ids[1]);
             assert_eq!(Package::parse(&opf, "content.opf").fonts, ["a.ttf", "b.OTF"], "{ids:?}");
         }
+    }
+
+    #[test]
+    fn a_first_page_picture_is_the_cover_before_a_name_that_only_holds_the_word() {
+        let cover = |id: &str, name: &str, first: &str| {
+            let opf = format!("<package><manifest><item id='a' href='a.xhtml' media-type='application/xhtml+xml'/><item id='p' href='front.jpg' media-type='image/jpeg'/>
+                <item id='{id}' href='{name}' media-type='image/png'/></manifest><spine><itemref idref='a'/></spine></package>");
+            let page = format!("{first}<p>Text</p>");
+            let page = if first.is_empty() { page } else { first.to_string() };
+            let book = read(&epub(&[("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &opf), ("OEBPS/a.xhtml", &page), ("OEBPS/front.jpg", "first page"), (&format!("OEBPS/{name}"), "named")]));
+            String::from_utf8(book.unwrap().cover.unwrap_or_default()).unwrap()
+        };
+        let picture = "<img src='front.jpg'/>";
+        for name in ["discovery.png", "recovery-chart.png", "back-cover.png", "discover.png", "map.png"] {
+            assert_eq!(cover("x", name, picture), "first page", "{name}");
+        }
+        for name in ["cover.png", "Cover_1.png", "front-cover.png", "bookcover.png", "coverimage.png"] {
+            assert_eq!(cover("x", name, picture), "named", "{name}");
+        }
+        assert_eq!(cover("cover-image", "x1.png", picture), "named");
+        assert_eq!(cover("x", "MyCoverFinal.png", ""), "named");
     }
 
     #[test]
