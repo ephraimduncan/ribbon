@@ -73,12 +73,11 @@ pub(super) fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
 
 type Binaries = FastMap<String, (u64, usize)>;
 
-/// The text of a file up to its first picture, and where the base64 of each picture is in the file.
+/// The text of a file up to the first picture after its body starts, and where the base64 of each picture is in the file.
 fn split(bytes: &[u8]) -> (Cow<'_, str>, Binaries) {
     if let Some((encoding, mark)) = encoding_rs::Encoding::for_bom(bytes).filter(|(encoding, _)| *encoding != encoding_rs::UTF_8) {
         let mut text = encoding.decode_without_bom_handling(&bytes[mark..]).0.into_owned();
-        let binaries_at = html::find_ascii_ci(text.as_bytes(), b"<binary").unwrap_or(text.len());
-        let mut binaries = binary_offsets(text.as_bytes(), encoding_rs::UTF_8, binaries_at);
+        let mut binaries = binary_offsets(text.as_bytes(), encoding_rs::UTF_8, 0);
         let mut found: Vec<_> = binaries.values_mut().collect();
         found.sort_unstable();
         let (mut past, mut at) = (0, mark as u64);
@@ -87,12 +86,16 @@ fn split(bytes: &[u8]) -> (Cow<'_, str>, Binaries) {
             past = *start as usize;
             (*start, *len) = (at, 2 * *len);
         }
-        text.truncate(binaries_at);
+        text.truncate(text_end(text.as_bytes()));
         return (Cow::Owned(text), binaries);
     }
-    let binaries_at = html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len());
-    let (text, encoding) = decode(&bytes[..binaries_at]);
-    (text, binary_offsets(bytes, encoding, binaries_at))
+    let (text, encoding) = decode(&bytes[..text_end(bytes)]);
+    (text, binary_offsets(bytes, encoding, 0))
+}
+
+fn text_end(bytes: &[u8]) -> usize {
+    let body = html::find_ascii_ci(bytes, b"<body").unwrap_or(0);
+    html::find_ascii_ci(&bytes[body..], b"<binary").map_or(bytes.len(), |at| body + at)
 }
 
 fn binary_offsets(bytes: &[u8], encoding: &'static encoding_rs::Encoding, mut pos: usize) -> Binaries {
@@ -487,10 +490,12 @@ mod tests {
     }
 
     #[test]
-    fn the_pictures_are_not_text_in_a_utf_16_file_with_an_open_body() {
-        let xml = "\u{feff}<FictionBook><body><section><p>One.</p><binary id=\"a\">aGVsbG8=</binary>";
-        let bytes: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(texts(&bytes), ["One."]);
-        assert_eq!(picture(&bytes, &split(&bytes).1, "a").as_deref(), Some(b"hello".as_slice()));
+    fn the_pictures_are_not_text_in_a_file_with_an_open_body() {
+        let xml = "\u{feff}<FictionBook><binary id=\"b\">d29ybGQ=</binary><body><section><p>One.</p><binary id=\"a\">aGVsbG8=</binary>";
+        for bytes in [xml.as_bytes().to_vec(), xml.encode_utf16().flat_map(u16::to_le_bytes).collect()] {
+            assert_eq!(texts(&bytes), ["One."]);
+            let pictures = ["a", "b"].map(|id| picture(&bytes, &split(&bytes).1, id));
+            assert_eq!(pictures, [Some(b"hello".to_vec()), Some(b"world".to_vec())]);
+        }
     }
 }
