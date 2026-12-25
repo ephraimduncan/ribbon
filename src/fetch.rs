@@ -27,6 +27,7 @@ pub struct Match {
     pub published: String,
     pub tags: Vec<String>,
     pub series: String,
+    pub series_index: f64,
     pub description: String,
     pub cover: Option<Vec<u8>>,
 }
@@ -62,10 +63,14 @@ impl Match {
             2 => self.translator.clone(),
             3 => self.published.clone(),
             4 => self.tags.join(", "),
-            5 => self.series.clone(),
+            5 => numbered(&self.series, self.series_index),
             _ => self.description.clone(),
         }
     }
+}
+
+fn numbered(series: &str, number: f64) -> String {
+    if !series.is_empty() && number > 0.0 { format!("{series}, {number}") } else { series.to_string() }
 }
 
 fn held(book: &BookRow, i: usize) -> String {
@@ -75,7 +80,7 @@ fn held(book: &BookRow, i: usize) -> String {
         2 => book.translator.clone(),
         3 => book.published.clone(),
         4 => book.tags.join(", "),
-        5 => book.series.clone(),
+        5 => numbered(&book.series, book.series_index),
         _ => book.description.clone(),
     }
 }
@@ -115,14 +120,18 @@ impl Job {
         let found = self.shown()?;
         let pick = |i: usize| if self.take[i] && !found.field(i).is_empty() { found.field(i) } else { held(&self.book, i) };
         let tags = if self.take[4] && !found.tags.is_empty() { found.tags.clone() } else { self.book.tags.clone() };
+        let (series, series_index) = match (found.series.as_str(), found.series_index) {
+            (series, number) if self.take[5] && !series.is_empty() && (number > 0.0 || series != self.book.series) => (series, number),
+            _ => (self.book.series.as_str(), self.book.series_index),
+        };
         let meta = Meta {
             title: pick(0),
             author: pick(1),
             translator: pick(2),
             published: pick(3),
             tags,
-            series: pick(5),
-            series_index: self.book.series_index,
+            series: series.to_string(),
+            series_index,
             description: pick(6),
             language: String::new(),
         };
@@ -460,12 +469,16 @@ fn goodreads(found: &Value) -> Vec<(Match, (String, Option<String>))> {
     found.as_array().into_iter().flatten().map(|book| {
         let (full, bare) = (book["title"].as_str().unwrap_or_default(), book["bookTitleBare"].as_str().unwrap_or_default());
         // "Barchester Towers (Chronicles of Barsetshire, #2)": the series follows the bare title.
-        let series = full.strip_prefix(bare).and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')).map(|series| series.split(", #").next().unwrap_or(series));
+        let series = full.strip_prefix(bare).and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')).unwrap_or_default();
+        let (series, number) = series.split_once(", #").unwrap_or((series, ""));
+        // A book in two series has "(One, #2; Two, #5)".
+        let number = number.split(';').next().and_then(|n| n.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
         let m = Match {
             source: GOODREADS,
             title: bare.to_string(),
             author: book["author"]["name"].as_str().unwrap_or_default().to_string(),
-            series: series.unwrap_or_default().to_string(),
+            series: series.to_string(),
+            series_index: number.unwrap_or_default(),
             ..Match::default()
         };
         // The address names a thumbnail's size between "._" and "_.". Without it the cover is whole.
@@ -586,7 +599,12 @@ mod tests {
             {"title": "Frugality", "bookTitleBare": "Frugality", "author": {"name": "Dag Heward-Mills"}, "bookUrl": "/book/show/33891784", "imageUrl": "https://i.test/nophoto/book/111x148._SX50_.png"},
         ]);
         let found = goodreads(&answer);
-        assert_eq!((found[0].0.title.as_str(), found[0].0.series.as_str()), ("Barchester Towers", "Chronicles of Barsetshire"));
+        assert_eq!((found[0].0.title.as_str(), found[0].0.series.as_str(), found[0].0.series_index), ("Barchester Towers", "Chronicles of Barsetshire", 2.0));
+        for (series, name, number) in [("One, #1.5", "One", 1.5), ("One, #1-3", "One", 0.0), ("One", "One", 0.0), ("One, #2; Two, #5", "One", 2.0), ("One, #inf", "One", 0.0)] {
+            let answer = serde_json::json!([{"title": format!("A ({series})"), "bookTitleBare": "A"}]);
+            let (m, _) = goodreads(&answer).remove(0);
+            assert_eq!((m.series.as_str(), m.series_index), (name, number), "{series}");
+        }
         assert_eq!(found[0].1, ("/book/show/125321".to_string(), Some("https://i.test/books/1l/125321.jpg".to_string())));
         assert_eq!((found[1].0.series.as_str(), &found[1].1.1), ("", &None));
         let page = r#"{"Contributor:1":{"name":"A","description":"The author."},"Book:2":{"title":"Frugality","titleComplete":"Frugality","description":"An \"old\" principle.\u003cbr /\u003eIt works.","details":{"publicationTime":852105600000}}}"#;
@@ -627,6 +645,23 @@ mod tests {
         assert_eq!((meta.title.as_str(), meta.author.as_str(), meta.published.as_str(), meta.series.as_str()), ("Anna Karenina", "Tolstoy, Leo", "1878", ""));
         assert_eq!(meta.tags, ["History, Ancient"]);
         assert!(cover.is_none());
+    }
+
+    #[test]
+    fn a_series_brings_its_own_number() {
+        let merged = |held: (&str, f64), found: (&str, f64), take: bool| {
+            let mut job = Job::new(BookRow { series: held.0.into(), series_index: held.1, ..BookRow::default() });
+            job.found(vec![Match { series: found.0.into(), series_index: found.1, ..Match::default() }]);
+            job.take[5] = take;
+            let (meta, _) = job.merged().unwrap();
+            (meta.series, meta.series_index)
+        };
+        let is = |series: &str, number: f64| (series.to_string(), number);
+        assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 2.0), true), is("Barsetshire", 2.0));
+        assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 0.0), true), is("Barsetshire", 0.0));
+        assert_eq!(merged(("Barsetshire", 2.0), ("Barsetshire", 0.0), true), is("Barsetshire", 2.0));
+        assert_eq!(merged(("Penguin", 12.0), ("", 0.0), true), is("Penguin", 12.0));
+        assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 2.0), false), is("Penguin", 12.0));
     }
 
     #[test]
