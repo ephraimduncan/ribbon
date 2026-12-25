@@ -12,7 +12,7 @@ use crate::library::text::clip_to;
 use crate::theme::Palette;
 use flow::{Column, Flow, Type};
 use lines::{Face, faces};
-use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
+use rune::{Pixels, SelectionChange, TextEdit, TextMark, TextSelection, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering::{Equal, Greater, Less};
@@ -167,6 +167,58 @@ pub struct Spread {
     pub height: f32,
 }
 
+/// A selection that goes from one page of a spread to the other. For two texts side by side Rune can only find the
+/// upper one of each page, so during such a drag the page without the pointer hides its text and shows a copy.
+#[derive(Clone, Default, PartialEq)]
+pub struct Reach {
+    /// The words of the two pages are one text.
+    pub both: bool,
+    /// The page where the drag began, if a drag selects words at this time.
+    from: Option<&'static str>,
+    /// The pointer is on the right page.
+    right: bool,
+    /// The selected words of the copy.
+    pub marks: Vec<TextMark>,
+}
+
+impl Reach {
+    /// The page that shows a copy.
+    pub fn copied(&self) -> Option<&'static str> {
+        (self.both && self.from.is_some()).then_some(if self.right { "left-" } else { "right-" })
+    }
+
+    /// Takes in the page under the pointer. Tells if a page must change.
+    pub fn over(&mut self, right: bool) -> bool {
+        let before = self.copied();
+        self.right = right;
+        self.join();
+        self.copied() != before
+    }
+
+    /// Takes in a change of the selection. Tells if a page must change.
+    pub fn follow(&mut self, change: &SelectionChange) -> bool {
+        let before = self.clone();
+        let Some(selection) = change.selection() else {
+            *self = Reach { right: self.right, ..Reach::default() };
+            return *self != before;
+        };
+        let on = |text: &rune::SelectedText, page: &str| text.path().contains(&format!("/lines/{page}"));
+        let began = || if selection.texts().iter().any(|text| on(text, "right-")) { "right-" } else { "left-" };
+        self.from = change.dragging().then(|| self.from.unwrap_or_else(began));
+        self.join();
+        self.marks.clear();
+        if let Some(page) = self.copied() {
+            let texts = selection.texts().iter().filter(|text| on(text, page));
+            self.marks.extend(texts.map(|text| TextMark::new(text.path().replace(&format!("/lines/{page}"), "/copy/copy-"), text.range(), text.mark().text())));
+        }
+        *self != before
+    }
+
+    fn join(&mut self) {
+        self.both |= self.from.is_some_and(|from| (from == "right-") != self.right);
+    }
+}
+
 pub const HEAD: f32 = 72.0;
 pub const BODY_TOP: f32 = 40.0;
 pub const FOOT: f32 = 90.0;
@@ -209,6 +261,7 @@ pub struct Reader {
     gesture: bool,
     /// The fingers turned the page, so the momentum after them must not turn it again.
     flicked: bool,
+    pub reach: Reach,
     pub window: Cell<(f32, f32)>,
     pub scroll: Rc<Cell<f32>>,
     pub scroll_end: Rc<Cell<f32>>,
@@ -434,6 +487,7 @@ impl Reader {
             swipe: 0.0,
             gesture: false,
             flicked: false,
+            reach: Reach::default(),
             window: Cell::new(init_window),
             scroll: Rc::new(Cell::new(0.0)),
             scroll_end: Rc::new(Cell::new(f32::INFINITY)),

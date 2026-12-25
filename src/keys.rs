@@ -715,4 +715,31 @@ mod tests {
         assert_eq!(bands(&[heading], &["Etymology"], 1, 4..11), ["loyalty"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_drag_selects_from_one_page_to_the_other() {
+        let (dir, mut rt) = reading("spread", Layout::Pages);
+        open(&mut rt).place = Place::default();
+        rewrite(&mut rt, |i| format!("Paragraph {i} {}ends here.", "says that a whale is a large fish ".repeat(2 + i * 7 % 5 * 2)));
+        settle(&mut rt);
+        // Block 4 is on the two pages.
+        let (left, right) = (line(&rt, "left-b0-1", 1), line(&rt, "right-b0-6", 1));
+        let (up, below) = (line(&rt, "left-b0-0", 0), line(&rt, "left-b0-3", 2));
+        let mut selects = |points: &[(f32, f32)]| {
+            drag(&mut rt, points);
+            assert!(rt.find("selection-menu").is_some(), "no menu after {points:?}");
+            let copied = copy(&mut rt).text().to_string();
+            let picked = open(&mut rt).picked.clone().unwrap();
+            assert_eq!(copied, picked.text);
+            assert_eq!(copied.matches("Paragraph 4").count(), usize::from((picked.start.block..=picked.end.block).contains(&4)));
+            [picked.start, picked.end].map(|place| (place.block, place.offset / 40))
+        };
+        assert_eq!(selects(&[left, right]), [(1, 1), (6, 1)]);
+        assert_eq!(selects(&[left, below]), [(1, 1), (3, 3)]);
+        assert_eq!(selects(&[right, left]), [(1, 1), (6, 1)]);
+        assert_eq!(selects(&[right, left, up]), [(0, 0), (6, 1)]);
+        assert_eq!(selects(&[left, right, below]), [(1, 1), (3, 3)]);
+        assert_eq!(selects(&[left, below, right]), [(1, 1), (6, 1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -107,6 +107,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         r.zen.set(false);
     }
     r.next_round();
+    cx.mark_texts(r.reach.marks.iter().cloned());
     let p = r.look.palette();
     let page = if r.look.pages() { paged(r, &p) } else { scrolled(r, &p) };
     let mut window = el().key("reader").w_full().h_full().fill(p.wall).child(page)
@@ -122,12 +123,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_pointer_move_local(|s: &mut App, at, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
             let before = r.bar;
+            let left = if r.panel.is_some() { SIDE } else { 0.0 };
+            let middle = left + (r.room() - r.bible_width()) / 2.0;
+            let crossed = r.reach.over(r.spread().pages == 2 && at.x > middle);
             if at.y <= BAR_HEIGHT {
                 r.show_bar();
             } else {
                 r.leave_bar(tx.clock(), tx);
             }
-            if r.bar == before {
+            if r.bar == before && !crossed {
                 tx.live_only();
             }
         });
@@ -234,7 +238,7 @@ fn paged(r: &Reader, p: &Palette) -> El {
         .child(running_head(&r.row.title, p).w(spread.column).truncate());
     let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap).opacity(if r.zen.get() { 0.0 } else { 1.0 })
         .child(text((before + first + 1).to_string()).font(old_style(face(13.0, 400.0, 16.0))).color(p.label).w(spread.column));
-    let mut pages = row().h(spread.height + BODY_TOP).px(spread.margin).pt(BODY_TOP).gap(spread.gap).child(page(r, p, &column, chapter, first, "left-"));
+    let mut pages = selectable(row(), r).h(spread.height + BODY_TOP).px(spread.margin).pt(BODY_TOP).gap(spread.gap).child(page(r, p, &column, chapter, first, "left-"));
     if two {
         heads = heads.child(running_head(name, p).w(spread.column).align(Align::End).truncate());
         let shown = first + 1 < column.pages(spread.height);
@@ -295,19 +299,27 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
     let spread = r.spread();
     let top = number as f32 * spread.height;
     let bottom = top + spread.height;
-    let mut frame = el().w(spread.column).h(spread.height).clip_soft(0.0);
     let first_block = column.tops.partition_point(|&y| y <= top).saturating_sub(1);
-    for i in first_block..column.blocks.len() {
-        let y = column.tops[i];
-        if y >= bottom {
-            break;
+    let lines = |height: f32, prefix: &str| {
+        let mut frame = el().w(spread.column).h(height).clip_soft(0.0);
+        for i in first_block..column.blocks.len() {
+            let y = column.tops[i];
+            if y >= bottom {
+                break;
+            }
+            let laid = &column.blocks[i];
+            if y + laid.height > top {
+                frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
+            }
         }
-        let laid = &column.blocks[i];
-        if y + laid.height > top {
-            frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
-        }
-    }
-    let mut leaf = selectable(el().key(format!("{prefix}page")).w(spread.column).h(spread.height).child(frame), r);
+        frame
+    };
+    let mut leaf = el().key(format!("{prefix}page")).w(spread.column).h(spread.height).selection_group(!r.reach.both);
+    leaf = if r.reach.copied() == Some(prefix) {
+        leaf.child(lines(0.0, prefix).key("lines")).child(lines(spread.height, "copy-").key("copy").absolute(0.0, 0.0).selection_group(true))
+    } else {
+        leaf.child(lines(spread.height, prefix).key("lines"))
+    };
     if let Some(float) = floating(r, chapter, |block, offset| {
         let y = column.tops.get(block)? + column.blocks.get(block)?.line_top(offset, r.look.line()) - top;
         (0.0..spread.height).contains(&y).then_some(y)
@@ -315,6 +327,7 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
         leaf = leaf.child(float);
     }
     leaf
+
 }
 
 fn selectable(e: El, r: &Reader) -> El {
@@ -326,9 +339,10 @@ fn selectable(e: El, r: &Reader) -> El {
         .selection_copy_html(move |selection| selected(&same_book, &same_flow.borrow(), selection).map(|(start, end)| html_between(&same_book, start, end)))
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
+            let crossed = r.reach.follow(change);
             let picked = if change.dragging() { None } else { change.selection().and_then(|sel| r.pick(sel)) };
             if picked == r.picked {
-                if change.dragging() {
+                if change.dragging() && !crossed {
                     tx.live_only();
                 }
             } else {
