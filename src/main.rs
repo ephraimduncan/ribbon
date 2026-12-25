@@ -88,6 +88,8 @@ fn main() {
         .menu_item(view_item("Zen Mode", "mod+shift+f", reader::view::toggle_zen))
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
         .run();
+    #[cfg(debug_assertions)]
+    demo::clear();
 }
 
 fn view_item(title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem<App> {

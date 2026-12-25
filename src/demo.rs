@@ -202,14 +202,20 @@ const QUOTES: [Quote; 7] = [
 
 const COUNTS: [(&str, usize); 9] = [("Moby-Dick", 3), ("Middlemarch", 2), ("Meditations", 2), ("Walden", 16), ("Frankenstein", 14), ("Jane Eyre", 15), ("Heart of Darkness", 13), ("The Iliad", 12), ("Dubliners", 10)];
 
-fn scratch() -> PathBuf {
-    let home = std::env::temp_dir().join(format!("ribbon-demo-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    home
+fn home() -> PathBuf {
+    std::env::temp_dir().join(format!("ribbon-demo-{}", std::process::id()))
+}
+
+/// Removes the library of the scene. The one of first-run stays, because a script can import books into it to examine them later.
+pub fn clear() {
+    if !std::env::args().any(|arg| arg == "first-run") {
+        let _ = std::fs::remove_dir_all(home());
+    }
 }
 
 fn base() -> App {
-    let mut app = App::blank(scratch());
+    let _ = std::fs::remove_dir_all(home());
+    let mut app = App::blank(home());
     app.demo = true;
     app.now = NOW;
     app
