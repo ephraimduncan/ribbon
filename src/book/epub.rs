@@ -159,6 +159,20 @@ struct Package {
     fonts: Vec<String>,
 }
 
+struct Creator {
+    id: String,
+    roles: String,
+    name: String,
+    /// The book names it as a creator and not as a contributor.
+    main: bool,
+}
+
+impl Creator {
+    fn has(&self, role: &str) -> bool {
+        self.roles.split_whitespace().any(|known| known.eq_ignore_ascii_case(role))
+    }
+}
+
 impl Package {
     fn parse(opf: &str, opf_path: &str) -> Package {
         let mut p = Package::default();
@@ -167,7 +181,7 @@ impl Package {
         let mut ncx_id = None;
         let mut cover_id = None;
         let mut field: Option<(String, Option<String>, String)> = None;
-        let mut creators: Vec<(String, String, String)> = Vec::new();
+        let mut creators: Vec<Creator> = Vec::new();
         let mut collections: Vec<(String, String)> = Vec::new();
         let mut refined: Vec<(String, String, String)> = Vec::new();
         let mut dates: Vec<(String, String)> = Vec::new();
@@ -201,10 +215,7 @@ impl Package {
                     "dc:title" if p.meta.title.is_empty() => p.meta.title = value,
                     "dc:creator" | "dc:contributor" => {
                         if let Some(last) = creators.last_mut() {
-                            last.2 = value;
-                            if field == "dc:creator" && last.1.is_empty() {
-                                last.1 = "aut".into();
-                            }
+                            last.name = value;
                         }
                     }
                     "dc:description" => p.meta.description = html::squash(&html::blocks(&value).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
@@ -247,7 +258,9 @@ impl Package {
                     let role = tag.attr("opf:role").or_else(|| tag.attr("role"));
                     let id = tag.attr("id").map(|id| format!("#{id}"));
                     if matches!(name, "dc:creator" | "dc:contributor") {
-                        creators.push((id.clone().unwrap_or_default(), role.clone().unwrap_or_default(), String::new()));
+                        let main = name == "dc:creator";
+                        let roles = role.filter(|role| !role.is_empty()).unwrap_or_else(|| if main { "aut".into() } else { String::new() });
+                        creators.push(Creator { id: id.clone().unwrap_or_default(), roles, name: String::new(), main });
                     }
                     if !tag.empty {
                         let about = if name == "dc:date" { tag.attr("opf:event").or_else(|| tag.attr("event")) } else { id };
@@ -259,22 +272,24 @@ impl Package {
         }
         let published = dates.iter().find(|(event, _)| event.contains("publication")).or_else(|| dates.iter().find(|(event, _)| !matches!(event.as_str(), "modification" | "conversion")));
         p.meta.published = published.map(|(_, year)| year.clone()).unwrap_or_default();
-        let refined = |id: &str, property: &str| refined.iter().rfind(|(target, name, _)| target == id && name == property).map(|(_, _, value)| value);
+        for creator in creators.iter_mut().filter(|creator| !creator.id.is_empty()) {
+            let roles: Vec<&str> = refined.iter().filter(|(target, name, _)| *target == creator.id && name == "role").map(|(_, _, role)| role.as_str()).collect();
+            if !roles.is_empty() {
+                creator.roles = roles.join(" ");
+            }
+        }
+        let refined = |id: &str, property: &str| refined.iter().find(|(target, name, _)| target == id && name == property).map(|(_, _, value)| value);
         let series = collections.iter().find(|(id, _)| refined(id, "collection-type").is_some_and(|kind| kind.eq_ignore_ascii_case("series")));
         if let Some((id, name)) = series.or_else(|| collections.first().filter(|_| p.meta.series.is_empty())) {
             p.meta.series = name.clone();
             p.meta.series_index = refined(id, "group-position").map_or(0.0, |position| number(position));
         }
-        for (id, role, _) in &mut creators {
-            if !id.is_empty()
-                && let Some(refined) = refined(id, "role")
-            {
-                *role = refined.clone();
-            }
+        let names = |wanted: fn(&Creator) -> bool| creators.iter().filter(|c| !c.name.is_empty() && wanted(c)).map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+        p.meta.author = names(|c| c.has("aut"));
+        p.meta.translator = names(|c| c.has("trl"));
+        if p.meta.author.is_empty() {
+            p.meta.author = names(|c| c.main && !c.has("trl"));
         }
-        let named = |role: &str| creators.iter().filter(|c| c.1 == role && !c.2.is_empty()).map(|c| c.2.clone()).collect::<Vec<_>>().join(", ");
-        p.meta.author = named("aut");
-        p.meta.translator = named("trl");
         p.spine = spine_ids.iter().filter_map(|id| manifest.get(id)).filter(|item| item.1.contains("html") || item.1.is_empty()).map(|item| item.0.clone()).collect();
         let nav = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "nav"));
         let ncx = ncx_id.and_then(|id| manifest.get(&id)).or_else(|| manifest.values().find(|item| item.1 == "application/x-dtbncx+xml"));
@@ -541,6 +556,21 @@ mod tests {
         for (source, series, index) in cases {
             let meta = meta(&source);
             assert_eq!((meta.series.as_str(), meta.series_index), (series, index), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_book_without_an_author_names_its_other_creators() {
+        let cases = [
+            ("<dc:creator opf:role='edt'>Jane Roe</dc:creator><dc:contributor opf:role='bkp'>calibre</dc:contributor>", "Jane Roe", ""),
+            ("<dc:creator id='c'>Jane Roe</dc:creator><meta refines='#c' property='role'>edt</meta>", "Jane Roe", ""),
+            ("<dc:creator opf:role='AUT'>Jane Roe</dc:creator><dc:creator opf:role='edt'>John Doe</dc:creator>", "Jane Roe", ""),
+            ("<dc:creator id='c'>Jane Roe</dc:creator><meta refines='#c' property='role'>aut</meta><meta refines='#c' property='role'>ill</meta><dc:creator opf:role='edt'>John Doe</dc:creator>", "Jane Roe", ""),
+            ("<dc:creator opf:role='trl'>Jane Roe</dc:creator>", "", "Jane Roe"),
+        ];
+        for (source, author, translator) in cases {
+            let meta = meta(source);
+            assert_eq!((meta.author.as_str(), meta.translator.as_str()), (author, translator), "{source}");
         }
     }
 
