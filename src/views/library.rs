@@ -413,9 +413,13 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
 
 const DASH: &str = "—";
 const TITLE: f32 = 240.0;
+const NARROW: f32 = 110.0;
+const CUSTOM: f32 = 140.0;
+/// The least width of a row without custom columns.
+const COLUMNS: f32 = 16.0 + 28.0 + TITLE + 3.0 * NARROW + 84.0 + 112.0 + 64.0;
 
 fn narrows(cell: El) -> El {
-    cell.shrink().min_w(110.0)
+    cell.shrink().min_w(NARROW)
 }
 
 fn table(s: &App, p: &Palette) -> El {
@@ -444,7 +448,7 @@ fn table(s: &App, p: &Palette) -> El {
         let id = column.id;
         let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(13.0, 16.0)).color(p.label)
             .on_press(move |s: &mut App| s.sort_table(SortBy::Column(id)));
-        header = header.child(cell.w(140.0));
+        header = header.child(cell.w(CUSTOM));
     }
     let header = header.on_secondary_press(|s: &mut App, press, tx: &mut Tx| actions::column_menu(s, press, tx));
     let rows = col()
@@ -472,9 +476,13 @@ fn table(s: &App, p: &Palette) -> El {
                 memo(format!("row-{id}"), (s.data_rev, on, s.data.columns.len()), || table_row(s, book, &p))
             },
         );
+    // A window too narrow for the columns scrolls the table sideways.
+    let sheet = col().grow(1.0).min_w(COLUMNS + CUSTOM * s.data.columns.len() as f32).h_full()
+        .child(header)
+        .child(col().key(list_key(s)).w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec::default()));
     let mut page = main("table", 24.0)
         .child(toolbar(s, p, "Search, or try author:eliot tag:sea", 360.0, layout_and_add(s)))
-        .child(col().grow(1.0).min_h(0.0).child(header).child(col().key(list_key(s)).w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec::default())));
+        .child(row().key("table-scroll").w_full().grow(1.0).min_h(0.0).scroll_x().child(sheet));
     if !s.selected.is_empty() {
         page = page.child(row().pin(Some(0.0), None, Some(0.0), Some(44.0)).justify_center().child(bulk_bar(s)));
     }
@@ -511,7 +519,7 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(text(&book.format).font(tracked(face(10.0, 400.0, 16.0), 0.06)).text_case(TextCase::Uppercase).color(p.label).w(64.0));
     for column in &s.data.columns {
         let value = muted(book.custom.get(&column.id).map_or("", String::as_str), 12.0, p, false);
-        line = line.child(row().w(140.0).child(value.shrink()));
+        line = line.child(row().w(CUSTOM).child(value.shrink()));
     }
     let line = if on { line.fill(p.plinth) } else { line.hover_fill(theme::rgb(0xFAFAFA)) };
     with_menu(line, id).on_press_tx(move |s: &mut App, tx: &mut Tx| {
