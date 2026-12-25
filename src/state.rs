@@ -454,6 +454,7 @@ impl App {
                 tell(Backup::Saved(backup::last(&root)));
             }
             let mut waits = false;
+            let mut failed = false;
             loop {
                 let asked_for = match (create.is_some(), waits) {
                     (true, _) => true,
@@ -469,7 +470,7 @@ impl App {
                 };
                 waits = true;
                 let due = backup::last(&root).is_none_or(|at| now() - at >= DAY);
-                if !asked_for && !due {
+                if !asked_for && !due && !failed {
                     continue;
                 }
                 tell(Backup::Saving);
@@ -477,6 +478,7 @@ impl App {
                     Some(name) => backup::start(&lib, &name, now()),
                     None => backup::save(&lib, now()),
                 });
+                failed = saved.is_err();
                 match saved {
                     Ok(()) => tell(Backup::Saved(Some(now()))),
                     Err(why) => {
