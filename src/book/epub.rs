@@ -200,6 +200,7 @@ impl Package {
         let mut collections: Vec<(String, String)> = Vec::new();
         let mut refined: Vec<(String, String, String)> = Vec::new();
         let mut dates: Vec<(String, String)> = Vec::new();
+        let target = |tag: &html::Tag| tag.attr("refines").and_then(|target| target.rsplit('#').next().map(String::from));
         let number = |text: &str| text.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0);
         for token in html::tokens(opf) {
             let tag = match token {
@@ -263,13 +264,13 @@ impl Package {
                         _ => {}
                     }
                     if let Some(property) = tag.attr("property").filter(|_| !tag.empty) {
-                        let about = if property == "belongs-to-collection" { tag.attr("id").map(|id| format!("#{id}")) } else { tag.attr("refines") };
+                        let about = if property == "belongs-to-collection" { tag.attr("id") } else { target(&tag) };
                         field = Some((property, about, String::new()));
                     }
                 }
                 name if name.starts_with("dc:") => {
                     let role = tag.attr("opf:role").or_else(|| tag.attr("role"));
-                    let id = tag.attr("id").map(|id| format!("#{id}"));
+                    let id = tag.attr("id");
                     if matches!(name, "dc:creator" | "dc:contributor") {
                         let main = name == "dc:creator";
                         let roles = role.filter(|role| !role.is_empty()).unwrap_or_else(|| if main { "aut".into() } else { String::new() });
@@ -296,7 +297,7 @@ impl Package {
         let series = collections.iter().find(|(id, _)| refined(id, "collection-type").is_some_and(|kind| kind.eq_ignore_ascii_case("series")));
         if let Some((id, name)) = series.or_else(|| collections.first().filter(|_| p.meta.series.is_empty())) {
             p.meta.series = name.clone();
-            p.meta.series_index = refined(id, "group-position").map_or(0.0, |position| number(position));
+            p.meta.series_index = refined(id, "group-position").or_else(|| refined("", "group-position")).map_or(0.0, |position| number(position));
         }
         let names = |wanted: fn(&Creator) -> bool| creators.iter().filter(|c| !c.name.is_empty() && wanted(c)).map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
         p.meta.author = names(|c| c.has("aut"));
@@ -583,6 +584,8 @@ mod tests {
             (collection("a", "Top 100", "set", "32") + &collection("b", "Holmes", "series", ""), "Holmes", 0.0),
             (collection("a", "Barsetshire", "set", "2") + &collection("b", "Top 100", "set", "32"), "Barsetshire", 2.0),
             (collection("a", "Epic", "", "2"), "Epic", 2.0),
+            (collection("a", "Epic", "series", "2").replace('#', ""), "Epic", 2.0),
+            (collection("a", "Epic", "", "2").replace(" refines='#a'", ""), "Epic", 2.0),
             (collection("a", "Top 100", "set", "32") + calibre, "Whales", 3.0),
             (calibre.to_string() + &collection("a", "Holmes", "series", "5"), "Holmes", 5.0),
         ];
