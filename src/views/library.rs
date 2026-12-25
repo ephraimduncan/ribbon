@@ -90,7 +90,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
                 s.index.series.iter().map(|(series, _)| entry(format!("series-{series}"), series, Nav::Series(series.clone()))).collect()
             }));
         }
-        let summary = if s.data.books.is_empty() { "Empty".to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
+        let summary = if s.data.books.is_empty() { if s.data.unread { "Not read" } else { "Empty" }.to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
         let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
         let foot = col().key("folder").px(20.0)
             .child(text(root).font(face(12.0, 400.0, 17.0)).color(p.ink).truncate_middle())
@@ -199,9 +199,14 @@ pub(super) fn main(key: &'static str, gap: f32) -> El {
 
 fn empty(s: &App, p: &Palette) -> El {
     let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
+    let (title, more) = if s.data.unread {
+        ("Ribbon could not read your books.", format!("The files are still in {root}. Quit Ribbon and open it again."))
+    } else {
+        ("No books yet.", format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window, or open one from Finder. Ribbon copies each book into {root} and leaves the original where it was."))
+    };
     let words = col().gap(12.0)
-        .child(text("No books yet.").font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
-        .child(text(format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window, or open one from Finder. Ribbon copies each book into {root} and leaves the original where it was.")).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
+        .child(text(title).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
+        .child(text(more).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
     let buttons = row().gap(12.0)
         .child(ui::primary("add-first", "Add books…").on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx)))
         .child(ui::button("show-folder", "Show the folder", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx)));

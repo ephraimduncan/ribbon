@@ -106,6 +106,7 @@ pub struct Data {
     pub columns: Vec<Named>,
     pub highlights: Vec<Highlight>,
     pub reading: Vec<Read>,
+    pub unread: bool,
 }
 
 #[derive(Default)]
@@ -393,6 +394,7 @@ impl App {
                 self.indexer = None;
                 self.text = None;
                 self.screen = Screen::Library;
+                self.data = Data::default();
                 self.refresh();
                 self.resume_backup();
             }
@@ -544,15 +546,13 @@ impl App {
 
     pub fn refresh(&mut self) {
         let Some(lib) = &self.lib else { return };
-        let db = &lib.db;
-        self.data = Data {
-            books: db.books().unwrap_or_default(),
-            shelves: lib.shelves(),
-            searches: db.searches().unwrap_or_default(),
-            columns: db.columns().unwrap_or_default(),
-            highlights: db.highlights(None).unwrap_or_default(),
-            reading: db.reading().unwrap_or_default(),
-        };
+        let (db, data, notice) = (&lib.db, &mut self.data, &mut self.notice);
+        reload(&mut data.reading, db.reading(), "reading statistics", notice);
+        reload(&mut data.highlights, db.highlights(None), "highlights", notice);
+        reload(&mut data.columns, db.columns(), "columns", notice);
+        reload(&mut data.searches, db.searches(), "saved searches", notice);
+        data.unread = !reload(&mut data.books, db.books(), "books", notice);
+        data.shelves = lib.shelves();
         self.data_rev += 1;
         self.rebuild_index();
         self.selected.retain(|id| self.index.book_pos.contains_key(id));
@@ -1066,6 +1066,20 @@ impl App {
     }
 }
 
+/// A list that cannot be read keeps its rows, so that a fault of the database does not look like an empty library.
+fn reload<T>(list: &mut Vec<T>, read: rusqlite::Result<Vec<T>>, name: &str, notice: &mut Option<String>) -> bool {
+    match read {
+        Ok(rows) => {
+            *list = rows;
+            true
+        }
+        Err(e) => {
+            *notice = Some(format!("Ribbon could not read the {name} of the library: {e}. Quit Ribbon and open it again."));
+            false
+        }
+    }
+}
+
 fn spawn_cover_workers(db_path: PathBuf) -> Sender<(BookId, Pixels)> {
     let (tx, rx) = std::sync::mpsc::channel::<(BookId, Pixels)>();
     let rx = Arc::new(Mutex::new(rx));
@@ -1244,6 +1258,32 @@ mod tests {
         app.restoring = Some(done);
         drop(send);
         assert!(app.finish_restore() && !app.is_restoring() && app.notice.is_some());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_keeps_its_rows_and_gives_a_notice() {
+        let home = scratch("unread");
+        let mut app = app(&home);
+        app.create_library();
+        let db = rusqlite::Connection::open(app.location.join(crate::library::DB_NAME)).unwrap();
+        db.execute_batch("INSERT INTO books (id, path, title, format, added) VALUES (1, 'a.fb2', 'A', 'fb2', 1), (2, 'b.fb2', 'B', 'fb2', 1)").unwrap();
+        app.refresh();
+        assert_eq!((app.data.books.len(), &app.notice), (2, &None));
+
+        db.execute_batch("INSERT INTO books (id, path, title, format, added) VALUES (3, 'c.fb2', 'C', 'fb2', 1); INSERT INTO highlights (book, chapter, start_block, start_offset, end_block, end_offset, text, created) VALUES (1, 0, 'II', 0, 0, 0, 'x', 1)").unwrap();
+        app.refresh();
+        assert_eq!(app.data.books.len(), 3, "a bad highlight does not hide the books");
+        assert!(app.notice.take().is_some_and(|n| n.contains("highlights")));
+
+        db.execute_batch("UPDATE books SET series_index = 'II' WHERE id = 1; DELETE FROM highlights").unwrap();
+        app.refresh();
+        assert_eq!((app.data.books.len(), app.data.unread), (3, true));
+        assert!(app.notice.take().is_some_and(|n| n.contains("books")));
+
+        let root = app.location.clone();
+        app.open_library(&root);
+        assert_eq!((app.data.books.len(), app.data.unread, app.notice.is_some()), (0, true, true));
         let _ = std::fs::remove_dir_all(&home);
     }
 }
