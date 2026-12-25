@@ -719,6 +719,8 @@ struct Open<'a> {
     id: Cow<'a, str>,
     classes: Cow<'a, str>,
     display: Option<Display>,
+    /// Whether the text in it stands apart from the text around it.
+    block: bool,
     computed: Style,
     blocks: usize,
     height: f32,
@@ -1222,7 +1224,7 @@ fn read_tokens<'a>(mut all: Tokens<'a>, styles: &Styles, rename: impl Fn(&str) -
                 if !tag.close && !tag.empty && tag.name == "div" && !b.text.is_empty() {
                     let mut peek = all;
                     if matches!(peek.next(), Some(Token::Tag(next)) if next.close && next.name == "div") {
-                        b.waiting.extend(tag.attr("id"));
+                        b.anchor(tag.attr_cow("id"));
                         all = peek;
                         continue;
                     }
@@ -1252,7 +1254,7 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
                 if !tag.close && !tag.empty && tag.name == "div" && !b.text.is_empty() {
                     let mut peek = tok;
                     if matches!(peek.next(), Some(Token::Tag(next)) if next.close && next.name == "div") {
-                        b.waiting.extend(tag.attr("id"));
+                        b.anchor(tag.attr_cow("id"));
                         tok = peek;
                         continue;
                     }
@@ -1296,7 +1298,6 @@ struct Builder<'a, 's> {
     margin: f32,
     spacer: f32,
     padded: bool,
-    waiting: Vec<String>,
     links: Vec<Link>,
     href: Option<(usize, String)>,
 }
@@ -1310,6 +1311,11 @@ struct List {
 #[inline]
 fn is_block(name: &str) -> bool {
     matches!(name, "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol" | "table" | "header" | "footer" | "aside" | "figure" | "figcaption" | "center" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title-info" | "epigraph")
+}
+
+#[inline]
+fn is_heading(name: &str) -> bool {
+    matches!(name.as_bytes(), [b'h', b'1'..=b'6'])
 }
 
 #[inline]
@@ -1345,7 +1351,6 @@ impl<'a, 's> Builder<'a, 's> {
             margin: 0.0,
             spacer: 0.0,
             padded: false,
-            waiting: Vec::new(),
             links: Vec::new(),
             href: None,
         }
@@ -1361,13 +1366,48 @@ impl<'a, 's> Builder<'a, 's> {
         if tag.close {
             return self.close(name);
         }
+        if name == "p" && self.open.last().is_some_and(|top| top.name == "p") {
+            self.close("p");
+        }
         let attrs = TagAttrs::parse(tag.attrs);
         let id = attrs.id.and_then(decode_attr).unwrap_or_default();
-        if let Some(raw_id) = attrs.id.or_else(|| if name == "a" { attrs.name } else { None }) {
-            self.waiting.push(decode_attr(raw_id).unwrap().into_owned());
+        let classes = attrs.class.and_then(decode_attr).unwrap_or_default();
+        let own = match name {
+            "i" | "em" | "cite" | "dfn" | "var" => Style { italic: Some(true), ..Style::default() },
+            "b" | "strong" => Style { bold: Some(true), ..Style::default() },
+            "sup" => Style { raised: Some(true), ..Style::default() },
+            "sub" => Style { lowered: Some(true), ..Style::default() },
+            "small" => Style { size: Some(Size::Times(0.83)), ..Style::default() },
+            "center" => Style { align: Some(Align::Center), ..Style::default() },
+            // Old Mobipocket files size their headings with `<font size="5">`.
+            "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
+            _ => Style { align: attrs.align.filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
+        };
+        let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
+        let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
+        let mut style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
+        if style.display == Some(Display::Inherit) {
+            style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
         }
+        let block = is_block(name);
+        let shown = self.hidden == 0;
+        let picture = if shown && matches!(name, "img" | "image") {
+            let src = attrs.src.or(attrs.xlink_href).or(attrs.l_href).or(attrs.href).and_then(decode_attr).map(Cow::into_owned);
+            src.or_else(|| attrs.recindex.and_then(decode_attr).map(|rc| format!("recindex:{}", rc.trim())))
+        } else {
+            None
+        };
+        let heading = self.kind.filter(|_| self.text.is_empty() && self.open.iter().any(|open| is_heading(&open.name)));
+        let breaks = match name {
+            "head" | "svg" | "math" | "guide" | "hgroup" => !tag.empty,
+            "hr" | "mbp:pagebreak" => true,
+            _ => picture.is_some() || (block && !self.grouped),
+        };
+        if breaks {
+            self.flush();
+        }
+        self.anchor(attrs.id.filter(|id| !id.is_empty()).or(attrs.name.filter(|_| name == "a")).and_then(decode_attr));
         match name {
-            "head" | "svg" | "math" | "guide" if !tag.empty => self.flush(),
             "a" => {
                 self.close_link();
                 let href = attrs
@@ -1380,76 +1420,40 @@ impl<'a, 's> Builder<'a, 's> {
                 self.href = href.map(|href| (self.text.len(), href));
             }
             "br" => self.push_raw('\n'),
-            "hr" | "mbp:pagebreak" => {
-                self.flush();
-                if name == "hr" && self.skip == 0 && self.hidden == 0 {
-                    self.place(tag.at, Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
-                }
+            "hr" if shown && self.skip == 0 => {
+                self.place(tag.at, Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
                 self.start = tag.at;
             }
-            "img" | "image" if self.hidden == 0 => {
-                let src = attrs
-                    .src
-                    .or(attrs.xlink_href)
-                    .or(attrs.l_href)
-                    .or(attrs.href)
-                    .and_then(decode_attr)
-                    .map(Cow::into_owned)
-                    .or_else(|| attrs.recindex.and_then(decode_attr).map(|rc| format!("recindex:{}", rc.trim())));
-                if let Some(src) = src {
-                    self.flush();
-                    let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
-                    let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
-                    let wide = sheet.plain.over(sheet.important).wide == Some(true) || attrs.width == Some("100%");
-                    let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
-                    self.place(tag.at, Block { kind: Kind::Image, text: alt, align: Align::Center, wide, image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
-                    self.start = tag.at;
+            "hgroup" if !tag.empty => (self.kind, self.start) = (Some(Kind::Heading(2)), tag.at),
+            _ if block && self.grouped => self.push_raw('\n'),
+            _ if block => {
+                (self.kind, self.start) = (heading, tag.at);
+                self.in_para = matches!(name, "p" | "blockquote");
+                match name.as_bytes() {
+                    [b'h', level @ b'1'..=b'6'] if !tag.empty => self.kind = Some(Kind::Heading(level - b'0')),
+                    b"li" => {
+                        self.marker = match self.lists.last_mut().and_then(|list| list.number.as_mut()) {
+                            Some(number) => {
+                                *number = attrs.value.and_then(|value| value.trim().parse().ok()).unwrap_or(*number + 1);
+                                format!("{number}. ")
+                            }
+                            None => "• ".to_string(),
+                        };
+                        if tag.empty {
+                            self.marker.clear();
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         }
-        if name == "hgroup" && !tag.empty {
-            self.flush();
-            (self.kind, self.start) = (Some(Kind::Heading(2)), tag.at);
-        } else if self.grouped && is_block(name) {
-            self.push_raw('\n');
-        } else if is_block(name) {
-            let heading = self.kind.filter(|_| self.text.is_empty() && self.open.iter().any(|open| matches!(open.name.as_bytes(), [b'h', b'1'..=b'6'])));
-            self.flush();
-            self.kind = heading;
+        if let Some(src) = picture {
+            let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
+            self.place(tag.at, Block { kind: Kind::Image, text: alt, align: Align::Center, wide: sheet.plain.over(sheet.important).wide == Some(true) || attrs.width == Some("100%"), image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
             self.start = tag.at;
-            self.in_para = matches!(name, "p" | "blockquote");
-            match name.as_bytes() {
-                [b'h', level @ b'1'..=b'6'] => self.kind = Some(Kind::Heading(level - b'0')),
-                b"p" if self.open.last().is_some_and(|top| top.name == "p") => self.pop_open(self.open.len() - 1),
-                b"li" => {
-                    self.marker = match self.lists.last_mut().and_then(|list| list.number.as_mut()) {
-                        Some(number) => {
-                            *number = attrs.value.and_then(|value| value.trim().parse().ok()).unwrap_or(*number + 1);
-                            format!("{number}. ")
-                        }
-                        None => "• ".to_string(),
-                    }
-                }
-                _ => {}
-            }
         }
         if !tag.empty && !is_void(name) {
-            let own = match name {
-                "i" | "em" | "cite" | "dfn" | "var" => Style { italic: Some(true), ..Style::default() },
-                "b" | "strong" => Style { bold: Some(true), ..Style::default() },
-                "sup" => Style { raised: Some(true), ..Style::default() },
-                "sub" => Style { lowered: Some(true), ..Style::default() },
-                "small" => Style { size: Some(Size::Times(0.83)), ..Style::default() },
-                "center" => Style { align: Some(Align::Center), ..Style::default() },
-                // Old Mobipocket files size their headings with `<font size="5">`.
-                "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
-                _ => Style { align: attrs.align.filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
-            };
-            let classes = attrs.class.and_then(decode_attr).unwrap_or(Cow::Borrowed(""));
-            let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
-            let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
-            let mut style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
             if let Some(Size::Root(by)) = style.size {
                 let root = self.open.first().filter(|open| open.name == "html").map_or(1.0, |open| open.computed.scale());
                 style.size = Some(by * root).filter(|size| *size >= SIZES.start).map(|size| Size::Fixed(size.min(SIZES.end)));
@@ -1458,15 +1462,12 @@ impl<'a, 's> Builder<'a, 's> {
             if (style.raised, style.lowered) == (Some(false), Some(false)) {
                 (style.raised, style.lowered) = (own.raised, own.lowered);
             }
-            if style.display == Some(Display::Inherit) {
-                style.display = self.open.last().and_then(|outer| outer.display.or(is_block(&outer.name).then_some(Display::Block)));
-            }
             if style.display == Some(Display::Block) && style.float == Some(true) && !self.text.contains(char::is_alphanumeric) {
                 style.display = Some(Display::Float);
             }
             match style.display {
                 Some(Display::None) => self.hidden += 1,
-                Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
+                Some(Display::Block) if !block => self.push_raw('\n'),
                 _ => {}
             }
             match name {
@@ -1478,7 +1479,7 @@ impl<'a, 's> Builder<'a, 's> {
                 "ol" => self.lists.push(List { number: Some(0), ..List::default() }),
                 _ => {}
             }
-            if is_block(name) {
+            if block {
                 self.margin = self.margin.max(style.above.unwrap_or(0.0));
             }
             let outer = self.style();
@@ -1492,6 +1493,7 @@ impl<'a, 's> Builder<'a, 's> {
                 id,
                 classes,
                 display: style.display,
+                block,
                 computed,
                 blocks: self.out.blocks.len(),
                 height: style.height.unwrap_or(0.0),
@@ -1504,7 +1506,9 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     fn close(&mut self, name: &str) {
-        let closed = self.open.iter().rev().find(|open| open.name == name).filter(|_| is_block(name)).map(|open| (open.blocks, open.height, open.below));
+        let at = self.open.iter().rposition(|open| open.name == name);
+        let closed = at.map(|at| &self.open[at]).filter(|open| open.block).map(|open| (open.blocks, open.height, open.below));
+        let block = closed.is_some() || (at.is_none() && is_block(name));
         if let Some((blocks, height, _)) = closed
             && height > 0.0
             && self.text.is_empty()
@@ -1515,18 +1519,18 @@ impl<'a, 's> Builder<'a, 's> {
         }
         match name {
             "a" => drop(self.close_link()),
-            "head" | "svg" | "math" | "guide" | "blockquote" | "hgroup" | "ul" | "ol" => self.flush(),
-            "li" => {
-                self.flush();
-                self.marker.clear();
-            }
-            name if is_block(name) && !self.grouped => self.flush(),
+            "head" | "svg" | "math" | "guide" | "hgroup" => self.flush(),
+            "blockquote" | "ul" | "ol" | "li" if block => self.flush(),
+            _ if block && !self.grouped => self.flush(),
             _ => {}
+        }
+        if name == "li" {
+            self.marker.clear();
         }
         if let Some((_, _, below)) = closed {
             self.margin = self.margin.max(below);
         }
-        if let Some(at) = self.open.iter().rposition(|open| open.name == name) {
+        if let Some(at) = at {
             self.pop_open(at);
         }
     }
@@ -1540,8 +1544,8 @@ impl<'a, 's> Builder<'a, 's> {
             let closed = self.open.pop().unwrap();
             match closed.display {
                 Some(Display::None) => self.hidden = self.hidden.saturating_sub(1),
-                Some(Display::Block) if !is_block(&closed.name) => breaks += 1,
-                Some(Display::Float) if !is_block(&closed.name) && !self.starts_a_word() => breaks += 1,
+                Some(Display::Block) if !closed.block => breaks += 1,
+                Some(Display::Float) if !closed.block && !self.starts_a_word() => breaks += 1,
                 _ => {}
             }
             match closed.name.as_ref() {
@@ -1966,7 +1970,7 @@ impl<'a, 's> Builder<'a, 's> {
                 .collect()
         };
         let bold_line = marks.len() == 1 && marks[0].bold && !marks[0].italic && marks[0].range == (0..end) && text.split_whitespace().count() <= 12 && !text.ends_with('.') && style.align != Some(Align::End);
-        let heading = self.open.iter().rev().find(|open| matches!(open.name.as_bytes(), [b'h', b'1'..=b'6'])).map_or(0.0, |open| open.computed.scale());
+        let heading = self.open.iter().rev().find(|open| is_heading(&open.name)).map_or(0.0, |open| open.computed.scale());
         let block_size = match self.size_single.take() {
             Some((s, w)) if w > 0 => s,
             _ => middle(std::mem::take(&mut self.sizes)).unwrap_or(1.0),
@@ -2001,20 +2005,18 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    fn land(&mut self) {
-        for id in self.waiting.drain(..) {
-            self.out.anchors.entry(id).or_insert(self.out.blocks.len());
+    fn anchor(&mut self, id: Option<Cow<'_, str>>) {
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            self.out.anchors.entry(id.into_owned()).or_insert(self.out.blocks.len());
         }
     }
 
     fn finish(mut self) -> Parsed {
         self.flush();
-        self.land();
         self.out
     }
 
     fn place(&mut self, at: usize, block: Block, raw: Raw) {
-        self.land();
         self.out.starts.push(at);
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });
@@ -2456,6 +2458,22 @@ mod tests {
             assert_eq!(seen, [("Title", Align::Center), ("Body", Align::Start)]);
         }
     }
+
+    #[test]
+    fn an_id_points_at_the_block_of_its_own_tag() {
+        let page = r#"<div>See it.<img id="fig" src="a.png"/>Intro<h3 id="head">Section</h3></div><p id="a">one<p id="b">two <i id="in">three</i></p><div>four<p id="end"></p></div>"#;
+        let anchors = blocks(page).anchors;
+        for (id, block) in [("fig", 1), ("head", 3), ("a", 4), ("b", 5), ("in", 5), ("end", 7)] {
+            assert_eq!(anchors[id], block, "{id}");
+        }
+        let named = blocks(r#"<p>One</p><p><a id="" name="x"></a>Two<div id=""></div></p>"#);
+        assert_eq!(named.anchors, HashMap::from([("x".to_string(), 1)]));
+    }
+
+
+
+
+
 
     #[test]
     fn broken_markup_still_gives_text() {
