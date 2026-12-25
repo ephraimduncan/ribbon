@@ -269,7 +269,8 @@ pub struct App {
     pub reader: Option<Reader>,
     pub fetch: Option<Fetch>,
     pub find: Option<Find>,
-    pub incoming: VecDeque<PathBuf>,
+    /// The books to add, each with the shelf that was open when the user gave it.
+    pub incoming: VecDeque<(PathBuf, String)>,
     pub incoming_total: usize,
     /// The files in the library folder that are not books of the library, with their sizes: the new ones, and those that Ribbon cannot read.
     strays: FastMap<PathBuf, u64>,
@@ -1074,16 +1075,16 @@ impl App {
             self.incoming_total = 0;
         }
         self.incoming_total += known.len();
-        self.incoming.extend(known);
+        let shelf = match &self.nav {
+            Nav::Shelf(shelf) => shelf.as_str(),
+            _ => "",
+        };
+        self.incoming.extend(known.into_iter().map(|path| (path, shelf.to_string())));
     }
 
     pub fn take_in_next(&mut self) -> bool {
         let Some(lib) = &self.lib else { return false };
-        let Some(path) = self.incoming.pop_front() else { return false };
-        let shelf = match &self.nav {
-            Nav::Shelf(shelf) => shelf.clone(),
-            _ => String::new(),
-        };
+        let Some((path, shelf)) = self.incoming.pop_front() else { return false };
         let added = if self.strays.contains_key(&path) { lib.take(&path, self.time()) } else { lib.add(&path, &shelf, self.time()) };
         if let Err(e) = added {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1537,7 +1538,7 @@ mod tests {
         std::os::unix::fs::symlink(&home, home.join("Eliot/loop")).unwrap();
         let mut app = app(&home);
         app.take_in(std::slice::from_ref(&home));
-        let mut found: Vec<_> = app.incoming.iter().map(|book| book.strip_prefix(&home).unwrap().display().to_string()).collect();
+        let mut found: Vec<_> = app.incoming.iter().map(|(book, _)| book.strip_prefix(&home).unwrap().display().to_string()).collect();
         found.sort();
         assert_eq!((found, app.notice), (vec!["Eliot/Early/Romola.fb2".to_string(), "Eliot/Middlemarch.EPUB".into(), "top.epub".into()], None));
         let _ = std::fs::remove_dir_all(&home);
@@ -1553,6 +1554,23 @@ mod tests {
         app.create_library();
         assert!(app.take_in_next());
         assert_eq!((app.data.books.len(), app.incoming.len()), (1, 0));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_book_goes_to_the_shelf_that_was_open_when_it_came() {
+        let home = scratch("batch");
+        let mut app = app(&home);
+        app.create_library();
+        let source = home.join("a.fb2");
+        std::fs::write(&source, BOOK).unwrap();
+        for nav in [Nav::Shelf("Sea".into()), Nav::All, Nav::Shelf("Moor".into())] {
+            app.go(nav);
+            app.take_in(&[source.clone(), source.clone()]);
+        }
+        while app.take_in_next() {}
+        let shelves: Vec<_> = app.data.books.iter().map(|b| b.shelf()).collect();
+        assert_eq!(shelves, ["Sea", "Sea", "", "", "Moor", "Moor"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
