@@ -366,6 +366,11 @@ fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
                         out.push((html::squash(&title), target, depth.saturating_sub(1)));
                     }
                 }
+                ("br" | "p" | "div", _) => {
+                    if let Some(label) = &mut label {
+                        label.push(' ');
+                    }
+                }
                 _ => {}
             },
             Token::Text(raw) => {
@@ -635,6 +640,13 @@ mod tests {
         }
         assert_eq!(cover("cover-image", "x1.png", picture), "named");
         assert_eq!(cover("x", "MyCoverFinal.png", ""), "named");
+    }
+
+    #[test]
+    fn a_line_break_in_a_contents_entry_parts_the_words() {
+        let nav = "<nav epub:type='toc'><ol><li><a href='a.xhtml'>Chapter 1<br/>The <i>S</i>ea</a></li><li><a href='b.xhtml'><div>Chapter 2</div><div>The Land</div></a></li></ol></nav>";
+        let titles: Vec<_> = toc_links(nav, "nav.xhtml").into_iter().map(|(title, ..)| title).collect();
+        assert_eq!(titles, ["Chapter 1 The Sea", "Chapter 2 The Land"]);
     }
 
     #[test]

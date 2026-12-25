@@ -516,6 +516,11 @@ fn toc_links_at(text: &str, mut toc_at: usize) -> Vec<(String, usize)> {
                     out.push((html::squash(&title), at));
                 }
             }
+            Token::Tag(tag) if matches!(tag.name.as_ref(), "br" | "p" | "div") => {
+                if let Some((_, title)) = &mut link {
+                    title.push(' ');
+                }
+            }
             Token::Text(raw) => {
                 if let Some((_, title)) = &mut link {
                     title.push_str(&html_escape::decode_html_entities(raw));
@@ -622,11 +627,11 @@ mod tests {
 
     #[test]
     fn reads_the_contents_page_the_guide_points_to() {
-        let body = "<p>one</p><mbp:pagebreak/><p><a filepos=0000000009>Chapter <i>One</i></a></p><p><a filepos=15>Two</a></p><mbp:pagebreak/>";
+        let body = "<p>one</p><mbp:pagebreak/><p><a filepos=0000000009>Chapter <i>One</i></a></p><p><a filepos=15>Two<br/>Three</a></p><mbp:pagebreak/>";
         let at = 80 + body.find("<p><a").unwrap();
         let guide = format!("{:<80}", format!("<guide><reference type=\"toc\" filepos={at:010} /></guide>"));
         let text = format!("{guide}{body}<p>after</p>");
-        assert_eq!(toc_links(&text), [("Chapter One".to_string(), 9), ("Two".to_string(), 15)]);
+        assert_eq!(toc_links(&text), [("Chapter One".to_string(), 9), ("Two Three".to_string(), 15)]);
     }
 
     #[test]
