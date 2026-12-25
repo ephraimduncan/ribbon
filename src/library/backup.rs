@@ -727,7 +727,11 @@ pub fn import(lib: &Library) -> Result<(), String> {
 }
 
 fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
-    let done = Command::new(program).args(args).current_dir(root).output().map_err(|e| format!("Could not run {program}: {e}"))?;
+    let mut command = Command::new(program);
+    // CREATE_NO_WINDOW: without it, each command shows a console window on Windows.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let done = command.args(args).current_dir(root).output().map_err(|e| format!("Could not run {program}: {e}"))?;
     if done.status.success() {
         return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
     }
