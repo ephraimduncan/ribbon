@@ -405,8 +405,10 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
                 tx.clear_text_selection();
             }))
             .child(ui::bar_item("menu-look-up", "Look up").on_press_tx(|s: &mut App, tx: &mut Tx| {
-                if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take()) {
-                    look_up(&picked.text, tx);
+                if let Some(picked) = s.reader.as_mut().and_then(|r| r.picked.take())
+                    && let Err(e) = look_up(&picked.text, tx)
+                {
+                    s.notice = Some(format!("Ribbon could not look up these words: {e}."));
                 }
                 tx.clear_text_selection();
             }))
@@ -481,13 +483,30 @@ pub(crate) fn bar_rule() -> El {
     el().w(1.0).h(16.0).mx(5.0).fill(theme::rgb(0x4A4A4A))
 }
 
-fn look_up(words: &str, tx: &mut Tx) {
-    let query: String = words.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
-    if cfg!(target_os = "macos") {
-        let _ = std::process::Command::new("open").arg(format!("dict://{}", query.replace(' ', "%20"))).spawn();
-    } else {
-        let _ = tx.open_url(&format!("https://en.wiktionary.org/wiki/{}", query.replace(' ', "_")));
+fn look_up(words: &str, tx: &mut Tx) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return tx.open_url(&format!("https://en.wiktionary.org/wiki/{}", asked(words, "_"))).map_err(|e| e.to_string());
     }
+    let mut open = std::process::Command::new("open").arg(format!("dict://{}", asked(words, "%20"))).spawn().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || open.wait());
+    Ok(())
+}
+
+/// The first words of a selection for an address, without the marks around them.
+fn asked(words: &str, space: &str) -> String {
+    let marks = |c: char| "?!,.;:…\"'“”‘’„‚«»()[]—–-".contains(c);
+    let words: Vec<&str> = words.split_whitespace().take(6).collect();
+    let line = words.join(" ");
+    let named = Some(line.trim_matches(|c| c == ' ' || marks(c))).filter(|named| !named.is_empty()).unwrap_or(&line);
+    let mut out = String::new();
+    for byte in named.bytes() {
+        match byte {
+            b' ' => out.push_str(space),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn note_field(draft: &NoteDraft) -> El {
@@ -1084,4 +1103,20 @@ fn choices(key: &'static str, names: [&'static str; 3], chosen: usize, p: &Palet
 
 pub fn block_in(path: &str) -> Option<(usize, usize)> {
     path.rsplit('/').find_map(parse_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_address_of_words_has_no_marks_of_an_address() {
+        let ask = |words: &str| asked(words, "_");
+        assert_eq!(ask("100% sure"), "100%25_sure");
+        assert_eq!(ask("C#"), "C%23");
+        assert_eq!(ask("Yes? No"), "Yes%3F_No");
+        assert_eq!(ask("“Who is\nit?” "), "Who_is_it");
+        assert_eq!(ask("\"café\","), "caf%C3%A9");
+        assert_eq!(ask("?"), "%3F");
+    }
 }
