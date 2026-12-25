@@ -1860,10 +1860,6 @@ impl<'a, 's> Builder<'a, 's> {
             _ if block && !self.grouped => self.flush(),
             _ => {}
         }
-        if name == "li" {
-            self.marker.clear();
-            self.item = false;
-        }
         if let Some((_, _, below)) = closed {
             self.margin = self.margin.max(below);
         }
@@ -1888,6 +1884,10 @@ impl<'a, 's> Builder<'a, 's> {
             match closed.name.as_ref() {
                 "head" | "svg" | "math" | "guide" | "case" => self.skip = self.skip.saturating_sub(1),
                 "blockquote" => self.quote = self.quote.saturating_sub(1),
+                "li" => {
+                    self.marker.clear();
+                    self.item = false;
+                }
                 "ul" | "ol" => {
                     if let Some(list) = self.lists.pop() {
                         self.keep_own_markers(&list.items);
@@ -3136,6 +3136,9 @@ mod tests {
         }
         let texts: Vec<_> = blocks("<ol><li/><li>x</li><li/></ol><p>y</p>").blocks.into_iter().map(|b| b.text).collect();
         assert_eq!(texts, ["2. x", "y"]);
+        for list in ["<ol><li>a<li></ol>", "<div><ol><li>a</li><li></div>", "<ol><li>a<ol><li></ol></ol>"] {
+            assert_eq!(blocks(&format!("{list}<h2>Next</h2>")).blocks[1], blocks("<p>a</p><h2>Next</h2>").blocks[1], "{list}");
+        }
     }
 
     #[test]
