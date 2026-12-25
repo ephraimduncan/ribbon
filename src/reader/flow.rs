@@ -1960,7 +1960,12 @@ fn stack_blocks(blocks: Vec<Laid>, ty: Type) -> Column {
         if let Some(page) = ty.page {
             let used = height % page;
             if whole && used > 0.5 && used + laid.height > page + 0.5 {
-                height += page - used;
+                let start = height - used;
+                height = start + page;
+                if last < start - 0.5 {
+                    height = start;
+                    tops.iter_mut().for_each(|top: &mut f32| *top = top.min(start));
+                }
             }
         }
         tops.push(height);
@@ -2267,6 +2272,18 @@ mod tests {
             assert_eq!(column.blocks[0].shape, Shape::Missing { words: "Ribbon cannot show this picture: A map of the island".into() });
             assert_eq!(column.blocks[1].shape, Shape::Missing { words: "Ribbon cannot show this picture".into() });
             assert_eq!(column.blocks[0].height, 3.0 * ty.line);
+        }
+    }
+
+    #[test]
+    fn a_picture_after_a_full_page_leaves_no_empty_page() {
+        let text = |rows: usize| Block { text: vec!["whale"; rows].join("\n"), paragraph: true, ..Block::default() };
+        let picture = || Block { kind: Kind::Image, image: Some("map.png".into()), ..Block::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: Some(290.0), tallest: 290.0 };
+        for (rows, tops) in [(10, [0.0, 290.0, 290.0]), (9, [0.0, 290.0, 290.0]), (11, [0.0, 348.0, 580.0])] {
+            let blocks = vec![text(rows), Block { kind: Kind::Break, ..Block::default() }, picture()];
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+            assert_eq!(Flow::new(ty, &book).column(&book, 0, &mut |_| Some((600.0, 400.0))).tops, tops, "{rows}");
         }
     }
 
