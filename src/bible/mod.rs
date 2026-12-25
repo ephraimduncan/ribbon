@@ -214,6 +214,14 @@ impl Bible {
         self.runs().iter().map(|run| run.first).filter(|first| (picked.first..=picked.last).contains(first)).collect()
     }
 
+    /// The selected words, then a line with their reference, such as "John 14:12–14 KJV".
+    pub fn quotation(&self) -> Option<String> {
+        let picked = self.picked.as_ref()?;
+        let verses = self.runs().iter().filter(|run| (picked.first..=picked.last).contains(&run.first)).flat_map(|run| run.first..=run.last).collect();
+        let passage = Passage { verses, ..self.place.clone() };
+        Some(format!("{}\n{} {}", picked.text.trim_end(), passage.label(), VERSIONS[self.version].short))
+    }
+
     pub fn picked_a_mark(&self) -> bool {
         self.picked_verses().into_iter().any(|verse| self.mark_on(verse).is_some())
     }
@@ -256,6 +264,11 @@ mod tests {
         bible.go(&db, reference::find("John 14:12").unwrap());
         let run = bible.runs().into_iter().find(|run| run.holds(12)).unwrap();
         assert_eq!((run.first, run.last), (11, 14));
+
+        bible.picked = Some(Picked { first: 11, last: 15, text: "Believe me.\n".into() });
+        assert_eq!(bible.quotation().unwrap(), "Believe me.\nJohn 14:11–17 MSG");
+        bible.picked = Some(Picked { first: 11, last: 11, text: "Believe me".into() });
+        assert_eq!(bible.quotation().unwrap(), "Believe me\nJohn 14:11–14 MSG");
     }
 
     #[test]

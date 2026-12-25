@@ -225,6 +225,13 @@ struct StatsCache {
     rev: u64,
 }
 
+/// The books that the pointer carries to a shelf.
+pub struct Carried {
+    pub books: Vec<BookId>,
+    pub at: [f32; 2],
+    pub over: Option<String>,
+}
+
 pub struct App {
     pub now: i64,
     pub screen: Screen,
@@ -238,12 +245,14 @@ pub struct App {
     pub zoom: f32,
     pub table: bool,
     pub grid_sort: Sort,
+    pub series_sort: Sort,
     pub table_sort: Option<Sort>,
     pub search: TextEdit,
     pub highlight_search: TextEdit,
     pub shelf: Option<String>,
     pub selected: BTreeSet<BookId>,
     pub anchor: Option<BookId>,
+    pub carried: Option<Carried>,
     pub pointed: Option<i32>,
     pub year: Option<i32>,
     pub folded: BTreeSet<String>,
@@ -301,12 +310,14 @@ impl App {
             zoom: 1.0,
             table: false,
             grid_sort: Sort { by: SortBy::Opened, down: true },
+            series_sort: Sort { by: SortBy::Series, down: false },
             table_sort: None,
             search: TextEdit::new(""),
             highlight_search: TextEdit::new(""),
             shelf: None,
             selected: BTreeSet::new(),
             anchor: None,
+            carried: None,
             pointed: None,
             year: None,
             folded: BTreeSet::new(),
@@ -649,12 +660,17 @@ impl App {
         }
     }
 
-    fn sort(&self) -> Sort {
+    pub fn sort(&self) -> Sort {
+        let in_series = matches!(self.nav, Nav::Series(_));
         if !self.table {
-            return self.grid_sort;
+            return if in_series { self.series_sort } else { self.grid_sort };
         }
-        let by = if self.nav == Nav::Reading { SortBy::Opened } else { SortBy::Added };
-        self.table_sort.unwrap_or(Sort { by, down: true })
+        let by = match self.nav {
+            Nav::Reading => SortBy::Opened,
+            Nav::Series(_) => SortBy::Series,
+            _ => SortBy::Added,
+        };
+        self.table_sort.unwrap_or(Sort { by, down: !in_series })
     }
 
     pub fn shown_indices(&self) -> (Rc<Vec<usize>>, u64) {
