@@ -285,7 +285,7 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
     } else {
         let words = match &job.search {
             Search::Searching => "Searching…".to_string(),
-            Search::Failed(e) => format!("The search did not come back: {e}"),
+            Search::Failed(e) => format!("Nothing found. No answer came from {e}. Try again later, or edit the title or author of the book."),
             Search::Found(_) => "Nothing found for this book. Edit its title or author and try again.".to_string(),
         };
         found_here = found_here.child(text(words).font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
@@ -414,11 +414,13 @@ fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
         let asked = (scope.spawn(apple), scope.spawn(goodreads), scope.spawn(open), scope.spawn(libgen));
         [asked.0.join(), asked.1.join(), asked.2.join(), asked.3.join()].map(|answer| answer.unwrap_or_else(|_| Err("the search stopped".into())))
     });
-    if answers.iter().all(Result::is_err) {
-        let failures = [APPLE_BOOKS, GOODREADS, OPEN_LIBRARY, LIBGEN].iter().zip(&answers).map(|(source, answer)| format!("{source}: {}", answer.as_ref().err().map_or("", String::as_str)));
-        return Err(failures.collect::<Vec<_>>().join(". "));
-    }
-    Ok(answers.into_iter().flatten().flatten().collect())
+    together(answers)
+}
+
+fn together(answers: [Result<Vec<Match>, String>; 4]) -> Result<Vec<Match>, String> {
+    let failures: Vec<String> = [APPLE_BOOKS, GOODREADS, OPEN_LIBRARY, LIBGEN].iter().zip(&answers).filter_map(|(source, answer)| Some(format!("{source} ({})", answer.as_ref().err()?))).collect();
+    let found: Vec<Match> = answers.into_iter().flatten().flatten().collect();
+    if found.is_empty() && !failures.is_empty() { Err(failures.join(", ")) } else { Ok(found) }
 }
 
 fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, T)> {
@@ -662,6 +664,15 @@ mod tests {
         assert_eq!(merged(("Barsetshire", 2.0), ("Barsetshire", 0.0), true), is("Barsetshire", 2.0));
         assert_eq!(merged(("Penguin", 12.0), ("", 0.0), true), is("Penguin", 12.0));
         assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 2.0), false), is("Penguin", 12.0));
+    }
+
+    #[test]
+    fn a_silent_source_is_not_an_empty_one() {
+        let none = || Ok(Vec::new());
+        let down = || Err("down".to_string());
+        assert_eq!(together([none(), none(), none(), none()]), Ok(Vec::new()));
+        assert_eq!(together([none(), down(), none(), down()]), Err("Goodreads (down), Library Genesis (down)".into()));
+        assert_eq!(together([Ok(vec![Match::default()]), down(), down(), down()]), Ok(vec![Match::default()]));
     }
 
     #[test]
