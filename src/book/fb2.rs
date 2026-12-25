@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta, nest, read_parts, unread, year};
+use super::{Book, Chapter, ImageStore, Meta, read_parts, unread, year};
 use crate::hash::FastMap;
 use base64::Engine;
 use base64::alphabet::STANDARD;
@@ -41,9 +41,8 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).copied();
     }
     book.toc = book.headings();
-    // The title of the book stands beside its first section, not above it.
-    for chapter in book.toc.chunk_by_mut(|a, b| a.chapter == b.chapter) {
-        nest(chapter, |entry| sections[entry.chapter][entry.block].max(1));
+    for entry in &mut book.toc {
+        entry.depth = sections[entry.chapter][entry.block];
     }
     Ok(book)
 }
@@ -526,7 +525,10 @@ mod tests {
             entries(&[("Book", 0, 0), ("Part One", 0, 0), ("Departure", 0, 1), ("Night", 0, 2), ("Arrival", 0, 1), ("Part Two", 1, 0), ("Home", 1, 1)])
         );
         // A section with no title does not make a level.
-        assert_eq!(contents(&format!("<section>{}<section/>{}</section>", section("One", text), section("Two", text))), entries(&[("One", 0, 0), ("Two", 0, 0)]));
+        let untitled = format!("<section>{}<section/>{}</section>", section("One", text), section("Two", text));
+        assert_eq!(contents(&untitled), entries(&[("One", 0, 0), ("Two", 0, 0)]));
+        assert_eq!(contents(&section("Part", &[section("Zero", text), untitled].concat())), entries(&[("Part", 0, 0), ("Zero", 0, 1), ("One", 0, 1), ("Two", 0, 1)]));
+        assert_eq!(contents(&section("", &section("One", text))), entries(&[("One", 0, 0)]));
     }
 
     #[test]

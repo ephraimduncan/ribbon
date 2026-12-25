@@ -621,6 +621,7 @@ struct Open<'a> {
     blocks: usize,
     height: f32,
     below: f32,
+    titled: bool,
 }
 
 impl Styles {
@@ -869,7 +870,7 @@ pub struct Parsed {
     pub anchors: HashMap<String, usize>,
     /// Where the text of each block ends in the source.
     pub ends: Vec<usize>,
-    /// How many `<section>` elements are open around each block.
+    /// How many sections with a title are open around each block. The title of a section does not count its own.
     pub sections: Vec<usize>,
     pub title: Option<String>,
 }
@@ -1245,6 +1246,7 @@ impl<'a, 's> Builder<'a, 's> {
                 blocks: self.out.blocks.len(),
                 height: style.height.unwrap_or(0.0),
                 below: style.below.unwrap_or(0.0),
+                titled: false,
             });
             if mark_changed {
                 self.open_mark();
@@ -1311,7 +1313,12 @@ impl<'a, 's> Builder<'a, 's> {
                     }
                 }
                 "title" => check_title = true,
-                "hgroup" => check_grouped = true,
+                "hgroup" => {
+                    check_grouped = true;
+                    if let Some(section) = self.open.last_mut().filter(|open| open.name == "section") {
+                        section.titled |= self.out.blocks[closed.blocks..].iter().any(|block| matches!(block.kind, Kind::Heading(_)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1757,7 +1764,7 @@ impl<'a, 's> Builder<'a, 's> {
             self.out.anchors.entry(id).or_insert(self.out.blocks.len());
         }
         self.out.ends.push(self.at);
-        self.out.sections.push(self.open.iter().filter(|open| open.name == "section").count());
+        self.out.sections.push(self.open.iter().filter(|open| open.titled).count());
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });
     }
