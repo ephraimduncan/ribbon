@@ -204,6 +204,8 @@ pub struct Reader {
     pub sought: Option<Sought>,
     pub auto: bool,
     pub swipe: f32,
+    /// A gesture of the trackpad runs. A mouse wheel sends no start and no end.
+    gesture: bool,
     /// The fingers turned the page, so the momentum after them must not turn it again.
     flicked: bool,
     pub window: Cell<(f32, f32)>,
@@ -429,6 +431,7 @@ impl Reader {
             found: Vec::new(),
             auto: false,
             swipe: 0.0,
+            gesture: false,
             flicked: false,
             window: Cell::new(init_window),
             scroll: Rc::new(Cell::new(0.0)),
@@ -711,6 +714,7 @@ impl Reader {
             };
         }
         self.place = next;
+        self.swipe = 0.0;
         self.picked = None;
         self.marked = None;
     }

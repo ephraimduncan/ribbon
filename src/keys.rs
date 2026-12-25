@@ -603,4 +603,16 @@ mod tests {
         assert!(rt.state.notice.take().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_mouse_wheel_does_not_move_the_page_sideways() {
+        let (dir, mut rt) = reading("wheel", Layout::Pages);
+        let place = open(&mut rt).place;
+        for dx in [-40.0; 10] {
+            rt.wheel_event(rune::WheelEvent::new(dx, 0.0).at(700.0, 400.0));
+            rt.frame(0.016);
+        }
+        assert_eq!((open(&mut rt).swipe, open(&mut rt).place), (0.0, place));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -264,10 +264,14 @@ fn swipe(s: &mut App, wheel: rune::WheelEvent, tx: &mut Tx) -> bool {
         return true;
     }
     r.flicked = false;
+    if wheel.phase == rune::GesturePhase::Began {
+        (r.gesture, r.swipe) = (true, 0.0);
+    }
     let (dx, dy) = (wheel.dx, wheel.dy);
     let width = r.window.get().0;
     match wheel.phase {
         rune::GesturePhase::Ended => {
+            r.gesture = false;
             let pulled = std::mem::take(&mut r.swipe);
             if pulled.abs() > width * 0.25 {
                 r.flicked = true;
@@ -275,7 +279,7 @@ fn swipe(s: &mut App, wheel: rune::WheelEvent, tx: &mut Tx) -> bool {
             }
             true
         }
-        _ if dx.abs() > dy.abs() || r.swipe != 0.0 => {
+        _ if r.gesture && (dx.abs() > dy.abs() || r.swipe != 0.0) => {
             r.swipe += dx;
             true
         }
