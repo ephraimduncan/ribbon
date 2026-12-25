@@ -84,12 +84,10 @@ impl Find {
         if !self.getting.insert(key.clone()) {
             return;
         }
-        let (page, send, waker) = (book.page.clone(), self.send.clone(), self.waker.clone());
+        let (send, waker) = (self.send.clone(), self.waker.clone());
         std::thread::spawn(move || {
-            let _ = send.send(Answer::Fetched {
-                key,
-                result: fetch_epub(&page),
-            });
+            let result = fetch_epub(&key);
+            let _ = send.send(Answer::Fetched { key, result });
             if let Some(wake) = waker {
                 wake();
             }
