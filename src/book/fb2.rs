@@ -89,10 +89,14 @@ fn binary_offsets(bytes: &[u8], encoding: &'static encoding_rs::Encoding, mut po
         }
         let header_end = tag_start + end;
         let header = encoding.decode_without_bom_handling(&bytes[tag_start..header_end]).0;
-        let id = html::tokens(&header).next().and_then(|t| match t {
-            Token::Tag(tag) => tag.attr("id"),
-            _ => None,
-        });
+        let (id, empty) = match html::tokens(&header).next() {
+            Some(Token::Tag(tag)) => (tag.attr("id"), tag.empty),
+            _ => (None, false),
+        };
+        if empty {
+            pos = header_end;
+            continue;
+        }
         let body_len = html::find_ascii_ci(&bytes[header_end..], close).unwrap_or(bytes.len() - header_end);
         if let Some(id) = id {
             out.insert(id, (header_end as u64, body_len));
@@ -333,6 +337,12 @@ mod tests {
             let (start, len) = split(&bytes).1["b"];
             assert_eq!(decode_base64(&bytes[start as usize..start as usize + len]).as_deref(), Some(b"world".as_slice()));
         }
+    }
+
+    #[test]
+    fn an_empty_picture_does_not_hide_the_next_one() {
+        let xml = BOOK.replace("<binary id", "<binary id=\"none\" content-type=\"image/jpeg\"/><binary id");
+        assert_eq!(read(xml.as_bytes()).unwrap().cover.as_deref(), Some(b"hello".as_slice()));
     }
 
     #[test]
