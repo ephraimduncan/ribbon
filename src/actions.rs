@@ -10,8 +10,10 @@ use rune::{FileDialogOptions, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 pub fn pick_books(tx: &mut Tx) {
     let options = FileDialogOptions { title: "Add books".into(), ..Default::default() }.filter("Books", &book::EXTENSIONS);
     tx.open_files(options, |s: &mut App, picked, _| {
-        if let Ok(Some(files)) = picked {
-            s.take_in(&files);
+        match picked {
+            Ok(Some(files)) => s.take_in(&files),
+            Ok(None) => {}
+            Err(e) => s.notice = Some(format!("Could not show the files: {e}. Drop the books on the window instead.")),
         }
     });
 }
@@ -297,10 +299,14 @@ pub fn export_highlights(s: &mut App, tx: &mut Tx) {
     }
     let options = FileDialogOptions { title: "Export highlights".into(), file_name: Some("Highlights.md".into()), ..Default::default() }.filter("Markdown", &["md"]);
     tx.save_file(options, move |s: &mut App, picked, _| {
-        if let Ok(Some(path)) = picked
-            && let Err(e) = std::fs::write(&path, &out)
-        {
-            s.notice = Some(format!("Could not write {}: {e}", path.display()));
+        match picked {
+            Ok(Some(path)) => {
+                if let Err(e) = std::fs::write(&path, &out) {
+                    s.notice = Some(format!("Could not write {}: {e}", path.display()));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => s.notice = Some(format!("Could not ask where to save the highlights: {e}")),
         }
     });
 }
