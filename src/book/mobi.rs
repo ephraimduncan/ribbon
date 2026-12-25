@@ -574,6 +574,16 @@ mod tests {
     }
 
     #[test]
+    fn a_link_opens_the_block_that_its_place_stands_in() {
+        let body = "<p><a filepos=0000000000>go</a></p><p>zero</p><h2><a name=\"c\"></a>Chapter</h2>It was dark.<div align=\"center\"><p>para</p>more</div><p><img recindex=\"1\"/>under it</p><mbp:pagebreak/><blockquote><p>part</p></blockquote>";
+        for (target, place) in [("<h2", (0, 2)), ("<a name", (0, 2)), ("It was", (0, 3)), ("<div", (0, 4)), ("<p>para", (0, 4)), ("more", (0, 5)), ("<p><img", (0, 6)), ("<img", (0, 6)), ("under", (0, 7)), ("<mbp", (1, 0)), ("<blockquote", (1, 0)), ("part", (1, 0))] {
+            let at = format!("filepos={:010}", body.find(target).unwrap());
+            let book = read(mobi(&[body.replacen("filepos=0000000000", &at, 1).as_bytes()], 0, 65001)).unwrap();
+            assert_eq!(book.chapters[0].blocks[0].links[0].to, Some(place), "{target}");
+        }
+    }
+
+    #[test]
     fn unpacks_palmdoc_compression() {
         let mut out = Vec::new();
         // "abc", then a copy of 3 bytes from 3 back, a space joined to "d", and two literals.

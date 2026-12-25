@@ -1281,6 +1281,9 @@ struct Builder<'a, 's> {
     text: String,
     marks: Vec<Mark>,
     kind: Option<Kind>,
+    /// Where the tag that is read now stands.
+    at: usize,
+    /// Where the last block ended. A link to a place after that leads to the next block.
     start: usize,
     size_single: Option<(f32, usize)>,
     sizes: Vec<(f32, usize)>,
@@ -1334,6 +1337,7 @@ impl<'a, 's> Builder<'a, 's> {
             text: String::new(),
             marks: Vec::new(),
             kind: None,
+            at: 0,
             start: 0,
             size_single: None,
             sizes: Vec::new(),
@@ -1362,6 +1366,7 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>) {
+        self.at = tag.at;
         let name = name_cow.as_ref();
         if tag.close {
             return self.close(name);
@@ -1421,13 +1426,13 @@ impl<'a, 's> Builder<'a, 's> {
             }
             "br" => self.push_raw('\n'),
             "hr" if shown && self.skip == 0 => {
-                self.place(tag.at, Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
-                self.start = tag.at;
+                self.place(Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
+                self.start = tag.at + 1;
             }
-            "hgroup" if !tag.empty => (self.kind, self.start) = (Some(Kind::Heading(2)), tag.at),
+            "hgroup" if !tag.empty => self.kind = Some(Kind::Heading(2)),
             _ if block && self.grouped => self.push_raw('\n'),
             _ if block => {
-                (self.kind, self.start) = (heading, tag.at);
+                self.kind = heading;
                 self.in_para = matches!(name, "p" | "blockquote");
                 match name.as_bytes() {
                     [b'h', level @ b'1'..=b'6'] if !tag.empty => self.kind = Some(Kind::Heading(level - b'0')),
@@ -1450,8 +1455,8 @@ impl<'a, 's> Builder<'a, 's> {
         }
         if let Some(src) = picture {
             let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
-            self.place(tag.at, Block { kind: Kind::Image, text: alt, align: Align::Center, wide: sheet.plain.over(sheet.important).wide == Some(true) || attrs.width == Some("100%"), image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
-            self.start = tag.at;
+            self.place(Block { kind: Kind::Image, text: alt, align: Align::Center, wide: sheet.plain.over(sheet.important).wide == Some(true) || attrs.width == Some("100%"), image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
+            self.start = tag.at + 1;
         }
         if !tag.empty && !is_void(name) {
             if let Some(Size::Root(by)) = style.size {
@@ -1945,6 +1950,7 @@ impl<'a, 's> Builder<'a, 's> {
             self.links.clear();
         } else {
             self.emit();
+            self.start = self.at;
         }
         self.open_mark();
         self.href = href.map(|href| (0, href));
@@ -1986,7 +1992,7 @@ impl<'a, 's> Builder<'a, 's> {
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
         let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
         let unindented = style.indent.is_some_and(|indent| indent.abs() <= 0.2);
-        self.place(self.start, Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
+        self.place(Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
     }
 
     fn keep_own_markers(&mut self, items: &[usize]) {
@@ -2016,8 +2022,8 @@ impl<'a, 's> Builder<'a, 's> {
         self.out
     }
 
-    fn place(&mut self, at: usize, block: Block, raw: Raw) {
-        self.out.starts.push(at);
+    fn place(&mut self, block: Block, raw: Raw) {
+        self.out.starts.push(self.start);
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });
     }
