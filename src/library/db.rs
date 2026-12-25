@@ -233,17 +233,15 @@ impl Db {
 
     pub fn transaction<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
         self.conn.prepare_cached("SAVEPOINT batch")?.execute([])?;
-        match f(self) {
-            Ok(out) => {
-                self.conn.prepare_cached("RELEASE SAVEPOINT batch")?.execute([])?;
-                Ok(out)
-            }
-            Err(e) => {
-                let _ = self.conn.prepare_cached("ROLLBACK TO SAVEPOINT batch").and_then(|mut s| s.execute([]));
-                let _ = self.conn.prepare_cached("RELEASE SAVEPOINT batch").and_then(|mut s| s.execute([]));
-                Err(e)
-            }
+        let result = f(self).and_then(|out| {
+            self.conn.prepare_cached("RELEASE SAVEPOINT batch")?.execute([])?;
+            Ok(out)
+        });
+        if result.is_err() {
+            let _ = self.conn.prepare_cached("ROLLBACK TO SAVEPOINT batch").and_then(|mut s| s.execute([]));
+            let _ = self.conn.prepare_cached("RELEASE SAVEPOINT batch").and_then(|mut s| s.execute([]));
         }
+        result
     }
 
     pub fn books(&self) -> Result<Vec<BookRow>> {
@@ -490,4 +488,23 @@ fn book_row(r: &Row) -> Result<BookRow> {
         tags: Vec::new(),
         custom: BTreeMap::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_that_cannot_commit_leaves_no_open_transaction() {
+        let db = Db::prepare(Connection::open_in_memory().unwrap()).unwrap();
+        // A deferred key fails at the release, as a full disk does, and not in the batch.
+        let failed = db.transaction(|db| {
+            db.conn.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+            db.conn.execute("INSERT INTO tags (book, tag) VALUES (99, 'sea')", [])
+        });
+        assert!(failed.is_err());
+        assert!(db.conn.is_autocommit());
+        db.transaction(|db| db.set_setting("layout", "table")).unwrap();
+        assert_eq!(db.setting("layout").as_deref(), Some("table"));
+    }
 }
