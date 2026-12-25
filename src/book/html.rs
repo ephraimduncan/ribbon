@@ -297,7 +297,7 @@ pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 #[cfg(target_endian = "big")]
                 let off = (hit.leading_zeros() >> 3) as usize;
                 let pos = i + off;
-                if nlen == 2 || haystack[pos + 1..pos + last_idx].eq_ignore_ascii_case(&needle[1..last_idx]) {
+                if haystack[pos..pos + nlen].eq_ignore_ascii_case(needle) {
                     return Some(pos);
                 }
                 #[cfg(target_endian = "little")]
@@ -1778,6 +1778,21 @@ pub fn squash(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_finds_only_the_whole_word() {
+        let find = |text: &str, word: &str| find_ascii_ci(text.as_bytes(), word.as_bytes());
+        for (text, word) in [
+            ("She used the last of the lamp oil", "see"),
+            ("The Book of Psalms", "all"),
+            ("Alfred Tennyson", "free"),
+            ("I watched a video tonight and slept", "do"),
+            ("In 45:16 it says that they were", "4:16"),
+        ] {
+            assert_eq!(find(text, word), None, "{word} in {text}");
+        }
+        assert_eq!(find("She used the lamp and then could SEE the sea", "see"), Some(33));
+    }
 
     #[test]
     fn paragraphs_keep_inline_styles_and_drop_markup() {
