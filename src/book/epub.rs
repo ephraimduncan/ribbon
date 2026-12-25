@@ -290,7 +290,7 @@ impl Package {
         if p.meta.author.is_empty() {
             p.meta.author = names(|c| c.main && !c.has("trl"));
         }
-        p.spine = spine_ids.iter().filter_map(|id| manifest.get(id)).filter(|item| item.1.contains("html") || item.1.is_empty()).map(|item| item.0.clone()).collect();
+        p.spine = spine_ids.iter().filter_map(|id| manifest.get(id)).filter(|item| is_page(&item.1)).map(|item| item.0.clone()).collect();
         let nav = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "nav"));
         let ncx = ncx_id.and_then(|id| manifest.get(&id)).or_else(|| manifest.values().find(|item| item.1 == "application/x-dtbncx+xml"));
         p.toc_path = nav.or(ncx).map(|item| item.0.clone());
@@ -311,6 +311,11 @@ impl Package {
         p.cover = by_property.or(by_meta).or_else(by_name).map(|(_, item)| item.0.clone());
         p
     }
+}
+
+fn is_page(media_type: &str) -> bool {
+    let kind = media_type.to_ascii_lowercase();
+    kind.contains("html") || matches!(kind.as_str(), "" | "text/x-oeb1-document" | "application/x-dtbook+xml" | "application/xml" | "text/xml")
 }
 
 fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
@@ -571,6 +576,15 @@ mod tests {
         for (source, author, translator) in cases {
             let meta = meta(source);
             assert_eq!((meta.author.as_str(), meta.translator.as_str()), (author, translator), "{source}");
+        }
+    }
+
+    #[test]
+    fn pages_with_an_old_media_type_are_read() {
+        for (kind, chapters) in [("application/xhtml+xml", 1), ("Application/XHTML+XML", 1), ("", 1), ("text/x-oeb1-document", 1), ("application/x-dtbook+xml", 1), ("text/xml", 1), ("application/pdf", 0), ("image/svg+xml", 0)] {
+            let opf = format!("<package><manifest><item id='a' href='a.htm' media-type='{kind}'/></manifest><spine><itemref idref='a'/></spine></package>");
+            let book = read(&epub(&[("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &opf), ("OEBPS/a.htm", "<p>Call me Ishmael.</p>")])).unwrap();
+            assert_eq!(book.chapters.len(), chapters, "{kind}");
         }
     }
 
