@@ -906,7 +906,7 @@ fn break_single_face(
             while p < len {
                 let b = bytes[p];
                 if b > b' ' && b < 127 {
-                    if b == b'-' && p > at {
+                    if matches!(b, b'-' | b'?') && p > at {
                         maybe_dash = true;
                     }
                     whole += adv[prev][b as usize];

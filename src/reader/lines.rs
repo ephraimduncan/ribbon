@@ -226,7 +226,7 @@ impl Breaker<'_> {
 }
 
 /// A line can end after these marks inside a word, with no added hyphen.
-const BREAKS: [char; 5] = ['-', '\u{2010}', '\u{2013}', '\u{2014}', '…'];
+const BREAKS: [char; 7] = ['-', '\u{2010}', '\u{2013}', '\u{2014}', '…', '?', '\u{200b}'];
 
 #[inline]
 pub(super) fn has_break_dash(word: &str) -> bool {
@@ -260,7 +260,7 @@ pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usi
             }
             letters(run, i, out);
             run = i + 1;
-            if b == b'-' && begun && starts_line(&word[run..]) {
+            if matches!(b, b'-' | b'?') && can_cut(word, run, begun) {
                 out.push((run, false));
             }
         }
@@ -274,11 +274,19 @@ pub(super) fn cuts_into(word: &str, hyphenate: &mut dyn FnMut(&str, &mut Vec<usi
         }
         letters(run, i, out);
         run = i + c.len_utf8();
-        if BREAKS.contains(&c) && begun && starts_line(&word[run..]) {
+        if BREAKS.contains(&c) && can_cut(word, run, begun) {
             out.push((run, false));
         }
     }
     letters(run, word.len(), out);
+}
+
+/// A line can end after a mark if a word comes before it and after it. A long row of one mark can break in the row.
+fn can_cut(word: &str, at: usize, begun: bool) -> bool {
+    let (before, rest) = word.split_at(at);
+    let mut row = before.chars().rev();
+    let mark = row.next();
+    (begun && starts_line(rest)) || (rest.chars().next() == mark && row.take(3).filter(|c| Some(*c) == mark).count() == 3)
 }
 
 /// Text that starts with a closing mark stays with the text before it. A quote mark opens only if a word follows it.
@@ -321,6 +329,9 @@ mod tests {
         assert_eq!(lines("you see?—Posted", 100.0, 0.0), ["you see?—", "Posted"]);
         assert_eq!(lines("I said—“go", 80.0, 0.0), ["I said—", "“go"]);
         assert_eq!(lines("so well…perhaps", 90.0, 0.0), ["so well…", "perhaps"]);
+        assert_eq!(lines("a.b/search?query", 110.0, 0.0), ["a.b/search?", "query"]);
+        assert_eq!(lines("year--1850", 60.0, 0.0), ["year--", "1850"]);
+        assert_eq!(lines("---------- ab——————cd", 60.0, 0.0), ["------", "----", "ab————", "——cd"]);
     }
 
     #[test]
