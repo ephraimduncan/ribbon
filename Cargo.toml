@@ -40,11 +40,11 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "8bc2c67995
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "8bc2c67995066d9444b9c8fce3952bf454a41eba" }
 
 [profile.dev]
-debug = "line-tables-only"
+# With debug information, each build on macOS leaves its object files in `target`.
+debug = false
 opt-level = 1
 
 [profile.dev.package."*"]
-debug = false
 opt-level = 2
 
 [profile.release]
