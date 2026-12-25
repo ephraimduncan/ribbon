@@ -49,15 +49,8 @@ fn main() {
             ("book-stats", demo::book_stats),
             ("states", demo::states),
         ],
-        fonts: &[
-            include_bytes!("../assets/fonts/Literata.ttf"),
-            include_bytes!("../assets/fonts/Literata-Italic.ttf"),
-            include_bytes!("../assets/fonts/Newsreader.ttf"),
-            include_bytes!("../assets/fonts/Newsreader-Italic.ttf"),
-            include_bytes!("../assets/fonts/Inter.ttf"),
-            include_bytes!("../assets/fonts/Inter-Italic.ttf"),
-        ],
-        families: ("Literata", "ui-monospace"),
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
         setup: Some(|s: &mut App, waker| {
             s.waker = Some(waker);
             s.resume_backup();

@@ -597,12 +597,22 @@ struct SharedCache {
 
 impl Default for SharedCache {
     fn default() -> SharedCache {
-        SharedCache { ts: TextSystem::default(), fonts: FastMap::default(), hyphens: FastMap::default(), raw_cuts: Vec::new(), cuts_buf: Vec::new() }
+        SharedCache { ts: TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES), fonts: FastMap::default(), hyphens: FastMap::default(), raw_cuts: Vec::new(), cuts_buf: Vec::new() }
     }
 }
 
 thread_local! {
     static CACHE: RefCell<SharedCache> = RefCell::new(SharedCache::default());
+}
+
+/// Runs `f` with the fonts that books have added.
+fn with_cache<R>(f: impl FnOnce(&mut SharedCache) -> R) -> R {
+    CACHE.with_borrow_mut(|cache| {
+        if cache.ts.follow_full_faces() {
+            cache.fonts.clear();
+        }
+        f(cache)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1191,7 +1201,7 @@ impl Flow {
         let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(chapter, &c.blocks, size)).unwrap_or_default();
         if self.ty.page.is_none() && labels_next(book, chapter) {
             let label = &book.chapters[chapter].blocks[0];
-            blocks[0] = CACHE.with_borrow_mut(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
+            blocks[0] = with_cache(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
         }
         let (tops, height) = stack_blocks(&blocks, self.ty.page);
         let column = Rc::new(Column { blocks, tops, height });
@@ -1344,7 +1354,7 @@ impl Flow {
         let mut text_blocks = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
         let middle = text_blocks.peek().is_some() && text_blocks.all(|block| block.align == Align::Center);
 
-        CACHE.with_borrow_mut(|cache| {
+        with_cache(|cache| {
             if building {
                 self.prewarm_blocks(blocks, cache, epoch);
             }
@@ -2148,9 +2158,6 @@ mod tests {
 
     #[test]
     fn fast_font_metrics_match_full_text_shaping() {
-        rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
-        rune::text::add_font(include_bytes!("../../assets/fonts/Newsreader.ttf").to_vec());
-        rune::text::add_font(include_bytes!("../../assets/fonts/Inter.ttf").to_vec());
         let samples = [
             "Ishmael,",
             "AVATAR",
@@ -2170,7 +2177,7 @@ mod tests {
             "from",
             "afterwards)",
         ];
-        let mut ts = TextSystem::default();
+        let mut ts = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
         for family in ["Literata", "Newsreader", "Inter"] {
             let style = TextStyle { line_height: 29.0, ..TextStyle::new(18.0, 400.0) }.family(Family::Named(family));
             let mut metrics = FontMetrics::new(&mut ts, style);
@@ -2183,9 +2190,36 @@ mod tests {
     }
 
     #[test]
+    fn lines_break_by_the_widths_of_the_font_on_the_page() {
+        let text = "Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world. ".repeat(4);
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![Block { text: text.trim().into(), ..Block::default() }] }], ..Book::default() };
+        let mut window = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
+        let mut lines = |family| {
+            let ty = Type { family, size: 18.0, line: 29.0, column: 520.0, justify: true, page: None, tallest: 667.0 };
+            let lines = Flow::new(ty, &book).column(&book, 0, &mut |_| None).blocks[0].lines.clone();
+            window.follow_full_faces();
+            for line in &lines {
+                let shown = format!("{}{}", &text[line.start()..line.end()], if line.hyphen() { "-" } else { "" });
+                let width = window.measure(&shown, ty.body(), 1.0).0;
+                assert!(width <= ty.column, "{family} {shown:?} is {width} wide");
+            }
+            lines
+        };
+        let newsreader = lines("Newsreader");
+        assert_ne!(lines("Literata"), newsreader);
+
+        let mut embedded = include_bytes!("../../assets/fonts/Newsreader.ttf").to_vec();
+        for (name, other) in [(b"Newsreader".to_vec(), b"Newsreadex".to_vec()), ("Newsreader".bytes().flat_map(|b| [0, b]).collect(), "Newsreadex".bytes().flat_map(|b| [0, b]).collect())] {
+            while let Some(at) = embedded.windows(name.len()).position(|part| part == name) {
+                embedded[at..at + name.len()].copy_from_slice(&other);
+            }
+        }
+        assert_eq!(rune::text::add_font(embedded), ["Newsreadex"]);
+        assert_eq!(lines("Newsreadex"), newsreader);
+    }
+
+    #[test]
     fn retype_matches_fresh_layout_across_width_height_justify_and_size() {
-        rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
-        rune::text::add_font(include_bytes!("../../assets/fonts/Literata-Italic.ttf").to_vec());
         let book = Book {
             chapters: vec![crate::book::Chapter {
                 title: "Loomings".into(),
