@@ -1,4 +1,4 @@
-use super::flow::{Column, LABEL_GAP, Laid, Shape, label_style};
+use super::flow::{Column, LABEL_GAP, Laid, Shape, label_style, link_target};
 use super::lines::Face;
 use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, html_between, parse_key, selected, slices_between};
 use crate::bible;
@@ -594,6 +594,15 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                     let inside = words.map(move |word| word.start.max(from) - from..word.end.min(from + len).saturating_sub(from));
                     inside.filter(|word| word.start < word.end).map(|word| band(word, p)).collect::<Vec<_>>()
                 };
+                let linked = |mut words: El, block: usize, from: usize, len: usize| {
+                    for link in &blocks[block].links {
+                        let range = link.range.start.max(from) - from..link.range.end.min(from + len).saturating_sub(from);
+                        if let Some(target) = link_target(link).filter(|_| range.start < range.end) {
+                            words = words.link(Link::new(range, target).hover(LinkPaint::new().underline(p.ink))).on_link(follow);
+                        }
+                    }
+                    words
+                };
                 let placed = |words: El| match laid.align {
                     Side::Center => words.align(Align::Center),
                     Side::End => words.align(Align::End),
@@ -602,15 +611,15 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let mut head = col().key(key.clone()).w(width).h(laid.height);
                 if !label.is_empty() {
                     let words = running_head(label, p).w_full().wrap().text_highlights(found(index, 0, label.len()));
-                    head = head.child(placed(words).mb(LABEL_GAP));
+                    head = head.child(placed(linked(words, index, 0, label.len())).mb(LABEL_GAP));
                 }
                 let italic = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
-                let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap()
-                    .text_highlights(found(titled, blocks[titled].text.len().saturating_sub(title.len()), title.len()));
+                let from = blocks[titled].text.len().saturating_sub(title.len());
+                let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap().text_highlights(found(titled, from, title.len()));
                 if *hang > 0.0 {
                     words = words.pl(*hang).text_indent(-*hang);
                 }
-                head.child(placed(words))
+                head.child(placed(linked(words, titled, from, title.len())))
             })
         }
         Shape::Heading | Shape::Text { .. } => {

@@ -1508,7 +1508,7 @@ impl Flow {
     }
 }
 
-fn link_target(link: &crate::book::html::Link) -> Option<String> {
+pub fn link_target(link: &crate::book::html::Link) -> Option<String> {
     match link.to {
         Some((chapter, block)) => Some(format!("to:{chapter}:{block}")),
         None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => Some(format!("web:{}", link.href)),
