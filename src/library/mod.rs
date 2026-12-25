@@ -359,7 +359,13 @@ pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     if is_thumbnail(bytes) {
         return Some(bytes.to_vec());
     }
-    let image = image::load_from_memory(bytes).ok()?;
+    let mut image = image::load_from_memory(bytes).ok()?;
+    if image.color().has_alpha() {
+        // A JPEG has no transparency, and the hidden colour of a clear pixel is often black.
+        let mut ground = image::RgbaImage::from_pixel(image.width(), image.height(), image::Rgba([255; 4]));
+        image::imageops::overlay(&mut ground, &image.to_rgba8(), 0, 0);
+        image = ground.into();
+    }
     let small = if image.height() > COVER_HEIGHT {
         image.resize(COVER_HEIGHT * 2, COVER_HEIGHT, image::imageops::FilterType::Triangle)
     } else {
@@ -631,5 +637,20 @@ mod tests {
         let (w, h) = image::ImageReader::new(io::Cursor::new(&shrunk)).with_guessed_format().unwrap().into_dimensions().unwrap();
         assert!(h <= COVER_HEIGHT && w > 0);
         assert_eq!(thumbnail(b"not an image"), None);
+    }
+
+    #[test]
+    fn a_transparent_cover_gets_a_white_ground() {
+        let mut cover = image::RgbaImage::new(400, 1000);
+        for x in 100..300 {
+            for y in 100..900 {
+                cover.put_pixel(x, y, image::Rgba([200, 200, 200, 255]));
+            }
+        }
+        let mut png = io::Cursor::new(Vec::new());
+        cover.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let shown = image::load_from_memory(&thumbnail(png.get_ref()).unwrap()).unwrap().to_rgb8();
+        assert!(shown.pixels().all(|p| p[0] > 180), "also not at the edge of the picture");
+        assert!(shown.get_pixel(0, 0)[0] > 250);
     }
 }
