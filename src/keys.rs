@@ -83,7 +83,7 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if r.bible.open => crate::bible::view::toggle(s, tx),
         Key::Escape if r.zen => view::toggle_zen(s, tx),
         Key::Escape => view::close(s, tx),
-        Key::Command('z') => {
+        Key::Command('z') if !event.mods.shift => {
             if let Some(lib) = &s.lib {
                 r.undo(lib);
             }
@@ -99,4 +99,57 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{Book, Chapter, Kind, html::Block};
+    use crate::library::{Library, db::Place};
+    use crate::reader::{Picked, Reader};
+    use rune::{Env, Mods, Runtime};
+
+    fn reading(name: &str, layout: Layout) -> (std::path::PathBuf, Runtime<App>) {
+        let dir = std::env::temp_dir().join(format!("ribbon-keys-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        let blocks = (0..200).map(|i| Block { kind: Kind::Para, text: format!("Paragraph {i} says that a whale is a large fish with a horizontal tail."), paragraph: true, ..Block::default() }).collect();
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        lib.db.add_book("a.epub", "epub", &book.meta, (1000, book.words()), None, 1000).unwrap();
+        let mut reader = Reader::new(&lib, lib.db.books().unwrap().remove(0), book, Place { block: 80, ..Place::default() }, None);
+        reader.look.layout = layout;
+        reader.retype();
+        let mut app = App::blank(dir.clone());
+        (app.lib, app.reader, app.screen) = (Some(lib), Some(reader), Screen::Reader);
+        let mut rt = Runtime::new(app, crate::views::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.frame(0.02);
+        (dir, rt)
+    }
+
+    fn press(rt: &mut Runtime<App>, key: Key, shift: bool) {
+        rt.key(KeyEvent { key, mods: Mods { shift, ..Mods::default() } });
+        rt.frame(0.02);
+        rt.frame(0.02);
+    }
+
+    fn open(rt: &mut Runtime<App>) -> &mut Reader {
+        rt.state.reader.as_mut().unwrap()
+    }
+
+    #[test]
+    fn redo_does_not_remove_a_highlight() {
+        let (dir, mut rt) = reading("redo", Layout::Scroll);
+        for offset in [0, 10] {
+            let App { lib, reader, .. } = &mut rt.state;
+            let reader = reader.as_mut().unwrap();
+            let start = Place { offset, ..Place::default() };
+            reader.picked = Some(Picked { start, end: Place { offset: offset + 5, ..start }, text: "words".into() });
+            reader.highlight(lib.as_ref().unwrap(), 1).unwrap();
+        }
+        press(&mut rt, Key::Command('z'), false);
+        press(&mut rt, Key::Command('z'), true);
+        assert_eq!(open(&mut rt).highlights.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
