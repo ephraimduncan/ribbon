@@ -2331,7 +2331,9 @@ impl<'a, 's> Builder<'a, 's> {
         }
         let before = self.text.chars().next_back().filter(|c| !c.is_whitespace());
         let one_word = !text.contains(char::is_whitespace) || text.contains(['+', '-', '−', '=']);
-        one_word && (before.is_some() || text.chars().count() == 1) && !(raised && ends_a_word(before, text))
+        // At the start of a paragraph, a capital is a drop cap, but a small letter or a number is the mark of a note.
+        let mark = text.starts_with(|c: char| c.is_ascii_digit()) || (text.chars().count() == 1 && text.contains(char::is_lowercase));
+        one_word && (before.is_some() || mark) && !(raised && ends_a_word(before, text))
     }
 
     /// Whether the end of the text can be part of a place where a space was lost.
@@ -2649,7 +2651,6 @@ fn ends_a_word(before: Option<char>, letters: &str) -> bool {
         (before, letters),
         (_, "st" | "nd" | "rd" | "th" | "ST" | "ND" | "RD" | "TH")
             | (Some('0'..='9' | 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M'), "e" | "er" | "re")
-            | (Some('0'..='9' | 'N'), "o")
             | (Some('M'), "c" | "r" | "rs" | "me" | "lle")
             | (Some('S'), "t" | "te" | "r")
             | (Some('D' | 'J'), "r")
@@ -3025,6 +3026,8 @@ mod tests {
         let read = |page: &str| blocks(&format!("<p>{page}</p>")).blocks[0].text.clone();
         assert_eq!(read("2<sup>n</sup> 10<sup>-3</sup> x<sub>n+1</sub> T<sub>max</sub> note<sup>a</sup> e<sup>ix</sup> Cl<sup>-</sup> A<sup>T</sup>"), "2ⁿ 10⁻³ xₙ₊₁ Tₘₐₓ noteᵃ eⁱˣ Cl⁻ Aᵀ");
         assert_eq!(read("1<sup>st</sup> 4<sup>TH</sup> XIX<sup>e</sup> M<sup>c</sup>Kay x<sup>q</sup> <sub>see note</sub> a<sup>[b2]</sup>"), "1st 4TH XIXe McKay xq see note a[b²]");
+        assert_eq!(read("<sup>12a</sup> One"), "¹²ᵃ One");
+        assert_eq!(read("<sup>T</sup>he man"), "The man");
     }
 
     #[test]
