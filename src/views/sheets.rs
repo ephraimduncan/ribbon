@@ -36,7 +36,7 @@ fn backup_failed(s: &App, why: &str) -> El {
     let p = Palette::day();
     let body = col().gap(8.0)
         .child(title("The backup failed"))
-        .child(text(why).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
+        .child(text(why).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap_anywhere())
         .child(text("Your library is not changed. Ribbon tries again in ten minutes when the library has a repository on GitHub.").font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
     let again = ui::primary("backup-again", "Try again").on_press(|s: &mut App| {
         s.sheet = None;

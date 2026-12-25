@@ -37,7 +37,7 @@ pub fn view(s: &App) -> El {
         .child(idle(ui::word("restore", "Restore a backup from GitHub…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, false))));
     let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(location).child(create).child(foot);
     if let Some(notice) = &s.notice {
-        left = left.child(text(notice).font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap());
+        left = left.child(text(notice).font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap_anywhere());
     }
     row().key("first-run").w_full().h_full().fill(p.wall).child(left).child(folder(&p))
 }
