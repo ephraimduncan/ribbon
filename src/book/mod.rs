@@ -356,6 +356,9 @@ pub fn open(path: &Path) -> Result<Book, String> {
         _ => mobi::read(bytes),
     }?;
     book.finish(path);
+    if book.chapters.is_empty() {
+        return Err("Ribbon found no text in this book.".into());
+    }
     book.file = path.to_path_buf();
     if format == "epub" {
         book.images = ImageStore::epub(path.to_path_buf());

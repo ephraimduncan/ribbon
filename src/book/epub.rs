@@ -12,7 +12,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let container = text(&mut zip, "META-INF/container.xml").ok_or("The EPUB has no container file.")?;
     let opf_path = html::tokens(&container)
         .find_map(|t| match t {
-            Token::Tag(tag) if tag.name == "rootfile" => tag.attr("full-path"),
+            Token::Tag(tag) if local(&tag.name) == "rootfile" => tag.attr("full-path"),
             _ => None,
         })
         .ok_or("The EPUB names no package file.")?;
@@ -166,9 +166,12 @@ fn imports(css: &str, path: &str) -> Vec<String> {
     }
 }
 
-/// The name of a tag without its namespace prefix.
+/// The name of a tag without its namespace prefix. A `dc:` name keeps it, apart from the package's own tags.
 fn local(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
+    match name.split_once(':') {
+        Some((prefix, rest)) if prefix != "dc" => rest,
+        _ => name,
+    }
 }
 
 fn is_note(blocks: &[Block]) -> bool {
@@ -198,7 +201,7 @@ impl Package {
         for token in html::tokens(opf) {
             match token {
                 Token::Tag(tag) if tag.close => field = None,
-                Token::Tag(tag) => match tag.name.as_ref() {
+                Token::Tag(tag) => match local(&tag.name) {
                     "item" => {
                         let href = tag.attr("href").unwrap_or_default();
                         manifest.insert(tag.attr("id").unwrap_or_default(), (
@@ -298,11 +301,11 @@ impl Package {
 
 fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
     let mut out: Vec<(String, String, usize)> = Vec::new();
-    let ncx = path.ends_with(".ncx") || source.contains("<navMap");
+    let ncx = path.ends_with(".ncx") || source.contains("<navMap") || source.contains(":navMap");
     let (mut depth, mut in_toc, mut label, mut href) = (0usize, ncx, None::<String>, None::<String>);
     for token in html::tokens(source) {
         match token {
-            Token::Tag(tag) => match (tag.name.as_ref(), tag.close) {
+            Token::Tag(tag) => match (local(&tag.name), tag.close) {
                 ("navpoint", false) => (depth, label) = (depth + 1, None),
                 ("navpoint", true) => depth = depth.saturating_sub(1),
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
@@ -587,6 +590,22 @@ mod tests {
         assert!(open("OEBPS/a%201.xhtml", b"\x9C\xF1\x02\xE8").unwrap_err().contains("DRM"));
         assert!(open("OEBPS/a%201.xhtml", b"<p>Unlocked</p>").is_ok());
         assert!(open("OEBPS/font.ttf", b"<p>Text</p>").is_ok());
+    }
+
+    #[test]
+    fn reads_package_files_with_namespace_prefixes() {
+        let opf = r#"<opf:package><opf:metadata><dc:title>T</dc:title><opf:meta name="calibre:series" content="S"/></opf:metadata><opf:manifest>
+            <opf:item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><opf:item id="n" href="toc.xml" media-type="application/x-dtbncx+xml"/>
+            </opf:manifest><opf:spine toc="n"><opf:itemref idref="a"/></opf:spine></opf:package>"#;
+        let book = read(&epub(&[
+            ("META-INF/container.xml", r#"<c:container><c:rootfiles><c:rootfile full-path="content.opf"/></c:rootfiles></c:container>"#),
+            ("content.opf", opf),
+            ("toc.xml", "<n:ncx><n:navMap><n:navPoint><n:navLabel><n:text>One</n:text></n:navLabel><n:content src='a.xhtml'/></n:navPoint></n:navMap></n:ncx>"),
+            ("a.xhtml", "<p>Text</p>"),
+        ]))
+        .unwrap();
+        assert_eq!((book.meta.title.as_str(), book.meta.series.as_str(), book.chapters.len()), ("T", "S", 1));
+        assert_eq!(book.toc, [TocEntry { title: "One".into(), chapter: 0, block: 0, depth: 0 }]);
     }
 
     #[test]
