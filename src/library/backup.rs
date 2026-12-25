@@ -268,6 +268,8 @@ fn escape_exclude(path: &str) -> String {
 }
 
 pub fn export(lib: &Library) -> Result<(), String> {
+    // The app can write while the backup reads, so each read is of the same moment.
+    let _moment = lib.db.conn.unchecked_transaction().map_err(fail)?;
     let mut paths: FastMap<i64, String> = FastMap::default();
     {
         let mut stmt = lib.db.conn.prepare_cached("SELECT id, path FROM books").map_err(fail)?;
@@ -835,10 +837,19 @@ fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
     refuse_links(root)?;
     ignore_database(root)?;
-    export(lib)?;
-    let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
-    write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
-    run(root, "git", &["add", "-A"])?;
+    // A book can move while git reads the files, and then its records have the old path.
+    loop {
+        let books = lib.db.book_paths().map_err(fail)?;
+        export(lib)?;
+        let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
+        write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
+        let added = run(root, "git", &["add", "-A"]);
+        let now: FastSet<_> = lib.db.book_paths().map_err(fail)?.into_iter().collect();
+        if books.iter().all(|book| now.contains(book)) {
+            added?;
+            break;
+        }
+    }
     if run(root, "git", &["status", "--porcelain"])?.trim().is_empty() {
         return Ok(false);
     }
@@ -1007,6 +1018,57 @@ mod tests {
             assert_eq!(copy.db.cover(book.id).unwrap().unwrap(), name.as_bytes());
             assert!(marks.iter().any(|mark| mark.book == book.id && mark.note == name));
         }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn records_agree_while_a_book_moves() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-moves-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        let meta = Meta { title: "T".into(), tags: vec!["sea".into()], ..Meta::default() };
+        let id = lib.db.add_book("0.fb2", "fb2", &meta, (0, 0), None, 10).unwrap();
+        std::thread::scope(|scope| {
+            let app = scope.spawn(|| {
+                let app = Library::open(&scratch).unwrap();
+                for n in 0..5_000 {
+                    app.db.set_path(id, &format!("{n}.fb2")).unwrap();
+                }
+            });
+            while !app.is_finished() {
+                export(&lib).unwrap();
+                let records: Value = serde_json::from_str(&fs::read_to_string(scratch.join(RECORDS)).unwrap()).unwrap();
+                assert_eq!(records["books"][0]["path"], records["tags"][0]["book"]);
+            }
+        });
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_book_that_moves_while_git_reads_it_is_in_the_records() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-gap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let root = scratch.join("library");
+        let lib = Library::open(&root).unwrap();
+        fs::write(root.join("heart.fb2"), BOOK).unwrap();
+        lib.sync(10).unwrap();
+        run(&root, "git", &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(root.join(".gitattributes"), "*.fb2 filter=wait").unwrap();
+        run(&root, "git", &["config", "filter.wait.clean", "touch ../reads; until [ -e ../moved ]; do sleep 0.01; done; cat"]).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in (0..2_000).take_while(|_| !scratch.join("reads").exists()) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let app = Library::open(&root).unwrap();
+                app.shelve(&app.db.books().unwrap()[0], "Sea").unwrap();
+                fs::write(scratch.join("moved"), "").unwrap();
+            });
+            commit(&lib).unwrap();
+        });
+        assert_eq!(run(&root, "git", &["ls-files", "*.fb2"]).unwrap(), "Sea/heart.fb2\n");
+        assert!(run(&root, "git", &["show", "HEAD:library.json"]).unwrap().contains("\"Sea/heart.fb2\""));
         let _ = fs::remove_dir_all(&scratch);
     }
 
