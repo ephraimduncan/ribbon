@@ -209,7 +209,7 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
         .child(text(number).font(figures).color(if named { p.ink } else { p.label }).min_w(28.0).mt(4.0).align(Align::End))
         .child(words);
     let cell = if named { cell.fill(p.plinth) } else { cell };
-    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().anchored(format!("verse-{}", run.first), Side::Bottom, Align::Center, 2.0).anchored_in("verses").raise().child(pen_menu(r)));
+    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().anchored(format!("verse-{}", run.first), Side::Bottom, Align::Center, 2.0).anchored_in("chapter").raise().child(pen_menu(r)));
     cell.children(menu)
 }
 

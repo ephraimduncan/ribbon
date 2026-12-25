@@ -802,6 +802,12 @@ mod tests {
             let (_, menu) = shown(&rt, "selection-menu");
             assert!((0.0..=22.0).contains(&(bottom - 29.0 - menu)), "{menu} {bottom}");
         }
+        // The menu leaves the page with its words.
+        rt.wheel(700.0, 500.0, -900.0);
+        (0..6).for_each(|_| { rt.frame(0.2); });
+        assert!(rt.find("selection-menu").is_none() || rect(&rt, "selection-menu")[1] + 34.0 <= 52.0);
+        rt.wheel(700.0, 500.0, 900.0);
+        (0..6).for_each(|_| { rt.frame(0.2); });
         // The mark goes on below the window.
         let place = |block, offset| Place { block, offset, ..Place::default() };
         for (start, end) in [(place(block, 10), place(block + 1, 600)), (place(block, 10), place(block + 9, 600))] {

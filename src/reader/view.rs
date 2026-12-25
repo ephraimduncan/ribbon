@@ -376,8 +376,9 @@ fn floating(r: &Reader, last: impl Fn(Place, Place) -> Option<(f32, bool)>) -> V
     let (width, line) = (r.spread().column, r.look.line());
     let words = el().key("last-line").absolute(0.0, bottom - line).size(if held { 0.0 } else { width }, line);
     // Rune keeps an element beside its anchor in the view, but not one below it.
-    let shown = held.then(|| el().key("shown-line").size(width, line).anchored("last-line", Edge::Right, Align::Start, 0.0).anchored_in("page"));
-    let menu = row().anchored(if held { "shown-line" } else { "last-line" }, Edge::Bottom, Align::Center, 2.0).anchored_in("page").raise().child(menu);
+    let shown = held.then(|| el().key("shown-line").size(width, line).anchored("last-line", Edge::Right, Align::Start, 0.0).anchored_in("rows"));
+    // The rows go on above the page, so the menu leaves the page with its words.
+    let menu = row().anchored(if held { "shown-line" } else { "last-line" }, Edge::Bottom, Align::Center, 2.0).anchored_in("rows").raise().child(menu);
     [words].into_iter().chain(shown).chain([menu]).collect()
 }
 
