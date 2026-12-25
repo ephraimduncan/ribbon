@@ -147,7 +147,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                     path.push(tag.name.into_owned());
                 }
             }
-            Token::Text(raw) => {
+            Token::Text(raw) | Token::Literal(raw) => {
                 let value = html::squash(&html_escape::decode_html_entities(raw));
                 if value.is_empty() || !path.iter().any(|p| p == "title-info") {
                     continue;

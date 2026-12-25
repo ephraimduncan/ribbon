@@ -8,6 +8,8 @@ use std::ops::Range;
 pub enum Token<'a> {
     Tag(Tag<'a>),
     Text(&'a str),
+    /// The text of a CDATA section, which has no entities.
+    Literal(&'a str),
 }
 
 pub struct Tag<'a> {
@@ -349,7 +351,7 @@ impl<'a> Iterator for Tokens<'a> {
                 let body = &rest[9..];
                 let end = body.find("]]>").unwrap_or(body.len());
                 self.at += (9 + end + 3).min(rest.len());
-                return Some(Token::Text(&body[..end]));
+                return Some(Token::Literal(&body[..end]));
             }
             if bytes.len() >= 4 && bytes[1] == b'!' && bytes[2] == b'-' && bytes[3] == b'-' {
                 self.at += rest.find("-->").map_or(rest.len(), |i| i + 3);
@@ -977,7 +979,8 @@ pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> P
     let mut b = Builder::new(styles);
     while let Some(token) = all.next() {
         match token {
-            Token::Text(text) => b.text(text),
+            Token::Text(text) => b.text(text, false),
+            Token::Literal(text) => b.text(text, true),
             Token::Tag(tag) => {
                 if !tag.close && tag.name == "div" && !b.text.is_empty() {
                     let mut peek = all;
@@ -1007,7 +1010,8 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
     let mut b = Builder::new(base);
     while let Some(token) = tok.next() {
         match token {
-            Token::Text(text) => b.text(text),
+            Token::Text(text) => b.text(text, false),
+            Token::Literal(text) => b.text(text, true),
             Token::Tag(tag) => {
                 if !tag.close && tag.name == "div" && !b.text.is_empty() {
                     let mut peek = tok;
@@ -1355,9 +1359,10 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    fn text(&mut self, raw: &str) {
+    fn text(&mut self, raw: &str, literal: bool) {
+        let decode = || if !literal && find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
         if self.in_title {
-            let decoded = if find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
+            let decoded = decode();
             let title = decoded.trim();
             if !title.is_empty() {
                 self.out.title = Some(title.to_string());
@@ -1369,7 +1374,7 @@ impl<'a, 's> Builder<'a, 's> {
         }
         let style = self.style();
         let (upper, raised, lowered) = (style.upper == Some(true), style.raised == Some(true), style.lowered == Some(true));
-        let decoded = if find_byte(raw.as_bytes(), b'&').is_some() { html_escape::decode_html_entities(raw) } else { Cow::Borrowed(raw) };
+        let decoded = decode();
         let s = decoded.as_ref();
 
         if !upper && !raised && !lowered {
@@ -1792,6 +1797,12 @@ mod tests {
             assert_eq!(find(text, word), None, "{word} in {text}");
         }
         assert_eq!(find("She used the lamp and then could SEE the sea", "see"), Some(33));
+    }
+
+    #[test]
+    fn a_cdata_section_shows_its_text_as_written() {
+        let p = blocks("<p><![CDATA[Write &lt;b&gt; for bold, a < b && c]]> &amp; go</p>");
+        assert_eq!(p.blocks[0].text, "Write &lt;b&gt; for bold, a < b && c & go");
     }
 
     #[test]
