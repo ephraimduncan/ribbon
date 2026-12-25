@@ -2,19 +2,30 @@ use crate::actions;
 use crate::bible::books::Passage;
 use crate::bible::reference;
 use crate::hash::FastMap;
-use crate::library::db::{BookId, Place};
+use crate::library::db::BookId;
 use crate::library::text::{BookHits, Cite, Hit, Progress, TextIndex};
 use crate::reader::{self, Panel, Sought};
 use crate::state::{App, Nav};
 use rune::{TextEdit, Tx, Waker};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Found {
     Places(Vec<BookHits>),
     Quotes(Passage, Vec<BookCites>),
+    Failed(String),
+}
+
+impl Found {
+    pub fn books(&self) -> Vec<BookId> {
+        match self {
+            Found::Places(books) => books.iter().map(|b| b.book).collect(),
+            Found::Quotes(_, books) => books.iter().map(|b| b.book).collect(),
+            Found::Failed(_) => Vec::new(),
+        }
+    }
 }
 
 pub struct BookCites {
@@ -27,10 +38,13 @@ pub struct TextSearch {
     pub words: TextEdit,
     pub shelf: Option<String>,
     pub found: Option<Found>,
+    /// The words that `found` answers.
+    pub answered: String,
     /// Books that show each place in the order of the book, not only the best three.
     pub all: FastMap<BookId, Vec<Hit>>,
     pub open: BTreeSet<BookId>,
     pub progress: Arc<Mutex<Progress>>,
+    pub file: PathBuf,
     seen: Progress,
     index: Option<TextIndex>,
     asked: String,
@@ -44,13 +58,22 @@ impl TextSearch {
         let (send, asked) = channel::<(u64, String)>();
         let (tell, answers) = channel();
         let worker_file = file.to_path_buf();
+        // A new index file is made here first, because two threads that make it at the same time can lock each other out.
+        let index = TextIndex::open(file).ok();
         std::thread::spawn(move || {
-            let Ok(index) = TextIndex::open(&worker_file) else { return };
+            let mut index = TextIndex::open(&worker_file);
             while let Ok(mut ask) = asked.recv() {
                 while let Ok(newer) = asked.try_recv() {
                     ask = newer;
                 }
-                if tell.send((ask.0, find(&index, &ask.1))).is_err() {
+                if index.is_err() {
+                    index = TextIndex::open(&worker_file);
+                }
+                let found = match &index {
+                    Ok(index) => find(index, &ask.1).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if tell.send((ask.0, found.unwrap_or_else(|e| Some(Found::Failed(e))))).is_err() {
                     return;
                 }
                 if let Some(wake) = &waker {
@@ -62,11 +85,13 @@ impl TextSearch {
             words: TextEdit::new(""),
             shelf: None,
             found: None,
+            answered: String::new(),
             all: FastMap::default(),
             open: BTreeSet::new(),
             progress,
+            file: file.to_path_buf(),
             seen: Progress::default(),
-            index: TextIndex::open(file).ok(),
+            index,
             asked: String::new(),
             asks: 0,
             send,
@@ -78,8 +103,16 @@ impl TextSearch {
         self.progress.lock().map_or(Progress::default(), |progress| *progress)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.index.is_none()
+    }
+
     pub fn quoted(&self, passage: &Passage) -> Vec<(u16, usize)> {
         self.index.as_ref().and_then(|index| index.quoted(passage.book, passage.chapter).ok()).unwrap_or_default()
+    }
+
+    fn places_in(&self, book: BookId) -> Option<Vec<Hit>> {
+        self.index.as_ref()?.hits_in(book, &self.asked).ok()
     }
 
     fn ask(&mut self) {
@@ -88,22 +121,22 @@ impl TextSearch {
     }
 }
 
-fn find(index: &TextIndex, words: &str) -> Option<Found> {
+fn find(index: &TextIndex, words: &str) -> rusqlite::Result<Option<Found>> {
     if words.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     if let Some(passage) = reference::whole(words) {
         let mut books: Vec<BookCites> = Vec::new();
-        for cite in index.citing(&passage).ok()? {
+        for cite in index.citing(&passage)? {
             match books.last_mut() {
                 Some(last) if last.book == cite.hit.book => last.cites.push(cite),
                 _ => books.push(BookCites { book: cite.hit.book, cites: vec![cite] }),
             }
         }
         books.sort_by_key(|b| std::cmp::Reverse(b.cites.len()));
-        return Some(Found::Quotes(passage, books));
+        return Ok(Some(Found::Quotes(passage, books)));
     }
-    index.search(words, 3).ok().map(Found::Places)
+    index.search(words, 3).map(|books| Some(Found::Places(books)))
 }
 
 /// Starts a search when the words change, and takes in the answers of the thread.
@@ -116,8 +149,13 @@ pub fn poll(s: &mut App) -> bool {
             t.all.clear();
             t.open.clear();
         }
-        changed |= reading != t.seen;
-        t.seen = reading;
+        if reading != t.seen {
+            changed = true;
+            t.seen = reading;
+            if let Some(r) = s.reader.as_mut().filter(|r| r.bible.open) {
+                r.bible.quoted = t.quoted(&r.bible.place);
+            }
+        }
         t.asked = t.words.text.clone();
         t.ask();
         if t.asked.trim().is_empty() {
@@ -125,13 +163,23 @@ pub fn poll(s: &mut App) -> bool {
             changed = true;
         }
     }
+    let mut answered = false;
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
             t.found = found;
-            changed = true;
+            t.answered = t.asked.clone();
+            answered = true;
         }
     }
-    changed
+    if answered {
+        // The index can have other text now, so each open book gets its list again.
+        t.all.clear();
+        let books = t.found.as_ref().map_or(Vec::new(), Found::books);
+        for book in std::mem::take(&mut t.open).into_iter().filter(|book| books.contains(book)) {
+            open_book(s, book);
+        }
+    }
+    changed || answered
 }
 
 pub fn words_of(s: &mut App) -> &mut TextEdit {
@@ -147,19 +195,23 @@ pub fn set_words(s: &mut App, words: &str) {
     }
 }
 
+const NO_PLACES: &str = "Ribbon could not read all the places in this book. Quit Ribbon and open it again.";
+
 /// Shows each place in one book, in the order of the book, or only the best three again.
 pub fn open_book(s: &mut App, book: BookId) {
     let Some(t) = &mut s.text else { return };
-    if !t.open.insert(book) {
-        t.open.remove(&book);
+    if t.open.remove(&book) {
         t.all.remove(&book);
         return;
     }
-    if matches!(t.found, Some(Found::Places(_)))
-        && let Some(hits) = t.index.as_ref().and_then(|index| index.hits_in(book, &t.asked).ok())
-    {
+    if matches!(t.found, Some(Found::Places(_))) {
+        let Some(hits) = t.places_in(book) else {
+            s.notice = Some(NO_PLACES.into());
+            return;
+        };
         t.all.insert(book, hits);
     }
+    t.open.insert(book);
 }
 
 /// Opens the book at a place that the search found, with the other places of that book in the search panel.
@@ -169,21 +221,22 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     let words = t.asked.clone();
     let (places, passage): (Vec<Hit>, Option<Passage>) = match &t.found {
         Some(Found::Quotes(passage, books)) => (books.iter().filter(|b| b.book == hit.book).flat_map(|b| b.cites.iter().map(|c| c.hit.clone())).collect(), Some(passage.clone())),
-        _ => (t.index.as_ref().and_then(|index| index.hits_in(hit.book, &words).ok()).unwrap_or_default(), None),
+        _ => {
+            let places = t.places_in(hit.book);
+            if places.is_none() {
+                s.notice = Some(NO_PLACES.into());
+            }
+            (places.unwrap_or_else(|| vec![hit.clone()]), None)
+        }
     };
-    // A quotation that stands in the block before its reference opens at that block, so that the quotation shows first.
-    let at = match &passage {
-        Some(_) if hit.marks.is_empty() => Place { block: hit.place.block.saturating_sub(1), offset: 0, ..hit.place },
-        _ => hit.place,
-    };
-    actions::open_at(s, hit.book, at);
+    actions::open_at(s, hit.book, hit.opens);
     let Some(r) = &mut s.reader else { return };
     r.find = TextEdit::new(words);
-    r.found = places.into_iter().map(|h| reader::Found { place: h.place, label: h.head, snippet: h.text, marks: h.marks }).collect();
+    r.found = places.into_iter().map(|h| reader::Found { place: h.opens, label: h.head, snippet: h.text, marks: h.marks }).collect();
     r.sought = Some(Sought { place: hit.place, words: hit.found.clone() });
     r.panel = Some(Panel::Search);
     r.retype();
-    r.jump = Some(at);
+    r.jump = Some(hit.opens);
     if let Some(passage) = passage {
         crate::bible::view::show(s, passage, tx);
     }
@@ -193,6 +246,111 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
 pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
     reader::view::close(s, tx);
     s.go(Nav::Text);
+    if let Some(t) = &mut s.text {
+        t.shelf = None;
+    }
     set_words(s, &words);
     tx.focus("text-input", false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{Block, Book, Chapter};
+    use crate::library::Library;
+    use crate::library::text::Listed;
+    use crate::reader::Reader;
+
+    #[test]
+    fn the_open_bible_follows_the_index() {
+        let home = std::env::temp_dir().join(format!("ribbon-quoted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let lib = Library::open(&home).unwrap();
+        let book = Book { chapters: vec![Chapter { title: "One".into(), blocks: vec![Block { text: "Read John 3:16.".into(), ..Block::default() }] }], ..Book::default() };
+        let id = lib.db.add_book("a.fb2", "fb2", &book.meta, (1, 1), None, 1).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let file = home.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let mut app = App::blank(home.clone());
+        app.text = Some(TextSearch::start(&file, progress.clone(), None));
+        let mut reader = Reader::new(&lib, row, book.clone(), Default::default(), None);
+        reader.bible.open = true;
+        reader.bible.place = reference::whole("John 3").unwrap();
+        app.reader = Some(reader);
+
+        index.add(&Listed { id, path: "a.fb2".into(), size: 1 }, &book).unwrap();
+        poll(&mut app);
+        assert!(app.reader.as_ref().unwrap().bible.quoted.is_empty());
+        progress.lock().unwrap().runs = 1;
+        assert!(poll(&mut app));
+        assert_eq!(app.reader.as_ref().unwrap().bible.quoted, [(16, 1)]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_open_list_follows_the_index() {
+        let home = std::env::temp_dir().join(format!("ribbon-open-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let file = home.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let put = |text: &str| {
+            let block = Block { text: text.into(), ..Block::default() };
+            let book = Book { chapters: vec![Chapter { title: "One".into(), blocks: vec![block; 5] }], ..Book::default() };
+            index.add(&Listed { id: 1, path: "a.fb2".into(), size: 1 }, &book).unwrap();
+        };
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let mut app = App::blank(home.clone());
+        app.text = Some(TextSearch::start(&file, progress.clone(), None));
+        set_words(&mut app, "faith");
+        let end_of_run = |app: &mut App| {
+            app.text.as_mut().unwrap().found = None;
+            progress.lock().unwrap().runs += 1;
+            let start = std::time::Instant::now();
+            while app.text.as_ref().unwrap().found.is_none() {
+                assert!(start.elapsed().as_secs() < 10);
+                poll(app);
+                std::thread::yield_now();
+            }
+        };
+        let list = |app: &App| app.text.as_ref().unwrap().all.get(&1).map(|hits| hits.iter().map(|hit| hit.text.clone()).collect::<Vec<_>>());
+
+        put("Old faith.");
+        end_of_run(&mut app);
+        open_book(&mut app, 1);
+        assert_eq!(list(&app).unwrap(), ["Old faith."; 5]);
+        put("New faith.");
+        end_of_run(&mut app);
+        assert_eq!(list(&app).unwrap(), ["New faith."; 5]);
+
+        index.forget(1).unwrap();
+        end_of_run(&mut app);
+        put("Other faith.");
+        end_of_run(&mut app);
+        assert!(list(&app).is_none() && app.text.as_ref().unwrap().open.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_index_that_does_not_open_answers_with_the_error() {
+        let folder = std::env::temp_dir().join(format!("ribbon-text-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("search.db");
+        std::fs::write(&file, "not a database, but long enough to look at".repeat(20)).unwrap();
+        let mut t = TextSearch::start(&file, Arc::default(), None);
+        assert!(t.is_closed());
+        let mut answer = |words: &str| {
+            t.asked = words.into();
+            t.ask();
+            t.answers.recv().unwrap().1
+        };
+        assert!(matches!(answer("sea"), Some(Found::Failed(_))));
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(answer("sea"), Some(Found::Places(books)) if books.is_empty()), "a new file works without a new start");
+        TextIndex::open(&file).unwrap();
+        rusqlite::Connection::open(&file).unwrap().execute_batch("DROP TABLE blocks").unwrap();
+        assert!(matches!(answer("sea"), Some(Found::Failed(_))));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

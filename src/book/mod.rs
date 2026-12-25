@@ -356,6 +356,11 @@ pub fn format_of(path: &Path) -> Option<&'static str> {
     EXTENSIONS.into_iter().find(|e| *e == ext)
 }
 
+/// On some disks, macOS puts a `._` file with the attributes of a file beside it.
+pub fn is_mac_shadow(name: &str) -> bool {
+    name.starts_with("._")
+}
+
 pub fn open(path: &Path) -> Result<Book, String> {
     let format = format_of(path).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
     let bytes = std::fs::read(path).map_err(|e| format!("Could not read the file: {e}"))?;

@@ -1907,8 +1907,8 @@ impl<'a, 's> Builder<'a, 's> {
             Token::Text(text) => Some(decoded(text)),
             Token::Literal(text) => Some(Cow::Borrowed(text)),
             Token::Tag(tag) => (tag.name != "q").then_some(Cow::Borrowed("")),
-        }).find(|text| !text.trim().is_empty());
-        let typed = self.text.ends_with(typed) || first.is_some_and(|text| text.trim_start().starts_with(typed));
+        }).find(|text| !text.trim_matches(blank).is_empty());
+        let typed = self.text.ends_with(typed) || first.is_some_and(|text| text.trim_start_matches(blank).starts_with(typed));
         (!typed).then_some(marks)
     }
 
@@ -2148,7 +2148,7 @@ impl<'a, 's> Builder<'a, 's> {
             let mut had_non_ws = false;
             while i < len && self.can_mend() {
                 let c = s[i..].chars().next().unwrap();
-                if c != '\u{ad}' {
+                if !unseen(c) {
                     self.mend(&s[i..]);
                     if c.is_whitespace() {
                         break;
@@ -2171,6 +2171,10 @@ impl<'a, 's> Builder<'a, 's> {
                     while i < len && is_space(bytes[i]) {
                         i += 1;
                     }
+                    continue;
+                }
+                if unseen(b as char) {
+                    i += 1;
                     continue;
                 }
                 if b >= 0x80 {
@@ -2216,7 +2220,7 @@ impl<'a, 's> Builder<'a, 's> {
                                 }
                                 break;
                             }
-                            if is_space(cur) {
+                            if is_space(cur) || unseen(cur as char) {
                                 break;
                             }
                             i += 1;
@@ -2261,7 +2265,7 @@ impl<'a, 's> Builder<'a, 's> {
                     self.text.push_str(&s[run_start..i]);
                 }
                 if i < len && !is_space(bytes[i]) {
-                    let next = |at: usize| s[at..].char_indices().find(|(_, c)| *c != '\u{ad}').map(|(skipped, c)| (c, at + skipped + c.len_utf8()));
+                    let next = |at: usize| s[at..].char_indices().find(|&(_, c)| !unseen(c)).map(|(skipped, c)| (c, at + skipped + c.len_utf8()));
                     if self.text.ends_with(['.', '!', '?']) {
                         if let Some((c, after)) = next(i).filter(|(c, _)| matches!(c, '"' | '\'' | ')' | '’')) {
                             self.text.push(c);
@@ -2290,7 +2294,7 @@ impl<'a, 's> Builder<'a, 's> {
         let small = |c: char| small(cased(c), raised);
         let whole = script && self.is_script(s, raised, small);
         let mut gap = 0;
-        for (at, c) in s.char_indices().filter(|(_, c)| *c != '\u{ad}') {
+        for (at, c) in s.char_indices().filter(|&(_, c)| !unseen(c)) {
             if space != Space::Words && c == '\n' {
                 self.push_raw('\n');
                 gap = 0;
@@ -2342,8 +2346,8 @@ impl<'a, 's> Builder<'a, 's> {
 
     /// Whether raised or lowered text shows in small characters. If not, only its digits do, as in `3rd`.
     fn is_script(&self, text: &str, raised: bool, small: impl Fn(char) -> Option<char>) -> bool {
-        let text = text.trim();
-        if !text.chars().all(|c| c.is_whitespace() || c == '\u{ad}' || small(c).is_some()) {
+        let text = text.trim_matches(blank);
+        if !text.chars().all(|c| blank(c) || small(c).is_some()) {
             return false;
         }
         if !text.contains(char::is_alphabetic) {
@@ -2370,7 +2374,7 @@ impl<'a, 's> Builder<'a, 's> {
         if at > self.code && self.style().code == Some(true) {
             return;
         }
-        let mut rest = rest.chars().filter(|c| *c != '\u{ad}');
+        let mut rest = rest.chars().filter(|&c| !unseen(c));
         let Some(next) = rest.next() else { return };
         if last == '”' {
             if !next.is_alphabetic() || !self.quote_ends(next) {
@@ -2710,6 +2714,15 @@ fn glued(text: &str) -> Option<usize> {
     ((1..=3).contains(&digits) && after.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'))).then_some(digits + 1)
 }
 
+/// Soft hyphens and control characters. The text index puts control characters around the words that it finds.
+fn unseen(c: char) -> bool {
+    c == '\u{ad}' || (c < ' ' && !c.is_whitespace())
+}
+
+fn blank(c: char) -> bool {
+    c.is_whitespace() || unseen(c)
+}
+
 pub fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2862,6 +2875,15 @@ mod tests {
             Mark { range: 13..18, italic: false, bold: true },
         ]);
         assert_eq!(p.anchors["c1"], 0);
+    }
+
+    #[test]
+    fn control_characters_are_not_text() {
+        let p = blocks("<p>\u{2}“a\u{1}b \u{1} <i>fa\u{1f}ith</i>\u{1} too”</p><p style=\"text-transform: uppercase\">c\u{1}d</p><p>\u{1}</p>");
+        assert_eq!(p.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["“ab faith too”", "CD"]);
+        assert_eq!(p.blocks[0].marks[0].range, 6..11);
+        let p = blocks("<p>note<sup>\u{1}a\u{2}</sup> <q>\u{1}“Yes”</q> It ended.\u{1}The next.</p><pre>a\u{1}  b</pre>");
+        assert_eq!(p.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["noteᵃ “Yes” It ended. The next.", "a\u{a0} b"]);
     }
 
     #[test]
