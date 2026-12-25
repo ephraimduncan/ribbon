@@ -178,8 +178,12 @@ impl Library {
         let counts: Vec<(BookId, usize)> = par_map(&missing, |(id, path)| book::open(path).ok().map(|p| (*id, p.words())));
         self.db
             .transaction(|db| {
-                for (id, words) in counts {
+                for &(id, words) in &counts {
                     db.set_words(id, words)?;
+                }
+                // A book that could not be read gets another try at the next start.
+                if counts.len() < missing.len() {
+                    return Ok(());
                 }
                 db.set_setting("words-counted", "1")
             })
@@ -198,14 +202,19 @@ impl Library {
             .filter(|(_, path)| on_disk.contains(path))
             .map(|(id, path)| (id, self.path_from_rel(&path)))
             .collect();
-        let found: Vec<(BookId, Vec<u8>)> = par_map(&missing, |(id, path)| {
-            let cover = book::open(path).ok().and_then(|parsed| thumbnail(parsed.cover.as_deref()?))?;
-            Some((*id, cover))
+        let read: Vec<(BookId, Option<Vec<u8>>)> = par_map(&missing, |(id, path)| {
+            let parsed = book::open(path).ok()?;
+            Some((*id, parsed.cover.as_deref().and_then(thumbnail)))
         });
         self.db
             .transaction(|db| {
-                for (id, cover) in found {
-                    db.set_cover(id, &cover)?;
+                for (id, cover) in &read {
+                    if let Some(cover) = cover {
+                        db.set_cover(*id, cover)?;
+                    }
+                }
+                if read.len() < missing.len() {
+                    return Ok(());
                 }
                 db.set_setting("cover-rules", COVER_RULES)
             })
@@ -309,6 +318,7 @@ fn is_thumbnail(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     const FB2: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title><author><first-name>Joseph</first-name><last-name>Conrad</last-name></author></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
 
@@ -395,6 +405,26 @@ mod tests {
         let moved = lib2.db.books().unwrap().into_iter().find(|b| b.id == id2).unwrap();
         assert_eq!(moved.path, "Shelf/book.fb2");
         assert!(moved.words.is_some());
+    }
+
+    #[test]
+    fn a_book_that_cannot_be_read_gets_another_try() {
+        let dir = scratch("again");
+        let lib = Library::open(&dir).unwrap();
+        lib.db.add_book("book.fb2", "fb2", &Meta { title: "T".into(), ..Meta::default() }, (100, 0), None, 100).unwrap();
+        fs::write(dir.join("book.fb2"), [0xff; 8]).unwrap();
+        assert!(book::open(&dir.join("book.fb2")).is_err());
+        lib.sync(200).unwrap();
+        let mut picture = io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 3).write_to(&mut picture, image::ImageFormat::Jpeg).unwrap();
+        let picture = base64::engine::general_purpose::STANDARD.encode(picture.get_ref());
+        let text = FB2.replace("</title-info>", "<coverpage><image l:href=\"#c\"/></coverpage></title-info>").replace("</FictionBook>", &format!("<binary id=\"c\">{picture}</binary></FictionBook>"));
+        fs::write(dir.join("book.fb2"), text).unwrap();
+        lib.sync(300).unwrap();
+        let book = lib.db.books().unwrap().remove(0);
+        assert!(book.words.is_some() && book.has_cover);
+        lib.sync(400).unwrap();
+        assert_eq!((lib.db.setting("words-counted").as_deref(), lib.db.setting("cover-rules").as_deref()), (Some("1"), Some(COVER_RULES)));
     }
 
     #[test]
