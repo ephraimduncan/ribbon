@@ -430,17 +430,6 @@ pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Puts each entry below the last one before it that has a smaller level.
-fn nest(toc: &mut [TocEntry], level: impl Fn(&TocEntry) -> usize) {
-    let mut open: Vec<usize> = Vec::new();
-    for entry in toc {
-        let level = level(entry);
-        open.retain(|above| *above < level);
-        entry.depth = open.len();
-        open.push(level);
-    }
-}
-
 impl Book {
     fn finish(&mut self, path: &Path) {
         self.chapters.retain(|c| !c.blocks.is_empty());
@@ -477,10 +466,16 @@ impl Book {
                 toc.push(TocEntry { title: c.title.clone(), chapter, block: 0, depth: 0 });
             }
         }
-        let first_level = |entry: &TocEntry| self.chapters[entry.chapter].blocks[entry.block].kind == Kind::Heading(1);
+        let first_level = |entry: &TocEntry, after: usize| self.chapters[entry.chapter].blocks.get(entry.block + after).is_some_and(|b| b.kind == Kind::Heading(1));
         // A single first-level heading is the title of the book, not a part of it.
-        if toc.iter().filter(|entry| first_level(entry)).count() > 1 {
-            nest(&mut toc, |entry| if first_level(entry) { 1 } else { 2 });
+        if toc.iter().filter(|entry| first_level(entry, 0)).count() > 1 {
+            let mut in_part = false;
+            for entry in &mut toc {
+                // A smaller heading just above a first-level one is its label: "Chapter 1" above "Loomings".
+                let part = first_level(entry, 0) || first_level(entry, 1);
+                entry.depth = (in_part && !part) as usize;
+                in_part |= part;
+            }
         }
         toc
     }
@@ -623,9 +618,10 @@ mod tests {
         };
         let entries = |list: &[(&str, usize)]| list.iter().map(|(title, depth)| (title.to_string(), *depth)).collect::<Vec<_>>();
         assert_eq!(
-            contents(&[(2, "Preface"), (1, "Part One.\nThe Sea"), (2, "Departure"), (3, "Aside"), (2, "Arrival"), (1, "— TWO —\nThe Land"), (2, "PROLOGUE:\nHome")]),
+            contents(&[(2, "Preface"), (1, "Part One.\nThe Sea"), (2, "Departure"), (3, "Aside"), (2, "Arrival"), (3, "Aside"), (1, "— TWO —\nThe Land"), (2, "PROLOGUE:\nHome")]),
             entries(&[("Preface", 0), ("Part One: The Sea", 0), ("Departure", 1), ("Arrival", 1), ("TWO: The Land", 0), ("PROLOGUE: Home", 1)])
         );
+        assert_eq!(contents(&[(2, "1"), (1, "Loomings"), (3, "Aside"), (2, "2"), (1, "The Bag"), (3, "Aside"), (2, "Note")]), entries(&[("1", 0), ("Loomings", 0), ("2", 0), ("The Bag", 0), ("Note", 1)]));
         assert_eq!(contents(&[(1, "The Book"), (2, "One"), (2, "Two")]), entries(&[("The Book", 0), ("One", 0), ("Two", 0)]));
         assert_eq!(contents(&[(2, "One"), (2, "Two")]), entries(&[("One", 0), ("Two", 0)]));
     }
