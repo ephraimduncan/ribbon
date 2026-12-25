@@ -117,8 +117,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ribbon-keys-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::open(&dir).unwrap();
-        let blocks = (0..200).map(|i| Block { kind: Kind::Para, text: format!("Paragraph {i} says that a whale is a large fish with a horizontal tail."), paragraph: true, ..Block::default() }).collect();
-        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let block = |i| Block { kind: Kind::Para, text: format!("Paragraph {i} says that a whale is a large fish with a horizontal tail."), paragraph: true, ..Block::default() };
+        let book = Book { chapters: [0..200, 200..203].map(|part| Chapter { title: String::new(), blocks: part.map(block).collect() }).into(), ..Book::default() };
         lib.db.add_book("a.epub", "epub", &book.meta, (1000, book.words()), None, 1000).unwrap();
         let mut reader = Reader::new(&lib, lib.db.books().unwrap().remove(0), book, Place { block: 80, ..Place::default() }, None);
         reader.look.layout = layout;
@@ -270,5 +270,76 @@ mod tests {
         rt.update(crate::bible::view::toggle);
         assert_eq!(shown(&mut rt), (false, true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tap(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.2);
+    }
+
+    /// Shows the place where the reader is, as the poll of the app does.
+    fn settle(rt: &mut Runtime<App>) {
+        rt.update(|s, tx| {
+            s.reader.as_mut().unwrap().tick(0.0, tx);
+        });
+        rt.frame(0.2);
+        rt.frame(0.2);
+    }
+
+    #[test]
+    fn a_scroll_counts_the_words_that_the_user_had_the_time_to_read() {
+        let (dir, mut rt) = reading("speed", Layout::Scroll);
+        (rt.state.demo, rt.state.now) = (true, crate::state::now());
+        settle(&mut rt);
+        let read = |rt: &Runtime<App>| rt.state.lib.as_ref().unwrap().db.reading().unwrap().iter().fold((0, 0), |sum, read| (sum.0 + read.seconds, sum.1 + read.words));
+        let first = open(&mut rt).place.block;
+        for _ in 0..8 {
+            rt.state.now += 60;
+            for frame in 0..6 {
+                rt.state.now += i64::from(frame == 3);
+                rt.wheel(700.0, 500.0, -50.0);
+                rt.frame(0.02);
+            }
+        }
+        let passed = (open(&mut rt).place.block - first) as i64 * 14;
+        let (seconds, words) = read(&rt);
+        assert!(seconds >= 8 * 60 && (words - passed).abs() < passed / 10, "{words} of {passed} words");
+
+        rt.state.now += 60;
+        for _ in 0..30 {
+            rt.wheel(700.0, 500.0, -400.0);
+            rt.frame(0.02);
+        }
+        assert!(read(&rt).1 - words < 300, "{} words in one second", read(&rt).1 - words);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_jump_is_not_words_read() {
+        for layout in [Layout::Pages, Layout::Scroll] {
+            let (dir, mut rt) = reading("jump", layout);
+            (rt.state.demo, rt.state.now) = (true, crate::state::now() + 60);
+            settle(&mut rt);
+            let App { lib, reader, .. } = &mut rt.state;
+            let (lib, reader) = (lib.as_ref().unwrap(), reader.as_mut().unwrap());
+            let here = reader.place;
+            reader.place.block = 170;
+            reader.toggle_bookmark(lib, 1);
+            reader.place = here;
+            reader.show_panel(Some(crate::reader::Panel::Bookmarks));
+            rt.invalidate();
+            rt.frame(0.2);
+            tap(&mut rt, "bookmark-1");
+            settle(&mut rt);
+            assert_eq!(open(&mut rt).place.block, 170, "{layout:?}");
+            if layout == Layout::Pages {
+                press(&mut rt, Key::Right, false);
+            }
+            let read = rt.state.lib.as_ref().unwrap().db.reading().unwrap();
+            assert!((60..70).contains(&read[0].seconds) && read[0].words == 0, "{layout:?}: {read:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

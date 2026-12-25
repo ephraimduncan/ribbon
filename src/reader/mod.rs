@@ -206,11 +206,23 @@ pub struct Reader {
     toc_sorted: bool,
     publisher: Option<&'static str>,
     words: usize,
-    moved: Cell<(i64, f64)>,
+    moved: Cell<Moved>,
+    /// The row after the last one on the screen.
+    bottom: usize,
     saved: Cell<i64>,
     last_tick: f64,
     pictures: RefCell<Pictures>,
     waker: Option<Waker>,
+}
+
+/// The last record of the reading time.
+#[derive(Clone, Copy)]
+struct Moved {
+    time: i64,
+    progress: f64,
+    /// Words that the user had the time to read and that are still on the screen. One scroll moves them away
+    /// in many small steps, and only the first step has the time.
+    spare: f64,
 }
 
 #[derive(Default)]
@@ -375,7 +387,8 @@ impl Reader {
             highlights: lib.db.highlights(Some(row.id)).unwrap_or_default(),
             pen: pen.unwrap_or_default(),
             words: total_words,
-            moved: Cell::new((crate::state::now(), row.progress)),
+            moved: Cell::new(Moved { time: crate::state::now(), progress: 0.0, spare: 0.0 }),
+            bottom: 0,
             saved: Cell::new(crate::state::now()),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
             bible,
@@ -418,6 +431,7 @@ impl Reader {
         };
         reader.place = reader.clamp_place(reader.place);
         reader.jump = Some(reader.place);
+        reader.moved.get_mut().progress = reader.progress(reader.place);
         reader
     }
 
@@ -685,6 +699,8 @@ impl Reader {
         self.jump = Some(self.place);
         self.picked = None;
         self.marked = None;
+        // The words between the two places are not read.
+        self.moved.set(Moved { time: self.moved.get().time, progress: self.reading().0, spare: 0.0 });
     }
 
     pub fn depth_of(&self, place: Place) -> f32 {
@@ -768,17 +784,11 @@ impl Reader {
     pub fn save(&self, lib: &Library, now: i64) -> rusqlite::Result<()> {
         self.saved.set(now);
         let (progress, reading) = self.reading();
-        let (then, _) = self.moved.get();
-        let will_log = (1..=300).contains(&(now - then));
-        if will_log {
-            lib.db.transaction(|db| {
-                db.save_place(self.row.id, self.place, progress, &reading, now)?;
-                self.log(db, progress, now)
-            })?;
-        } else {
-            lib.db.save_place(self.row.id, self.place, progress, &reading, now)?;
-        }
-        self.moved.set((now, progress));
+        let moved = lib.db.transaction(|db| {
+            db.save_place(self.row.id, self.place, progress, &reading, now)?;
+            self.log(db, progress, now)
+        })?;
+        self.moved.set(moved);
         Ok(())
     }
 
@@ -787,22 +797,31 @@ impl Reader {
         if now - self.saved.get() >= SAVE_EVERY {
             return self.save(lib, now);
         }
-        let progress = self.through();
-        self.log(&lib.db, progress, now)?;
-        self.moved.set((now, progress));
+        self.moved.set(self.log(&lib.db, self.through(), now)?);
         Ok(())
     }
 
-    fn log(&self, db: &db::Db, progress: f64, now: i64) -> rusqlite::Result<()> {
+    fn log(&self, db: &db::Db, progress: f64, now: i64) -> rusqlite::Result<Moved> {
         const IDLE: i64 = 300;
         const FASTEST_WORDS_A_SECOND: f64 = 15.0;
-        let (then, from) = self.moved.get();
-        let seconds = now - then;
-        if (1..=IDLE).contains(&seconds) {
-            let words = ((progress - from).max(0.0) * self.words as f64).min(seconds as f64 * FASTEST_WORDS_A_SECOND) as i64;
-            db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words })?;
+        let Moved { time, progress: from, spare } = self.moved.get();
+        let seconds = if (1..=IDLE).contains(&(now - time)) { now - time } else { 0 };
+        let passed = (progress - from) * self.words as f64;
+        let on_screen = if !self.look.pages() {
+            let (chapter, block) = self.block_of(self.bottom);
+            (self.progress(Place { chapter, block, offset: 0 }) - from) * self.words as f64
+        } else if passed > 0.0 {
+            // A turn moves all of the page away.
+            passed
+        } else {
+            f64::MAX
+        };
+        let readable = if passed < 0.0 || now - time > IDLE { 0.0 } else { (spare + seconds as f64 * FASTEST_WORDS_A_SECOND).min(on_screen).max(0.0) };
+        let words = passed.clamp(0.0, readable).round();
+        if seconds > 0 || words > 0.0 {
+            db.add_reading(Read { book: self.row.id, day: db::day_of(now), seconds, words: words as i64 })?;
         }
-        Ok(())
+        Ok(Moved { time: now, progress, spare: readable - words })
     }
 
     pub fn save_look(&self, lib: &Library) {
@@ -1243,6 +1262,19 @@ mod tests {
     }
 
     #[test]
+    fn the_words_before_the_place_where_a_book_opens_are_not_read() {
+        let paragraph = "word ".repeat(100);
+        let (dir, lib, r) = open("opens", prose(&[&[paragraph.trim(); 200]]), None);
+        let mut r = Reader::new(&lib, r.row, r.book, Place { block: 150, ..Place::default() }, None);
+        r.look.layout = Layout::Pages;
+        r.retype();
+        r.save(&lib, r.moved.get().time + 60).unwrap();
+        let read = lib.db.reading().unwrap();
+        assert_eq!((read[0].seconds, read[0].words), (60, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_place_belongs_to_the_nearest_entry_of_an_unordered_contents_list() {
         let entry = |title: &str, chapter, block| crate::book::TocEntry { title: title.into(), chapter, block, depth: 0 };
         let mut book = prose(&[&["a", "b"], &["c", "d"]]);
@@ -1284,7 +1316,7 @@ mod tests {
         r.picked = Some(Picked { start: Place::default(), end: Place { offset: 4, ..Place::default() }, text: "Call".into() });
         let highlight = r.highlight(&lib, 1).unwrap();
         r.note = Some(NoteDraft { highlight, edit: TextEdit::new("mine") });
-        r.moved.set((1_000, 0.0));
+        r.moved.set(Moved { time: 1_000, progress: 0.0, spare: 0.0 });
         other.execute_batch("CREATE TRIGGER a BEFORE UPDATE ON highlights BEGIN SELECT RAISE(ABORT, 'full'); END; CREATE TRIGGER b BEFORE INSERT ON reading BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
         assert!(r.save_note(&lib).is_err());
         assert_eq!(r.note.as_ref().map(|draft| draft.edit.text.as_str()), Some("mine"));

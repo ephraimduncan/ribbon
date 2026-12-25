@@ -661,11 +661,13 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
                 r.ended = ended;
                 kept = r.save(lib, now);
             }
-            if !visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
+            // Before a jump, the screen still shows the rows of a different place.
+            if r.jump.is_none() && !visible.contains(&r.row_of(r.place.chapter, r.place.block)) {
                 let (chapter, block) = r.block_of(visible.start.min(r.rows().saturating_sub(1)));
                 r.place = Place { chapter, block, offset: 0 };
                 kept = kept.and(r.keep_moving(lib, now));
             }
+            r.bottom = visible.end;
             let changed = before != r.standing_key();
             if let Err(e) = kept {
                 s.notice = Some(not_kept(&e));
@@ -759,8 +761,9 @@ fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
             tx.instant();
         }
         keep(s, |r, lib, now| {
+            let left = r.save(lib, now);
             r.go(place);
-            r.save(lib, now)
+            left.and(r.save(lib, now))
         });
     }
 }
