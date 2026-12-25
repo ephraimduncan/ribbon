@@ -280,7 +280,6 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
 /// Keeps the index of one library level with it on a thread of its own.
 pub struct Indexer {
     ask: Sender<Vec<Listed>>,
-    sent: Vec<Listed>,
 }
 
 impl Indexer {
@@ -295,14 +294,12 @@ impl Indexer {
                 let _ = update(&index, &root, &books, &tell);
             }
         });
-        Indexer { ask, sent: Vec::new() }
+        Indexer { ask }
     }
 
-    pub fn keep(&mut self, books: Vec<Listed>) {
-        if books != self.sent {
-            let _ = self.ask.send(books.clone());
-            self.sent = books;
-        }
+    /// Asks also for a list that is the same as before: the file of a book can be back.
+    pub fn keep(&self, books: Vec<Listed>) {
+        let _ = self.ask.send(books);
     }
 }
 

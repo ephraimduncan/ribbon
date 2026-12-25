@@ -30,17 +30,53 @@ impl Library {
 
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
         let format = book::format_of(source).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
+        let books = self.db.books().map_err(|e| e.to_string())?;
+        let size = fs::metadata(source).map_or(0, |m| m.len());
+        let own = self.own_file(source);
+        let known = match own.as_ref().and_then(|file| file.canonicalize().ok()) {
+            Some(file) => books.iter().any(|b| self.path_of(b).canonicalize().is_ok_and(|path| path == file)),
+            None => books.iter().any(|b| b.size == size && same_bytes(source, &self.path_of(b))),
+        };
+        if known {
+            return Err("This book is already in the library.".into());
+        }
         let parsed = book::open(source)?;
+        let stem = file_stem(&parsed.meta);
+        let name = own.as_ref().and_then(|file| file.file_name()).map_or_else(|| format!("{stem}.{format}"), |name| name.to_string_lossy().into_owned());
+        let lost = books
+            .iter()
+            .filter(|b| b.format == format && (backup::fold(b.file_name()) == backup::fold(&name) || b.size == size && b.title == parsed.meta.title))
+            .filter(|b| !self.path_of(b).exists())
+            .max_by_key(|b| (b.size == size, b.shelf() == shelf));
+        let id = lost.map(|b| b.id);
+        if let Some(file) = own {
+            return self.record(&file, format, &parsed, id, now);
+        }
+        let shelf = lost.filter(|_| shelf.is_empty()).map_or(shelf, |b| b.shelf());
         let folder = self.folder(shelf).map_err(|e| e.to_string())?;
-        let target = free_path(&folder, &file_stem(&parsed.meta), format);
+        let target = self.free_path(&folder, &stem, format, id)?;
         let copied = fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"));
-        copied.and_then(|_| self.record(&target, format, &parsed, now)).inspect_err(|_| drop(fs::remove_file(&target)))
+        copied.and_then(|_| self.record(&target, format, &parsed, id, now)).inspect_err(|_| drop(fs::remove_file(&target)))
     }
 
-    fn record(&self, file: &Path, format: &str, parsed: &book::Book, now: i64) -> Result<BookId, String> {
-        let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    /// The path in the library of a file that is there already, where `sync` looks for books.
+    fn own_file(&self, source: &Path) -> Option<PathBuf> {
+        let source = source.canonicalize().ok()?;
+        let file = self.root.join(source.strip_prefix(self.root.canonicalize().ok()?).ok()?);
+        self.files().contains(&file).then_some(file)
+    }
+
+    /// A book that lost its file gets this one and keeps its row, with the highlights and the place.
+    fn record(&self, file: &Path, format: &str, parsed: &book::Book, lost: Option<BookId>, now: i64) -> Result<BookId, String> {
+        let path = self.relative(file);
+        let about = (fs::metadata(file).map(|m| m.len()).unwrap_or(0), parsed.words());
         let cover = parsed.cover.as_deref().and_then(thumbnail);
-        self.db.transaction(|db| db.add_book(&self.relative(file), format, &parsed.meta, (size, parsed.words()), cover.as_deref(), now)).map_err(|e| e.to_string())
+        self.db
+            .transaction(|db| match lost {
+                Some(id) => db.set_file(id, &path, about, cover.as_deref()).map(|()| id),
+                None => db.add_book(&path, format, &parsed.meta, about, cover.as_deref(), now),
+            })
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn relative(&self, file: &Path) -> String {
@@ -92,9 +128,19 @@ impl Library {
             return Ok(());
         }
         let stem = from.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let to = free_path(&folder, &stem, &book.format);
+        let to = self.free_path(&folder, &stem, &book.format, Some(book.id))?;
         fs::rename(&from, &to).map_err(|e| format!("Could not move {}: {e}", book.title))?;
         self.db.set_path(book.id, &self.relative(&to)).map_err(|e| e.to_string()).inspect_err(|_| drop(fs::rename(&to, &from)))
+    }
+
+    /// A path with no file, that no other book has: a book whose file went away keeps its path.
+    fn free_path(&self, folder: &Path, stem: &str, ext: &str, of: Option<BookId>) -> Result<PathBuf, String> {
+        let books = self.db.book_paths().map_err(|e| e.to_string())?;
+        let taken: FastSet<String> = books.iter().filter(|(id, _)| Some(*id) != of).map(|(_, path)| backup::fold(path)).collect();
+        Ok((1..)
+            .map(|n| folder.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") }))
+            .find(|p| !p.exists() && !taken.contains(&backup::fold(&self.relative(p))))
+            .unwrap_or_else(|| folder.join(format!("{stem}.{ext}"))))
     }
 
     pub fn remove(&self, book: &BookRow) -> Result<(), String> {
@@ -296,11 +342,8 @@ fn clean(name: &str) -> String {
     if cleaned.is_empty() { "Untitled".into() } else { cleaned.to_string() }
 }
 
-fn free_path(folder: &Path, stem: &str, ext: &str) -> PathBuf {
-    (1..)
-        .map(|n| folder.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") }))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| folder.join(format!("{stem}.{ext}")))
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 const COVER_HEIGHT: u32 = 720;
@@ -352,6 +395,7 @@ mod tests {
     fn adding_copies_the_file_and_keeps_the_original() {
         let (lib, source) = library("add");
         lib.add(&source, "", 10).unwrap();
+        fs::write(&source, FB2.replace("Nellie", "Roi des Belges")).unwrap();
         lib.add(&source, "", 11).unwrap();
         assert!(source.exists());
         let books = lib.db.books().unwrap();
@@ -359,6 +403,51 @@ mod tests {
         assert_eq!(books[1].path, "Heart of Darkness, Joseph Conrad 2.fb2");
         assert!(lib.path_of(&books[1]).exists());
         assert!(lib.root.join(DB_NAME).exists());
+    }
+
+    #[test]
+    fn a_book_that_is_in_the_library_is_not_added_again() {
+        let (lib, source) = library("twice");
+        lib.add(&source, "Sea", 10).unwrap();
+        let own = lib.path_of(&lib.db.books().unwrap()[0]);
+        assert!(lib.add(&source, "", 11).is_err() && lib.add(&own, "", 11).is_err());
+        assert_eq!((lib.db.books().unwrap().len(), lib.files().len()), (1, 1));
+
+        let saved = lib.root.join("saved.fb2");
+        fs::write(&saved, FB2.replace("Heart of Darkness", "Lord Jim")).unwrap();
+        let id = lib.add(&saved, "Sea", 12).unwrap();
+        lib.sync(13).unwrap();
+        let books = lib.db.books().unwrap();
+        assert_eq!((books.len(), lib.files().len()), (2, 2));
+        assert!(books.iter().any(|b| b.id == id && b.path == "saved.fb2"));
+    }
+
+    #[test]
+    fn a_book_that_lost_its_file_gets_it_back() {
+        let (lib, source) = library("lost");
+        let file = |name: &str, text: &str| {
+            let file = source.with_file_name(name);
+            fs::write(&file, text).unwrap();
+            file
+        };
+        let other = file("other.fb2", &FB2.replace("Nellie", "Roi des Belges"));
+        let ids = [lib.add(&source, "Sea", 10).unwrap(), lib.add(&other, "Sea", 11).unwrap()];
+        let book = |id| lib.db.books().unwrap().into_iter().find(|b| b.id == id).unwrap();
+        lib.db.set_rating(ids[1], 4).unwrap();
+        for id in ids {
+            fs::remove_file(lib.path_of(&book(id))).unwrap();
+        }
+
+        assert_eq!(lib.add(&other, "", 12), Ok(ids[1]), "the size tells two books with one name apart");
+        assert_eq!((book(ids[1]).rating, book(ids[1]).shelf()), (4, "Sea"));
+        let longer = file("longer.fb2", &FB2.replace("Nellie", "Nellie, a cruising yawl"));
+        assert_eq!(lib.add(&longer, "Moor", 13), Ok(ids[0]), "a new edition has the same name");
+        assert_eq!(book(ids[0]).path, "Moor/Heart of Darkness, Joseph Conrad.fb2");
+        assert_eq!((lib.db.books().unwrap().len(), lib.files().len()), (2, 2));
+
+        fs::remove_file(lib.path_of(&book(ids[0]))).unwrap();
+        lib.shelve(&book(ids[1]), "Moor").unwrap();
+        assert_eq!(book(ids[1]).path, "Moor/Heart of Darkness, Joseph Conrad 2.fb2", "a lost book keeps its path");
     }
 
     #[test]

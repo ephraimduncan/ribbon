@@ -571,7 +571,7 @@ fn sql_ref(v: &Sql) -> ToSqlOutput<'_> {
 }
 
 /// macOS and git can change the letter case or the Unicode form of a path.
-fn fold(path: &str) -> String {
+pub(super) fn fold(path: &str) -> String {
     ComposingNormalizerBorrowed::new_nfc().normalize(&path.to_lowercase()).into_owned()
 }
 

@@ -68,6 +68,10 @@ impl BookRow {
     pub fn shelf(&self) -> &str {
         self.path.rsplit_once('/').map_or("", |(shelf, _)| shelf)
     }
+
+    pub fn file_name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -319,6 +323,14 @@ impl Db {
 
     pub fn set_path(&self, id: BookId, path: &str) -> Result<()> {
         self.conn.prepare_cached("UPDATE books SET path = ?2 WHERE id = ?1")?.execute(params![id, path]).map(drop)
+    }
+
+    /// Gives a book its file. A cover that the book has stays, because the user can have chosen it.
+    pub fn set_file(&self, id: BookId, path: &str, (size, words): (u64, usize), cover: Option<&[u8]>) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE books SET path = ?2, size = ?3, words = ?4, cover = COALESCE(cover, ?5) WHERE id = ?1")?
+            .execute(params![id, path, size as i64, words as i64, cover])
+            .map(drop)
     }
 
     pub fn set_words(&self, id: BookId, words: usize) -> Result<()> {
