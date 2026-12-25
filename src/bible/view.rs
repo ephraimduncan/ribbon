@@ -121,22 +121,28 @@ fn icon_button(key: &'static str, label: &'static str, icon: El, p: &Palette) ->
 
 fn grip(p: &Palette) -> El {
     el().key("bible-grip").label("Width of the Bible").pin(Some(-3.0), Some(0.0), None, Some(0.0)).w(5.0).hit().cursor(Cursor::ResizeColumn).hover_fill(p.hover())
-        .on_drag(|s: &mut App, drag: &mut Drag, _| {
-            if drag.phase == Phase::Up {
-                return act(s, |r, lib, _| r.bible.save(&lib.db));
-            }
-            let Some(r) = &mut s.reader else { return };
-            if drag.phase == Phase::Down {
-                if drag.clicks == 2 {
-                    r.bible.width = WIDTH;
+        .on_drag(|s: &mut App, drag: &mut Drag, _| act(s, |r, lib, _| {
+            let shown = r.bible_width();
+            match drag.phase {
+                Phase::Down => {
+                    if drag.clicks == 2 {
+                        r.bible.width = WIDTH;
+                    }
+                    drag.data = r.bible.width;
                 }
-                drag.data = r.bible_width();
-            } else {
-                r.bible.width = drag.data - drag.dx;
+                Phase::Move => r.drag_bible(drag.data, drag.dx),
+                Phase::Up => {
+                    if drag.cancelled() {
+                        r.bible.width = drag.data;
+                    }
+                    r.bible.save(&lib.db);
+                }
             }
-            r.retype();
-            r.jump = Some(r.place);
-        })
+            if r.bible_width() != shown {
+                r.retype();
+                r.jump = Some(r.place);
+            }
+        }))
 }
 
 fn chapter(r: &Reader, p: &Palette) -> El {
@@ -251,13 +257,13 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
             if to == Tab::Book && open != to {
                 tx.scroll_key_to(format!("bible-book-{}", r.bible.browsed), 120.0);
             }
+            r.bible.index = Some(to);
         })
     };
     let tabs = row().key("bible-tabs").role("tablist").padding(2.0).radius(RADIUS_CONTROL).fill(p.track)
         .child(choice("bible-tab-book", "Book", Tab::Book))
         .child(choice("bible-tab-chapter", "Chapter", Tab::Chapter))
         .child(choice("bible-tab-verse", "Verse", Tab::Verse));
-            r.bible.index = Some(to);
     let numbers = |title: &str, cells: Vec<El>| col().w_full().child(part(title, p)).child(row().w_full().flex_wrap().gap(CELL_GAP).children(cells));
     let (list, count) = match open {
         Tab::Book => (books(r, p), None),
@@ -342,4 +348,66 @@ fn cell(number: u16, here: bool, p: &Palette) -> El {
     let cell = row().key(format!("bible-cell-{number}")).role("button").size(CELL, 32.0).center().radius(RADIUS_CONTROL)
         .child(text(number.to_string()).font(tabular(face(13.0, if here { 500.0 } else { 400.0 }, 16.0))).color(p.ink));
     if here { cell.fill(p.plinth) } else { cell.hover_fill(p.hover()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{Book, Chapter, html::Block};
+    use crate::library::{Library, db::Place};
+    use crate::state::Screen;
+    use rune::{Env, Runtime};
+
+    fn app(dir: &std::path::Path) -> App {
+        let lib = Library::open(dir).unwrap();
+        let blocks = (0..100).map(|i| Block { text: format!("Line {i}"), ..Block::default() }).collect();
+        let book = Book { chapters: vec![Chapter { title: "One".into(), blocks }], ..Book::default() };
+        lib.db.add_book("one.epub", "epub", &book.meta, (1000, book.words()), None, 1_000_000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let mut r = Reader::new(&lib, row, book, Place::default(), None);
+        r.bible.go(&lib.db, Passage::chapter(0, 1));
+        let mut s = App::blank(dir.to_path_buf());
+        (s.lib, s.reader, s.screen) = (Some(lib), Some(r), Screen::Reader);
+        s
+    }
+
+    #[test]
+    fn a_drag_keeps_only_a_width_that_shows() {
+        let dir = std::env::temp_dir().join(format!("ribbon-bible-width-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rt = Runtime::new(app(&dir), crate::views::view, (1200.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.1);
+        let saved = |s: &App| super::super::Bible::new(&s.lib.as_ref().unwrap().db).width;
+        let mut drag = |from: f32, dx: f32, cancel: bool| {
+            rt.state.reader.as_mut().unwrap().jump = None;
+            let x = 1200.0 - from;
+            rt.pointer_move(x, 400.0);
+            rt.pointer_down(x, 400.0);
+            rt.frame(0.1);
+            if dx != 0.0 {
+                rt.pointer_move(x + dx, 400.0);
+                rt.frame(0.1);
+            }
+            if cancel {
+                rt.cancel_pointer();
+                rt.frame(0.1);
+            }
+            rt.pointer_up(x + dx, 400.0);
+            rt.frame(1.0);
+            let r = rt.state.reader.as_ref().unwrap();
+            (r.bible.width, saved(&rt.state), r.jump.is_some())
+        };
+        assert_eq!(drag(480.0, 0.0, false), (480.0, 480.0, false));
+        assert_eq!(drag(480.0, -100.0, true), (480.0, 480.0, true));
+        assert_eq!(drag(480.0, -720.0, false), (840.0, 840.0, true));
+        assert_eq!(drag(840.0, 340.0, false), (500.0, 500.0, true));
+
+        let r = rt.state.reader.as_mut().unwrap();
+        r.drag_bible(1000.0, -20.0);
+        assert_eq!(r.bible.width, 1000.0);
+        r.drag_bible(1000.0, 20.0);
+        assert_eq!(r.bible.width, 820.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
