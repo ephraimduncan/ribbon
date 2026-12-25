@@ -465,8 +465,9 @@ impl FontMetrics {
             }
             let rl = ts.run_layout(&Run::new(joined.clone()), self.style, 1.0);
             for &(w, start, end) in &spots {
-                let width = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
-                self.words.insert(w.into(), width);
+                if let Some((end, start)) = rl.x(end).zip(rl.x(start)) {
+                    self.words.insert(w.into(), end - start);
+                }
             }
         }
     }
@@ -2069,7 +2070,7 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
         }
         if let Some(&next) = lines.get(i + 1) {
             let between = &text[lend..next.start()];
-            if between.contains('\n') {
+            if between.contains('\n') || (!between.is_empty() && text[next.start()..].starts_with(is_mark)) {
                 display.push('\n');
             } else if !between.is_empty() {
                 display.push(' ');
@@ -2077,6 +2078,11 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
         }
     }
     Composed { display, spans: Vec::new(), hyphens, anchors, links: Vec::new() }
+}
+
+/// A mark joins the space before it, so a line cannot end at that space.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200c}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}')
 }
 
 #[cfg(test)]
@@ -2150,6 +2156,8 @@ mod tests {
         let (_, comp) = compose("one two\nthree", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }, Line { range: 8..13, hyphen: false }], 0);
         assert_eq!(comp.display, "one two\nthree");
         assert_eq!(comp.display_at(8), 8);
+        let (_, comp) = compose("one \u{301}x", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }], 0);
+        assert_eq!(comp.display, "one\n\u{301}x");
     }
 
     #[test]
@@ -2178,15 +2186,22 @@ mod tests {
             "of",
             "from",
             "afterwards)",
+            "naïve",
+            "\u{301}x",
+            "\u{301})",
+            "\u{200d}y",
         ];
         let mut ts = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
         for family in ["Literata", "Newsreader", "Inter"] {
             let style = TextStyle { line_height: 29.0, ..TextStyle::new(18.0, 400.0) }.family(Family::Named(family));
             let mut metrics = FontMetrics::new(&mut ts, style);
+            let mut warmed = FontMetrics::new(&mut ts, style);
+            warmed.prewarm_words(&mut ts, &samples);
             for word in samples {
-                let fast = metrics.measure(&mut ts, word);
                 let exact = rune::text::measure(word, &[], style, None).0;
-                assert!((fast - exact).abs() < 0.1, "{family} {word:?}: fast={fast} exact={exact}");
+                for fast in [metrics.measure(&mut ts, word), warmed.measure(&mut ts, word)] {
+                    assert!((fast - exact).abs() < 0.1, "{family} {word:?}: fast={fast} exact={exact}");
+                }
             }
         }
     }
