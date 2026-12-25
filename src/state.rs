@@ -124,16 +124,23 @@ pub struct Index {
     pub pace: crate::views::Pace,
 }
 
+#[derive(Clone)]
+struct Cover {
+    pixels: Pixels,
+    failed: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct CoverCache {
-    map: FastMap<BookId, Pixels>,
+    map: FastMap<BookId, Cover>,
     order: VecDeque<BookId>,
-    worker: Option<Sender<(BookId, Pixels)>>,
+    worker: Option<Sender<(BookId, Cover)>>,
+    failures: Arc<AtomicBool>,
 }
 
 impl CoverCache {
-    fn insert(&mut self, id: BookId, pixels: Pixels) {
-        if self.map.insert(id, pixels).is_some() {
+    fn insert(&mut self, id: BookId, cover: Cover) {
+        if self.map.insert(id, cover).is_some() {
             self.order.retain(|&k| k != id);
         }
         self.order.push_back(id);
@@ -649,20 +656,28 @@ impl App {
             return None;
         }
         let mut cache = self.covers.borrow_mut();
-        if let Some(pixels) = cache.map.get(&book.id) {
-            return Some(pixels.clone());
+        if let Some(cover) = cache.map.get(&book.id) {
+            return (!cover.failed.load(Ordering::Relaxed)).then(|| cover.pixels.clone());
         }
         let lib = self.lib.as_ref()?;
-        if self.waker.is_some() {
-            let pixels = Pixels::new();
-            let sender = cache.worker.get_or_insert_with(|| spawn_cover_workers(lib.root.join(crate::library::DB_NAME)));
-            let _ = sender.send((book.id, pixels.clone()));
-            cache.insert(book.id, pixels.clone());
-            return Some(pixels);
+        if let Some(waker) = &self.waker {
+            let cover = Cover { pixels: Pixels::new(), failed: Arc::default() };
+            let failures = cache.failures.clone();
+            let sender = cache.worker.get_or_insert_with(|| spawn_cover_workers(lib.root.join(crate::library::DB_NAME), failures, waker.clone()));
+            let _ = sender.send((book.id, cover.clone()));
+            cache.insert(book.id, cover.clone());
+            return Some(cover.pixels);
         }
         let pixels = lib.db.cover(book.id).ok().flatten().as_deref().and_then(decode)?;
-        cache.insert(book.id, pixels.clone());
+        cache.insert(book.id, Cover { pixels: pixels.clone(), failed: Arc::default() });
         Some(pixels)
+    }
+
+    /// Draws the books again after a cover that could not be read, so that the title shows in its place.
+    pub fn cover_news(&mut self) -> bool {
+        let news = self.covers.borrow().failures.swap(false, Ordering::Relaxed);
+        self.data_rev += u64::from(news);
+        news
     }
 
     pub fn book(&self, id: BookId) -> Option<&BookRow> {
@@ -1082,14 +1097,14 @@ fn reload<T>(list: &mut Vec<T>, read: rusqlite::Result<Vec<T>>, name: &str, noti
     }
 }
 
-fn spawn_cover_workers(db_path: PathBuf) -> Sender<(BookId, Pixels)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(BookId, Pixels)>();
+fn spawn_cover_workers(db_path: PathBuf, failures: Arc<AtomicBool>, waker: Waker) -> Sender<(BookId, Cover)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(BookId, Cover)>();
     let rx = Arc::new(Mutex::new(rx));
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
     for _ in 0..workers {
-        let (rx, db_path) = (rx.clone(), db_path.clone());
+        let (rx, db_path, failures, waker) = (rx.clone(), db_path.clone(), failures.clone(), waker.clone());
         std::thread::spawn(move || {
-            let Ok(conn) = Db::open_read_only(&db_path) else { return };
+            let conn = Db::open_read_only(&db_path).ok();
             loop {
                 let job = {
                     let Ok(guard) = rx.lock() else { return };
@@ -1097,14 +1112,17 @@ fn spawn_cover_workers(db_path: PathBuf) -> Sender<(BookId, Pixels)> {
                 };
                 let Some((id, target)) = job else { return };
                 let bytes: Option<Vec<u8>> = conn
-                    .prepare_cached("SELECT cover FROM books WHERE id = ?1")
-                    .ok()
-                    .and_then(|mut s| s.query_row([id], |r| r.get(0)).ok())
+                    .as_ref()
+                    .and_then(|conn| conn.prepare_cached("SELECT cover FROM books WHERE id = ?1").ok()?.query_row([id], |r| r.get(0)).ok())
                     .flatten();
-                let Some(bytes) = bytes else { continue };
-                let Ok(img) = image::load_from_memory(&bytes) else { continue };
+                let Some(img) = bytes.and_then(|bytes| image::load_from_memory(&bytes).ok()) else {
+                    target.failed.store(true, Ordering::Relaxed);
+                    failures.store(true, Ordering::Relaxed);
+                    waker();
+                    continue;
+                };
                 let rgba = img.to_rgba8();
-                target.set(rgba.width(), rgba.height(), rgba.into_raw());
+                target.pixels.set(rgba.width(), rgba.height(), rgba.into_raw());
             }
         });
     }
@@ -1286,6 +1304,26 @@ mod tests {
         let root = app.location.clone();
         app.open_library(&root);
         assert_eq!((app.data.books.len(), app.data.unread, app.notice.is_some()), (0, true, true));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_read_gives_way_to_the_title() {
+        let home = scratch("cover");
+        let mut app = App { waker: Some(Arc::new(|| {})), ..app(&home) };
+        app.create_library();
+        let db = &app.lib.as_ref().unwrap().db;
+        let id = db.add_book("a.fb2", "fb2", &book::Meta::default(), (1, 1), Some(b"not a picture"), 1).unwrap();
+        app.refresh();
+        let book = app.book(id).unwrap().clone();
+        assert!(app.cover(&book).is_some());
+        let rev = app.data_rev;
+        while !app.cover_news() {
+            std::thread::yield_now();
+        }
+        assert!(app.cover(&book).is_none() && app.data_rev > rev);
+        app.drop_cover(id);
+        assert!(app.cover(&book).is_some(), "a new cover gets a new try");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
