@@ -1,5 +1,5 @@
 use super::stats::grouped;
-use super::{cover, plural};
+use super::{cover, notice, plural};
 use crate::library::db::{BookId, BookRow};
 use crate::library::text::{Hit, Progress};
 use crate::state::App;
@@ -22,7 +22,7 @@ const BEST: usize = 3;
 
 pub(super) fn page(s: &App, p: &Palette) -> El {
     let Some(t) = &s.text else {
-        return super::library::main("text", 28.0).child(words("Ribbon reads the text of the books when the library opens.", p));
+        return super::library::main("text", 28.0).children(notice(s)).child(words("Ribbon reads the text of the books when the library opens.", p));
     };
     let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of).shrink();
     let toolbar = row().key("toolbar").h(32.0).center_y().gap(12.0).window_drag().child(field).child(shelf_choice(t, p));
@@ -31,7 +31,8 @@ pub(super) fn page(s: &App, p: &Palette) -> El {
         None => el(),
         Some(found) => results(s, t, found, p),
     };
-    super::library::main("text", 28.0).child(toolbar).child(col().key("text-results").px(10.0).ml(-10.0).mr(-10.0).grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
+    let key = format!("text-results-{:?}-{}", t.shelf, t.answered);
+    super::library::main("text", 28.0).child(col().gap(12.0).child(toolbar).children(notice(s))).child(col().key(key).px(10.0).mx(-10.0).grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
 }
 
 fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
@@ -58,11 +59,12 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
         _ if words_read < 1_000_000 => format!("Ribbon has read {all}, {} words.", grouped(words_read as i64)),
         _ => format!("Ribbon has read {all}, {:.1} million words.", words_read as f64 / 1e6),
     };
+    let state = if t.is_closed() { format!("Ribbon could not open its index of the words, so it cannot search the books. {}", mend(s, t)) } else { state };
     col().key("text-welcome").max_w(620.0).pt(36.0).gap(12.0)
         .child(text(format!("Search the words of {all}.")).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
         .child(rich(lead, italics).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap())
         .child(examples)
-        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
+        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0).w_full().wrap())
 }
 
 const ELSEWHERE: &str = "There are places in other books. Choose “All books” in the menu beside the field to see them.";
@@ -72,6 +74,7 @@ fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
     let elsewhere = found.books().into_iter().any(|book| s.book(book).is_some());
     let here = if t.shelf.as_deref() == Some("") { "outside the shelves" } else { "on this shelf" };
     let (head, groups): (El, Vec<El>) = match found {
+        Found::Failed(why) => return nothing("Ribbon could not search your books.", &format!("The index of the words gave an error: {why}. {}", mend(s, t)), p),
         Found::Places(books) => {
             let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
             let places: usize = books.iter().map(|(_, b)| b.count).sum();
@@ -146,6 +149,10 @@ fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
         .child(words)
         .child(rich(line, italic_cite).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| text_search::open_place(s, &hit, tx)))
+}
+
+fn mend(s: &App, t: &TextSearch) -> String {
+    format!("Quit Ribbon and open it again. If the error stays, quit Ribbon, delete {} and open Ribbon again. It then makes the index again from your books.", s.tilde(&t.file))
 }
 
 fn nothing(title: &str, more: &str, p: &Palette) -> El {

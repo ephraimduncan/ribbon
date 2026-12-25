@@ -9,8 +9,9 @@ pub use stats::Pace;
 
 use crate::library::db::BookRow;
 use crate::state::{App, Screen};
-use crate::theme::{self, Palette, RADIUS_COVER, face, italic};
-use rune::{Curve, Cx, Easing, El, SurfaceFit, Tx, col, el, text};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_COVER, face, italic, tabular};
+use crate::ui;
+use rune::{Color, Curve, Cx, Easing, El, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
 use std::f32::consts::FRAC_PI_2;
 use std::path::PathBuf;
 
@@ -24,6 +25,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     let mut window = el().key("window").w_full().h_full().fill(Palette::day().wall).child(screen)
         .on_drop_files(|s: &mut App, files: &[PathBuf], _: &mut Tx| s.take_in(files));
+    if s.screen == Screen::Reader {
+        window = window.children(news(s));
+    }
     if let Some(dialog) = crate::find::view(s) {
         window = window.child(dialog);
     }
@@ -34,6 +38,45 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         window = window.child(sheets::view(s, sheet));
     }
     window
+}
+
+pub fn notice(s: &App) -> Option<El> {
+    Some(message("notice", s.notice.as_ref()?, theme::ribbon(), |s| s.notice = None))
+}
+
+/// The whole message, with a cross that removes it.
+fn message(key: &str, words: &str, ink: Color, remove: fn(&mut App)) -> El {
+    let p = Palette::day();
+    let words = text(words).font(face(12.0, 400.0, 16.0)).color(ink).wrap_anywhere();
+    let close = ui::pressable(row().key(format!("{key}-close")).role("button").label("Remove the message").size(24.0, 24.0).my(-4.0).center().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(ui::cross(p.label))).focus_ring(2.0, 0.0, p.ink);
+    row().key(key).max_w(720.0).gap(8.0).items_start()
+        .child(col().shrink().min_w(0.0).max_h(104.0).child(words).scroll(ScrollSpec::default()))
+        .child(close.on_press(remove))
+}
+
+pub fn copying(s: &App) -> Option<String> {
+    (!s.incoming.is_empty()).then(|| format!("Copying {} of {}…", s.incoming_total - s.incoming.len() + 1, s.incoming_total))
+}
+
+/// What the toolbar of the library shows, on a card over the open book.
+fn news(s: &App) -> Option<El> {
+    let p = Palette::day();
+    let added = match s.added.as_slice() {
+        [] => None,
+        [id] => s.book(*id).map(|book| format!("Ribbon added {} to your library.", book.title)),
+        many => Some(format!("Ribbon added {} books to your library.", many.len())),
+    };
+    let state = match copying(s) {
+        Some(words) => Some(text(words).key("copying").font(tabular(face(12.0, 400.0, 16.0))).color(p.ink)),
+        None => added.map(|words| message("added", &words, p.ink, |s| s.added.clear())),
+    };
+    let lines: Vec<El> = state.into_iter().chain(notice(s)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let card = col().key("news").shrink().min_w(0.0).px(16.0).py(12.0).gap(12.0).radius(8.0).fill(p.wall).children(lines);
+    let card = theme::floating().into_iter().fold(card, El::box_shadow);
+    Some(row().pin(Some(0.0), None, Some(0.0), Some(44.0)).px(24.0).justify_center().child(card))
 }
 
 pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
@@ -77,34 +120,48 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+fn local(seconds: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local))
+}
+
+pub fn full_day(seconds: i64) -> String {
+    local(seconds).map(|t| t.format("%-d %B %Y").to_string()).unwrap_or_default()
+}
+
+/// The day, with its year if that is not the year of today.
 pub fn day(seconds: i64) -> String {
     use crate::hash::FastMap;
+    use chrono::Datelike;
     use std::cell::RefCell;
     thread_local! {
-        static DAYS: RefCell<FastMap<i64, String>> = RefCell::new(FastMap::default());
+        static DAYS: RefCell<FastMap<(i64, i32), String>> = RefCell::new(FastMap::default());
     }
+    let this_year = local(crate::state::now()).map_or(0, |t| t.year());
     DAYS.with_borrow_mut(|cache| {
-        if let Some(s) = cache.get(&seconds) {
+        if let Some(s) = cache.get(&(seconds, this_year)) {
             return s.clone();
         }
         if cache.len() >= 4096 {
             cache.clear();
         }
-        let s = chrono::DateTime::from_timestamp(seconds, 0)
-            .map(|t| t.with_timezone(&chrono::Local).format("%-d %B").to_string())
-            .unwrap_or_default();
-        cache.insert(seconds, s.clone());
+        let s = local(seconds).map(|t| t.format(if t.year() == this_year { "%-d %B" } else { "%-d %B %Y" }).to_string()).unwrap_or_default();
+        cache.insert((seconds, this_year), s.clone());
         s
     })
 }
 
 pub fn stamp(seconds: i64, now: i64) -> String {
-    let local = |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local));
     match (local(seconds), local(now)) {
         (Some(then), Some(now)) if then.date_naive() == now.date_naive() => then.format("%H:%M").to_string(),
-        (Some(then), _) => then.format("%-d %b").to_string(),
+        (Some(then), Some(now)) => short_day(then.date_naive(), now.date_naive()),
         _ => String::new(),
     }
+}
+
+/// The day, with its year if that is not the year of today.
+fn short_day(day: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    day.format(if day.year() == today.year() { "%-d %b" } else { "%-d %b %Y" }).to_string()
 }
 
 pub fn time_left(minutes: u32) -> String {

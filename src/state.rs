@@ -9,14 +9,15 @@ use crate::library::search::{Context, Query, column_name, contains_ci, fold};
 use crate::library::text::{Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
-use rune::{Pixels, TextEdit, Waker};
+use crate::views::Pace;
+use rune::{Pixels, TextEdit, Tx, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,7 +28,7 @@ pub enum Screen {
     States,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Nav {
     All,
     Reading,
@@ -51,7 +52,7 @@ pub enum SortBy {
     Tags,
     Rating,
     Format,
-    Words,
+    Time,
     Column(i64),
 }
 
@@ -106,10 +107,12 @@ pub struct Data {
     pub columns: Vec<Named>,
     pub highlights: Vec<Highlight>,
     pub reading: Vec<Read>,
+    pub unread: bool,
 }
 
 #[derive(Default)]
 pub struct Index {
+    pub at: i64,
     pub book_pos: FastMap<BookId, usize>,
     pub columns: Vec<(i64, String)>,
     pub total_size: u64,
@@ -120,19 +123,26 @@ pub struct Index {
     pub series: Vec<(String, usize)>,
     pub by_search: FastMap<i64, usize>,
     pub total_read_seconds: i64,
-    pub pace: crate::views::Pace,
+    pub pace: Pace,
+}
+
+#[derive(Clone)]
+struct Cover {
+    pixels: Pixels,
+    failed: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 struct CoverCache {
-    map: FastMap<BookId, Pixels>,
+    map: FastMap<BookId, Cover>,
     order: VecDeque<BookId>,
-    worker: Option<Sender<(BookId, Pixels)>>,
+    worker: Option<Sender<(BookId, Cover)>>,
+    failures: Arc<AtomicBool>,
 }
 
 impl CoverCache {
-    fn insert(&mut self, id: BookId, pixels: Pixels) {
-        if self.map.insert(id, pixels).is_some() {
+    fn insert(&mut self, id: BookId, cover: Cover) {
+        if self.map.insert(id, cover).is_some() {
             self.order.retain(|&k| k != id);
         }
         self.order.push_back(id);
@@ -147,6 +157,9 @@ impl CoverCache {
         self.order.retain(|&k| k != id);
     }
 }
+
+/// The folder of a library that is ready to open, with a message about it, or why there is none.
+type Prepared = Result<(PathBuf, Option<String>), String>;
 
 const COVERS_KEPT: usize = 256;
 
@@ -250,20 +263,29 @@ pub struct App {
     shown_cache: RefCell<ShownCache>,
     highlights_cache: RefCell<HighlightsCache>,
     stats_cache: RefCell<StatsCache>,
-    pub covers_width: Cell<f32>,
+    pub page_width: Cell<f32>,
     pub hover: Option<&'static str>,
     pub sheet: Option<Sheet>,
     pub reader: Option<Reader>,
     pub fetch: Option<Fetch>,
     pub find: Option<Find>,
-    pub incoming: VecDeque<PathBuf>,
+    /// The books to add, each with the shelf that was open when the user gave it.
+    pub incoming: VecDeque<(PathBuf, String)>,
     pub incoming_total: usize,
+    /// The books that came in since the queue was empty.
+    pub added: Vec<BookId>,
+    /// What Ribbon did not add since the queue was empty, each with the reason.
+    missed: Vec<(String, String)>,
+    /// The files in the library folder that are not books of the library, with their sizes: the new ones, and those that Ribbon cannot read.
+    strays: FastMap<PathBuf, u64>,
+    /// When the timer of `keep_time` ends.
+    wake: i64,
     pub notice: Option<String>,
     backup: Arc<Mutex<Backup>>,
     keeping: Arc<AtomicBool>,
     ask_backup: Option<std::sync::mpsc::Sender<()>>,
     backup_seen: Backup,
-    restoring: Option<Receiver<Result<PathBuf, String>>>,
+    restoring: Option<Receiver<Prepared>>,
     indexer: Option<Indexer>,
     pub text: Option<TextSearch>,
     pub waker: Option<Waker>,
@@ -312,7 +334,7 @@ impl App {
             shown_cache: RefCell::new(ShownCache::default()),
             highlights_cache: RefCell::new(HighlightsCache::default()),
             stats_cache: RefCell::new(StatsCache::default()),
-            covers_width: Cell::new(1096.0),
+            page_width: Cell::new(1096.0),
             hover: None,
             sheet: None,
             reader: None,
@@ -320,6 +342,10 @@ impl App {
             find: None,
             incoming: VecDeque::new(),
             incoming_total: 0,
+            added: Vec::new(),
+            missed: Vec::new(),
+            strays: FastMap::default(),
+            wake: 0,
             notice: None,
             backup: Arc::new(Mutex::new(Backup::Off)),
             keeping: Arc::new(AtomicBool::new(false)),
@@ -336,22 +362,42 @@ impl App {
     pub fn launch() -> App {
         let home = rune::dirs::home().unwrap_or_else(|| PathBuf::from("."));
         let mut app = App::blank(home);
-        let saved = config_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        let root = saved.and_then(|v| v["library"].as_str().map(PathBuf::from));
-        if let Some(root) = root.filter(|r| r.join(crate::library::DB_NAME).exists()) {
-            app.open_library(&root);
+        if let Some(config) = config_file() {
+            app.open_saved(&config);
         }
         app
     }
 
+    fn open_saved(&mut self, config: &Path) {
+        let saved = match std::fs::read(config) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            saved => saved.ok(),
+        };
+        let root = saved.and_then(|s| serde_json::from_slice::<serde_json::Value>(&s).ok()).and_then(|v| v["library"].as_str().map(PathBuf::from));
+        let Some(root) = root else {
+            self.notice = Some(format!("Ribbon could not read {}, so it does not know where your library is. Choose the folder of your library.", self.tilde(config)));
+            return;
+        };
+        if root.join(crate::library::DB_NAME).exists() {
+            self.open_library(&root);
+        } else {
+            self.notice = Some(format!("Ribbon cannot find the library at {}. Connect its disk and start Ribbon again, or choose the folder where the library is now.", self.tilde(&root)));
+        }
+        self.location = root;
+    }
+
+    /// A folder that has a library already is the location. In each other folder, the library gets a folder of its own.
+    pub fn choose_location(&mut self, folder: PathBuf) {
+        let library = folder.join(crate::library::DB_NAME).exists() || folder.join(backup::RECORDS).exists();
+        self.location = if library { folder } else { folder.join("Ribbon") };
+    }
+
     pub fn open_library(&mut self, root: &Path) {
-        let from_backup = !root.join(crate::library::DB_NAME).exists() && root.join(backup::RECORDS).exists();
+        self.notice = None;
         match Library::open(root) {
             Ok(lib) => {
-                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(()) });
-                if let Err(e) = read {
-                    self.notice = Some(e);
-                }
+                self.notice = read_folder(&lib, self.time());
+                self.strays = lib.follow().map(|found| sizes(found.new)).unwrap_or_default();
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
                     self.zoom = zoom.clamp(0.8, 1.3);
@@ -368,6 +414,7 @@ impl App {
                 self.indexer = None;
                 self.text = None;
                 self.screen = Screen::Library;
+                self.data = Data::default();
                 self.refresh();
                 self.resume_backup();
             }
@@ -376,6 +423,16 @@ impl App {
     }
 
     pub fn create_library(&mut self) {
+        if self.is_restoring() {
+            return;
+        }
+        if self.location.exists() && !self.location.join(crate::library::DB_NAME).exists() {
+            return self.prepare(format!("Reading the books in {}…", self.tilde(&self.location)), |_| Ok(()));
+        }
+        self.open_location();
+    }
+
+    fn open_location(&mut self) {
         let root = self.location.clone();
         self.open_library(&root);
         if self.lib.is_none() || self.demo {
@@ -424,6 +481,7 @@ impl App {
                 tell(Backup::Saved(backup::last(&root)));
             }
             let mut waits = false;
+            let mut failed = false;
             loop {
                 let asked_for = match (create.is_some(), waits) {
                     (true, _) => true,
@@ -439,14 +497,15 @@ impl App {
                 };
                 waits = true;
                 let due = backup::last(&root).is_none_or(|at| now() - at >= DAY);
-                if !asked_for && !due {
+                if !asked_for && !due && !failed {
                     continue;
                 }
                 tell(Backup::Saving);
-                let saved = Library::open(&root).and_then(|lib| match create.take() {
+                let saved = Library::reopen(&root).and_then(|lib| match create.take() {
                     Some(name) => backup::start(&lib, &name, now()),
                     None => backup::save(&lib, now()),
                 });
+                failed = saved.is_err();
                 match saved {
                     Ok(()) => tell(Backup::Saved(Some(now()))),
                     Err(why) => {
@@ -476,13 +535,26 @@ impl App {
         news
     }
 
+    pub fn is_restoring(&self) -> bool {
+        self.restoring.is_some()
+    }
+
     pub fn restore(&mut self, repository: String, books_only: bool) {
+        if self.is_restoring() {
+            return;
+        }
+        self.prepare(format!("Fetching {repository} from GitHub…"), move |into| backup::restore(&repository, into, books_only));
+    }
+
+    /// Reads the books of the location on a thread, because many new books take seconds. The library opens when the thread stops.
+    fn prepare(&mut self, notice: String, fetch: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
         let (send, done) = std::sync::mpsc::channel();
-        let (into, waker) = (self.location.clone(), self.waker.clone());
-        self.notice = Some(format!("Fetching {repository} from GitHub…"));
+        let (into, waker, now) = (self.location.clone(), self.waker.clone(), self.time());
+        self.notice = Some(notice);
         self.restoring = Some(done);
         std::thread::spawn(move || {
-            let _ = send.send(backup::restore(&repository, &into, books_only).map(|()| into));
+            let read = fetch(&into).and_then(|()| Library::open(&into)).map(|lib| read_folder(&lib, now));
+            let _ = send.send(read.map(|notice| (into, notice)));
             if let Some(wake) = waker {
                 wake();
             }
@@ -490,13 +562,18 @@ impl App {
     }
 
     pub fn finish_restore(&mut self) -> bool {
-        let Some(fetched) = self.restoring.as_ref().and_then(|done| done.try_recv().ok()) else { return false };
+        let Some(done) = &self.restoring else { return false };
+        let fetched = match done.try_recv() {
+            Ok(fetched) => fetched,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("Ribbon could not get the library ready. Try again.".into()),
+        };
         self.restoring = None;
         match fetched {
-            Ok(root) => {
-                self.notice = None;
+            Ok((root, notice)) => {
                 self.location = root;
-                self.create_library();
+                self.open_location();
+                self.notice = self.notice.take().or(notice);
             }
             Err(e) => self.notice = Some(e),
         }
@@ -505,19 +582,78 @@ impl App {
 
     pub fn refresh(&mut self) {
         let Some(lib) = &self.lib else { return };
-        let db = &lib.db;
-        self.data = Data {
-            books: db.books().unwrap_or_default(),
-            shelves: lib.shelves(),
-            searches: db.searches().unwrap_or_default(),
-            columns: db.columns().unwrap_or_default(),
-            highlights: db.highlights(None).unwrap_or_default(),
-            reading: db.reading().unwrap_or_default(),
-        };
+        let (db, data, notice) = (&lib.db, &mut self.data, &mut self.notice);
+        reload(&mut data.reading, db.reading(), "reading statistics", notice);
+        reload(&mut data.highlights, db.highlights(None), "highlights", notice);
+        reload(&mut data.columns, db.columns(), "columns", notice);
+        reload(&mut data.searches, db.searches(), "saved searches", notice);
+        data.unread = !reload(&mut data.books, db.books(), "books", notice);
+        data.shelves = lib.shelves();
         self.data_rev += 1;
         self.rebuild_index();
         self.selected.retain(|id| self.index.book_pos.contains_key(id));
+        self.leave_what_is_gone();
         self.keep_text_index();
+    }
+
+    /// A page or a filter with no row in the sidebar would hide books with no sign of it.
+    fn leave_what_is_gone(&mut self) {
+        let shelves = &self.data.shelves;
+        let gone = |shelf: &String| if shelf.is_empty() { shelves.is_empty() } else { !shelves.contains(shelf) };
+        if self.shelf.as_ref().is_some_and(gone) {
+            self.shelf = None;
+        }
+        if let Some(text) = &mut self.text
+            && text.shelf.as_ref().is_some_and(gone)
+        {
+            text.shelf = None;
+        }
+        let left = match &self.nav {
+            Nav::Shelf(shelf) => gone(shelf),
+            Nav::Series(_) => self.nav_count(&self.nav) == 0,
+            _ => false,
+        };
+        if left {
+            self.go(Nav::All);
+        }
+    }
+
+    /// Takes in what changed in the library folder outside Ribbon.
+    pub fn look_again(&mut self) {
+        let Some(lib) = &self.lib else { return };
+        let found = match lib.is_there().and_then(|()| lib.follow()) {
+            Ok(found) => found,
+            Err(e) => return self.notice = Some(e),
+        };
+        let changed = found.moved || lib.shelves() != self.data.shelves;
+        let strays = sizes(found.new);
+        let mut new: Vec<PathBuf> = strays.iter().filter(|(file, size)| self.strays.get(*file) != Some(size)).map(|(file, _)| file.clone()).collect();
+        new.sort();
+        self.strays = strays;
+        if changed {
+            self.refresh();
+        }
+        self.take_in(&new);
+    }
+
+    /// Counts the books again when one of them gets too old for an `added:` search.
+    pub fn keep_time(&mut self, tx: &mut Tx) -> bool {
+        let searches = self.data.searches.iter().map(|saved| saved.query.as_str()).chain([self.search.text.as_str()]);
+        let Some(next) = searches.filter_map(|query| Query::parse(query, &self.index.columns).changes_at(&self.data.books, self.index.at)).min() else { return false };
+        let now = self.time();
+        if next > now {
+            // The timer stops while the computer sleeps, so it is an hour at most. A new timer for each frame would wake the window for each frame of the last hour.
+            let due = next.min(now + 3600);
+            if self.wake <= now || self.wake > due {
+                self.wake = due;
+                tx.wake_after(std::time::Duration::from_secs((due - now) as u64));
+            }
+            return false;
+        }
+        self.data_rev += 1;
+        self.rebuild_index();
+        tx.request_poll();
+        true
     }
 
     pub fn keep_text_index(&mut self) {
@@ -540,7 +676,9 @@ impl App {
             }));
         }
         let books = self.data.books.iter().map(|b| Listed { id: b.id, path: b.path.clone(), size: b.size }).collect();
-        if let Some(indexer) = &self.indexer {
+        if let Some(indexer) = &self.indexer
+            && !self.data.unread
+        {
             indexer.keep(books);
         }
     }
@@ -583,8 +721,9 @@ impl App {
             by_search.insert(saved.id, count);
         }
         let total_read_seconds: i64 = self.data.reading.iter().map(|r| r.seconds).sum();
-        let pace = crate::views::Pace::of(&self.data.reading);
+        let pace = Pace::of(&self.data.reading);
         self.index = Index {
+            at: cx.now,
             book_pos,
             columns,
             total_size,
@@ -608,20 +747,28 @@ impl App {
             return None;
         }
         let mut cache = self.covers.borrow_mut();
-        if let Some(pixels) = cache.map.get(&book.id) {
-            return Some(pixels.clone());
+        if let Some(cover) = cache.map.get(&book.id) {
+            return (!cover.failed.load(Ordering::Relaxed)).then(|| cover.pixels.clone());
         }
         let lib = self.lib.as_ref()?;
-        if self.waker.is_some() {
-            let pixels = Pixels::new();
-            let sender = cache.worker.get_or_insert_with(|| spawn_cover_workers(lib.root.join(crate::library::DB_NAME)));
-            let _ = sender.send((book.id, pixels.clone()));
-            cache.insert(book.id, pixels.clone());
-            return Some(pixels);
+        if let Some(waker) = &self.waker {
+            let cover = Cover { pixels: Pixels::new(), failed: Arc::default() };
+            let failures = cache.failures.clone();
+            let sender = cache.worker.get_or_insert_with(|| spawn_cover_workers(lib.root.join(crate::library::DB_NAME), failures, waker.clone()));
+            let _ = sender.send((book.id, cover.clone()));
+            cache.insert(book.id, cover.clone());
+            return Some(cover.pixels);
         }
         let pixels = lib.db.cover(book.id).ok().flatten().as_deref().and_then(decode)?;
-        cache.insert(book.id, pixels.clone());
+        cache.insert(book.id, Cover { pixels: pixels.clone(), failed: Arc::default() });
         Some(pixels)
+    }
+
+    /// Draws the books again after a cover that could not be read, so that the title shows in its place.
+    pub fn cover_news(&mut self) -> bool {
+        let news = self.covers.borrow().failures.swap(false, Ordering::Acquire);
+        self.data_rev += u64::from(news);
+        news
     }
 
     pub fn book(&self, id: BookId) -> Option<&BookRow> {
@@ -699,16 +846,14 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect();
-        let books = &self.data.books;
+        let (books, pace) = (&self.data.books, &self.index.pace);
         indices.sort_by(|&ai, &bi| {
-            let order = compare(&books[ai], &books[bi], sort.by);
+            let order = compare(&books[ai], &books[bi], sort.by, pace);
             if sort.down { order.reverse() } else { order }
         });
         let hero = if self.search.text.trim().is_empty() && matches!(self.nav, Nav::All | Nav::Reading) {
-            indices.iter().copied().enumerate().find(|&(_, i)| {
-                let b = &books[i];
-                b.status == Status::Reading && b.opened.is_some()
-            })
+            let started = indices.iter().copied().enumerate().filter(|&(_, i)| books[i].status == Status::Reading && books[i].opened.is_some());
+            started.max_by(|a, b| compare(&books[a.1], &books[b.1], SortBy::Opened, pace))
         } else {
             None
         };
@@ -916,36 +1061,56 @@ impl App {
     }
 
     pub fn take_in(&mut self, paths: &[PathBuf]) {
-        let mut files = Vec::new();
-        for path in paths {
-            if path.is_dir() {
-                files.extend(std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()));
-            } else {
-                files.push(path.clone());
-            }
-        }
-        let known = files.iter().filter(|f| book::format_of(f).is_some()).cloned().collect::<Vec<_>>();
-        if known.is_empty() && !paths.is_empty() {
-            self.notice = Some("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.".into());
-        }
         if self.incoming.is_empty() {
             self.incoming_total = 0;
+            self.added.clear();
+            self.missed.clear();
+        }
+        let library = self.lib.as_ref().and_then(|lib| lib.root.canonicalize().ok());
+        let mut known = Vec::new();
+        for path in paths {
+            let mut missed = Vec::new();
+            let books = if path.is_dir() {
+                books_in(path, library.as_deref(), &mut missed)
+            } else {
+                book::format_of(path).map(|_| path.clone()).into_iter().collect()
+            };
+            if books.is_empty() && missed.is_empty() {
+                self.miss(file_name(path), "Ribbon opens EPUB, MOBI, AZW3 and FB2 files.");
+            }
+            for (folder, why) in missed {
+                self.miss(self.tilde(&folder), &why);
+            }
+            known.extend(books);
         }
         self.incoming_total += known.len();
-        self.incoming.extend(known);
+        let shelf = match &self.nav {
+            Nav::Shelf(shelf) => shelf.as_str(),
+            _ => "",
+        };
+        self.incoming.extend(known.into_iter().map(|path| (path, shelf.to_string())));
+    }
+
+    /// Puts all that Ribbon did not add in one message, so that a new failure does not hide the one before it.
+    fn miss(&mut self, name: String, why: &str) {
+        self.missed.push((name, why.trim_end_matches('.').to_string()));
+        let reasons = self.missed.chunk_by(|a, b| a.1 == b.1).map(|same| {
+            let names: Vec<&str> = same.iter().map(|(name, _)| name.as_str()).collect();
+            format!("{}: {}.", names.join(", "), same[0].1)
+        });
+        let list = reasons.collect::<Vec<_>>().join(" ");
+        self.notice = Some(if self.missed.len() == 1 { list } else { format!("Ribbon could not add {} files. {list}", self.missed.len()) });
     }
 
     pub fn take_in_next(&mut self) -> bool {
-        let Some(path) = self.incoming.pop_front() else { return false };
-        let shelf = match &self.nav {
-            Nav::Shelf(shelf) => shelf.clone(),
-            _ => String::new(),
-        };
-        if let Some(lib) = &self.lib
-            && let Err(e) = lib.add(&path, &shelf, self.time())
-        {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.notice = Some(format!("{name}: {e}"));
+        let Some(lib) = &self.lib else { return false };
+        let Some((path, shelf)) = self.incoming.pop_front() else { return false };
+        match lib.add(&path, &shelf, self.time()) {
+            Ok(id) => {
+                self.added.push(id);
+                self.strays.remove(&path);
+            }
+            Err(e) => self.miss(file_name(&path), &e),
         }
         if self.incoming.is_empty() {
             self.refresh();
@@ -1026,14 +1191,92 @@ impl App {
     }
 }
 
-fn spawn_cover_workers(db_path: PathBuf) -> Sender<(BookId, Pixels)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(BookId, Pixels)>();
+/// Brings the database of a library level with its folder, and takes in the records of a backup that wait there. Returns what the user must know.
+fn read_folder(lib: &Library, now: i64) -> Option<String> {
+    let read = || {
+        let waits = backup::awaits_records(lib)?;
+        lib.sync(now)?;
+        if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(Vec::new()) }
+    };
+    match read() {
+        Ok(missing) if missing.is_empty() => None,
+        Ok(missing) => {
+            let books = crate::views::plural(missing.len(), "book", "books");
+            Some(format!("The backup has no file for {books}. Put the files in the library folder and open Ribbon again: {}", missing.join(", ")))
+        }
+        Err(e) => Some(e),
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The books in a folder and in the folders inside it. The folders that Ribbon passes over go in `missed`, each with the reason.
+fn books_in(folder: &Path, library: Option<&Path>, missed: &mut Vec<(PathBuf, String)>) -> Vec<PathBuf> {
+    let mut books = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let real = folder.canonicalize().unwrap_or_default();
+        if library.is_some_and(|library| real == library || real.parent() == Some(library)) {
+            missed.push((folder, "This is a folder of your library, so its books are in Ribbon already.".into()));
+            continue;
+        }
+        if folder.join("META-INF/container.xml").exists() {
+            missed.push((folder, "This EPUB is a folder and not a file, so Ribbon cannot open it.".into()));
+            continue;
+        }
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) => {
+                missed.push((folder, format!("Could not read the folder: {e}. Let Ribbon open it, or drop the books themselves.")));
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if !name.starts_with('.') {
+                    folders.push(path);
+                }
+            } else if book::format_of(&path).is_some() && !book::is_mac_shadow(&name) {
+                books.push(path);
+            }
+        }
+    }
+    books
+}
+
+fn sizes(files: Vec<PathBuf>) -> FastMap<PathBuf, u64> {
+    let sized = |file: PathBuf| {
+        let size = std::fs::metadata(&file).map_or(0, |about| about.len());
+        (file, size)
+    };
+    files.into_iter().map(sized).collect()
+}
+
+/// A list that cannot be read keeps its rows, so that a fault of the database does not look like an empty library.
+fn reload<T>(list: &mut Vec<T>, read: rusqlite::Result<Vec<T>>, name: &str, notice: &mut Option<String>) -> bool {
+    match read {
+        Ok(rows) => {
+            *list = rows;
+            true
+        }
+        Err(e) => {
+            *notice = Some(format!("Ribbon could not read the {name} of the library: {e}. Quit Ribbon and open it again."));
+            false
+        }
+    }
+}
+
+fn spawn_cover_workers(db_path: PathBuf, failures: Arc<AtomicBool>, waker: Waker) -> Sender<(BookId, Cover)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(BookId, Cover)>();
     let rx = Arc::new(Mutex::new(rx));
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
     for _ in 0..workers {
-        let (rx, db_path) = (rx.clone(), db_path.clone());
+        let (rx, db_path, failures, waker) = (rx.clone(), db_path.clone(), failures.clone(), waker.clone());
         std::thread::spawn(move || {
-            let Ok(conn) = Db::open_read_only(&db_path) else { return };
+            let conn = Db::open_read_only(&db_path).ok();
             loop {
                 let job = {
                     let Ok(guard) = rx.lock() else { return };
@@ -1041,14 +1284,17 @@ fn spawn_cover_workers(db_path: PathBuf) -> Sender<(BookId, Pixels)> {
                 };
                 let Some((id, target)) = job else { return };
                 let bytes: Option<Vec<u8>> = conn
-                    .prepare_cached("SELECT cover FROM books WHERE id = ?1")
-                    .ok()
-                    .and_then(|mut s| s.query_row([id], |r| r.get(0)).ok())
+                    .as_ref()
+                    .and_then(|conn| conn.prepare_cached("SELECT cover FROM books WHERE id = ?1").ok()?.query_row([id], |r| r.get(0)).ok())
                     .flatten();
-                let Some(bytes) = bytes else { continue };
-                let Ok(img) = image::load_from_memory(&bytes) else { continue };
+                let Some(img) = bytes.and_then(|bytes| image::load_from_memory(&bytes).ok()) else {
+                    target.failed.store(true, Ordering::Relaxed);
+                    failures.store(true, Ordering::Release);
+                    waker();
+                    continue;
+                };
                 let rgba = img.to_rgba8();
-                target.set(rgba.width(), rgba.height(), rgba.into_raw());
+                target.pixels.set(rgba.width(), rgba.height(), rgba.into_raw());
             }
         });
     }
@@ -1109,7 +1355,17 @@ fn cmp_tags(a: &[String], b: &[String]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-fn compare(a: &BookRow, b: &BookRow, by: SortBy) -> std::cmp::Ordering {
+/// Empty cells come first, then the numbers, then the other text. Without groups, 9 < 10 < 1a < 9 is a circle.
+fn cmp_cells(a: &str, b: &str) -> std::cmp::Ordering {
+    let place = |cell: &str| match cell.trim().parse::<f64>() {
+        Ok(number) if number.is_finite() => (1, number),
+        _ => (if cell.trim().is_empty() { 0 } else { 2 }, 0.0),
+    };
+    let (x, y) = (place(a), place(b));
+    x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then_with(|| cmp_ignore_case(a, b))
+}
+
+fn compare(a: &BookRow, b: &BookRow, by: SortBy, pace: &Pace) -> std::cmp::Ordering {
     match by {
         SortBy::Opened => a.opened.cmp(&b.opened).then(a.added.cmp(&b.added)).then(b.id.cmp(&a.id)),
         SortBy::Added => a.added.cmp(&b.added).then(b.id.cmp(&a.id)),
@@ -1119,8 +1375,8 @@ fn compare(a: &BookRow, b: &BookRow, by: SortBy) -> std::cmp::Ordering {
         SortBy::Tags => cmp_tags(&a.tags, &b.tags),
         SortBy::Rating => a.rating.cmp(&b.rating),
         SortBy::Format => a.format.cmp(&b.format),
-        SortBy::Words => a.words.cmp(&b.words),
-        SortBy::Column(id) => cmp_ignore_case(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
+        SortBy::Time => pace.seconds(a).cmp(&pace.seconds(b)),
+        SortBy::Column(id) => cmp_cells(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
     }
 }
 
@@ -1143,5 +1399,451 @@ mod tests {
                 assert_eq!(cmp_ignore_case(a, b), a.to_lowercase().cmp(&b.to_lowercase()), "{a:?} vs {b:?}");
             }
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ribbon-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn app(home: &Path) -> App {
+        App { demo: true, ..App::blank(home.to_path_buf()) }
+    }
+
+    #[test]
+    fn a_library_that_is_gone_or_a_config_that_does_not_parse_gives_a_notice() {
+        let home = scratch("launch");
+        let (config, root) = (home.join("config.json"), home.join("Disk/Ribbon"));
+        let launch = || {
+            let mut app = app(&home);
+            app.open_saved(&config);
+            app
+        };
+        let first = launch();
+        assert_eq!((first.notice, first.location), (None, home.join("Books/Ribbon")));
+
+        std::fs::write(&config, serde_json::json!({ "library": root }).to_string()).unwrap();
+        let mut gone = launch();
+        assert!(gone.notice.as_ref().is_some_and(|n| n.contains("~/Disk/Ribbon")) && !root.exists());
+        assert_eq!(gone.location, root);
+        gone.create_library();
+        assert_eq!((gone.notice, gone.screen == Screen::Library), (None, true));
+        assert!(launch().lib.is_some());
+
+        std::fs::write(&config, "{\"libr").unwrap();
+        let mut cut = launch();
+        assert!(cut.notice.is_some() && cut.lib.is_none());
+        cut.choose_location(root.clone());
+        assert_eq!(cut.location, root);
+        cut.choose_location(home.clone());
+        assert_eq!(cut.location, home.join("Ribbon"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn nothing_opens_a_library_while_a_restore_runs() {
+        let home = scratch("restoring");
+        let mut app = app(&home);
+        let (send, done) = std::sync::mpsc::channel();
+        app.restoring = Some(done);
+        app.notice = Some("Fetching".into());
+        app.create_library();
+        app.restore("ada/ribbon-library".into(), false);
+        assert!(app.lib.is_none() && !app.location.exists() && !app.finish_restore());
+        assert_eq!(app.notice.as_deref(), Some("Fetching"));
+        send.send(Ok((app.location.clone(), None))).unwrap();
+        assert!(app.finish_restore() && app.lib.is_some() && app.notice.is_none());
+
+        let (send, done) = std::sync::mpsc::channel();
+        app.restoring = Some(done);
+        drop(send);
+        assert!(app.finish_restore() && !app.is_restoring() && app.notice.is_some());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_keeps_its_rows_and_gives_a_notice() {
+        let home = scratch("unread");
+        let mut app = app(&home);
+        app.create_library();
+        let db = rusqlite::Connection::open(app.location.join(crate::library::DB_NAME)).unwrap();
+        db.execute_batch("INSERT INTO books (id, path, title, format, added) VALUES (1, 'a.fb2', 'A', 'fb2', 1), (2, 'b.fb2', 'B', 'fb2', 1)").unwrap();
+        app.refresh();
+        assert_eq!((app.data.books.len(), &app.notice), (2, &None));
+
+        db.execute_batch("INSERT INTO books (id, path, title, format, added) VALUES (3, 'c.fb2', 'C', 'fb2', 1); INSERT INTO highlights (book, chapter, start_block, start_offset, end_block, end_offset, text, created) VALUES (1, 0, 'II', 0, 0, 0, 'x', 1)").unwrap();
+        app.refresh();
+        assert_eq!(app.data.books.len(), 3, "a bad highlight does not hide the books");
+        assert!(app.notice.take().is_some_and(|n| n.contains("highlights")));
+
+        db.execute_batch("UPDATE books SET series_index = 'II' WHERE id = 1; DELETE FROM highlights").unwrap();
+        app.refresh();
+        assert_eq!((app.data.books.len(), app.data.unread), (3, true));
+        assert!(app.notice.take().is_some_and(|n| n.contains("books")));
+
+        let root = app.location.clone();
+        app.open_library(&root);
+        assert_eq!((app.data.books.len(), app.data.unread, app.notice.is_some()), (0, true, true));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_read_gives_way_to_the_title() {
+        let home = scratch("cover");
+        let mut app = App { waker: Some(Arc::new(|| {})), ..app(&home) };
+        app.create_library();
+        let db = &app.lib.as_ref().unwrap().db;
+        let id = db.add_book("a.fb2", "fb2", &book::Meta::default(), (1, 1), Some(b"not a picture"), 1).unwrap();
+        app.refresh();
+        let book = app.book(id).unwrap().clone();
+        assert!(app.cover(&book).is_some());
+        let rev = app.data_rev;
+        while !app.cover_news() {
+            std::thread::yield_now();
+        }
+        assert!(app.cover(&book).is_none() && app.data_rev > rev);
+        app.drop_cover(id);
+        assert!(app.cover(&book).is_some(), "a new cover gets a new try");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn add(app: &App, path: &str, meta: book::Meta, added: i64) -> BookId {
+        app.lib.as_ref().unwrap().db.add_book(path, "fb2", &meta, (1, 1), None, added).unwrap()
+    }
+
+    #[test]
+    fn the_book_read_last_stands_first_in_each_sort() {
+        let home = scratch("hero");
+        let mut app = app(&home);
+        app.create_library();
+        for (title, added, opened) in [("Zorba", 1, 50), ("Adam Bede", 2, 40), ("Beowulf", 3, 0)] {
+            let id = add(&app, title, book::Meta { title: title.into(), ..book::Meta::default() }, added);
+            if opened > 0 {
+                app.lib.as_ref().unwrap().db.save_place(id, Default::default(), 0.5, &Default::default(), opened).unwrap();
+            }
+        }
+        app.refresh();
+        for (by, down) in [(SortBy::Opened, true), (SortBy::Added, true), (SortBy::Title, false), (SortBy::Author, false)] {
+            app.grid_sort = Sort { by, down };
+            let (shown, _, hero) = app.shown_with_hero();
+            let (at, i) = hero.unwrap();
+            assert_eq!((app.data.books[i].title.as_str(), shown[at]), ("Zorba", i));
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_typed_apostrophe_finds_the_curly_one_in_highlights_and_notes() {
+        let mut app = App::blank(PathBuf::new());
+        let mark = |text: &str, note: &str| Highlight { book: 1, text: text.into(), note: note.into(), ..Highlight::default() };
+        app.data.highlights = vec![mark("The Bird’s eye", ""), mark("x", "bird's"), mark("birds", "")];
+        for typed in ["bird's", "BIRD’S "] {
+            app.highlight_search = TextEdit::new(typed);
+            assert_eq!(app.highlights_view().total_highlights, 2, "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_sorted_column_agrees_with_what_it_shows() {
+        let home = scratch("columns");
+        let mut app = app(&home);
+        app.create_library();
+        let column = app.lib.as_ref().unwrap().db.add_column("Pages").unwrap();
+        for (title, words, pages) in [("fast", 90_000, "1000"), ("none", 85_000, "9"), ("slow", 80_000, "about 5"), ("blank", 1, ""), ("long", 95_000, "10"), ("mixed", 2, "1a")] {
+            let id = add(&app, title, book::Meta { title: title.into(), ..book::Meta::default() }, 1);
+            let db = &app.lib.as_ref().unwrap().db;
+            db.set_words(id, words).unwrap();
+            db.set_cell(id, column, pages).unwrap();
+            let seconds = match title { "fast" => 3600, "slow" => 7200, _ => continue };
+            db.add_reading(Read { book: id, day: 1, seconds, words: if title == "fast" { 18_000 } else { 24_000 } }).unwrap();
+        }
+        app.refresh();
+        app.table = true;
+        let mut order = |by| {
+            app.table_sort = Some(Sort { by, down: false });
+            app.shown_indices().0.iter().map(|&i| app.data.books[i].title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(SortBy::Time), ["blank", "mixed", "fast", "none", "slow", "long"]);
+        assert_eq!(order(SortBy::Column(column)), ["blank", "none", "long", "fast", "mixed", "slow"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_folder_gives_the_books_of_each_folder_inside_it() {
+        let home = scratch("deep");
+        let mut app = app(&home);
+        app.create_library();
+        for folder in ["Eliot/Early", ".git", "Emma.epub", "Books/Ribbon/Sea"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        for file in ["top.epub", "Eliot/Middlemarch.EPUB", "Eliot/._Middlemarch.epub", "Eliot/Early/Romola.fb2", "Eliot/cover.jpg", ".git/a.epub", "Emma.epub/Emma.epub", "Books/.hack.fb2", "Books/Ribbon/a.fb2", "Books/Ribbon/Sea/b.fb2"] {
+            std::fs::write(home.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&home, home.join("Eliot/loop")).unwrap();
+        app.take_in(std::slice::from_ref(&home));
+        let mut found: Vec<_> = app.incoming.iter().map(|(book, _)| book.strip_prefix(&home).unwrap().display().to_string()).collect();
+        found.sort();
+        assert_eq!(found, ["Books/.hack.fb2", "Eliot/Early/Romola.fb2", "Eliot/Middlemarch.EPUB", "Emma.epub/Emma.epub", "top.epub"]);
+        assert!(app.notice.take().is_some_and(|n| n.starts_with("~/Books/Ribbon: ")), "the books of the library get no copy");
+        app.incoming.clear();
+        std::fs::create_dir_all(home.join("Emma.epub/META-INF")).unwrap();
+        std::fs::write(home.join("Emma.epub/META-INF/container.xml"), "").unwrap();
+        app.take_in(&[home.join("Emma.epub"), home.join("Books/Ribbon/Sea")]);
+        assert!(app.incoming.is_empty() && app.notice.is_some_and(|n| n.contains("~/Emma.epub: ") && n.contains("~/Books/Ribbon/Sea: ")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_book_dropped_on_the_first_screen_waits_for_the_library() {
+        let home = scratch("early");
+        let mut app = app(&home);
+        std::fs::write(home.join("a.fb2"), BOOK).unwrap();
+        app.take_in(&[home.join("a.fb2")]);
+        assert!(!app.take_in_next());
+        app.create_library();
+        assert!(app.take_in_next());
+        assert_eq!((app.data.books.len(), app.incoming.len()), (1, 0));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_book_goes_to_the_shelf_that_was_open_when_it_came() {
+        let home = scratch("batch");
+        let mut app = app(&home);
+        app.create_library();
+        for (i, nav) in [Nav::Shelf("Sea".into()), Nav::All, Nav::Shelf("Moor".into())].into_iter().enumerate() {
+            app.go(nav);
+            let sources = ["a", "b"].map(|name| home.join(format!("{name}{i}.fb2")));
+            for source in &sources {
+                std::fs::write(source, BOOK.replace("Nellie", &source.display().to_string())).unwrap();
+            }
+            app.take_in(&sources);
+        }
+        while app.take_in_next() {}
+        let shelves: Vec<_> = app.data.books.iter().map(|b| b.shelf()).collect();
+        assert_eq!(shelves, ["Sea", "Sea", "", "", "Moor", "Moor"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn one_message_names_each_file_that_ribbon_did_not_add() {
+        let home = scratch("missed");
+        let mut app = app(&home);
+        app.create_library();
+        let file = |name: &str, text: &str| {
+            std::fs::write(home.join(name), text).unwrap();
+            home.join(name)
+        };
+        let good = file("good.fb2", BOOK);
+        let batch = [file("bad1.epub", "x"), good, file("notes.pdf", ""), file("bad2.epub", "x")];
+        app.take_in(&batch);
+        assert_eq!(app.incoming.len(), 3);
+        while app.take_in_next() {}
+        assert_eq!(app.added, [app.data.books[0].id]);
+        let notice = app.notice.take().unwrap();
+        assert!(notice.contains(" 3 files") && ["notes.pdf: ", "bad1.epub, bad2.epub: "].iter().all(|names| notice.contains(names)), "{notice}");
+        let other = file("other.fb2", &BOOK.replace("Nellie", "Roi des Belges"));
+        app.take_in(&[other, home.join("bad1.epub")]);
+        app.take_in_next();
+        let id = app.data.books[0].id;
+        crate::actions::open(&mut app, id);
+        assert_eq!(app.added.len(), 1, "a book that opens during the copy keeps the count");
+        while app.take_in_next() {}
+        crate::actions::open(&mut app, id);
+        assert!(app.added.is_empty());
+        assert!(app.notice.is_some_and(|n| n.starts_with("bad1.epub: ")), "a new batch starts a new list");
+        assert_eq!(app.data.books.len(), 2);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_page_or_a_filter_goes_with_its_shelf_or_series() {
+        let home = scratch("gone");
+        let mut app = app(&home);
+        app.create_library();
+        let folder = |name: &str| app.location.join(name);
+        let (sea, moor) = (folder("Sea"), folder("Moor"));
+        let whales = |series: &str| book::Meta { title: "A".into(), series: series.into(), ..book::Meta::default() };
+        let id = add(&app, "a.fb2", whales("Whalse"), 1);
+        for (shelf, last) in [("Sea", false), ("Moor", true)] {
+            std::fs::create_dir_all(&sea).unwrap();
+            std::fs::create_dir_all(&moor).unwrap();
+            app.refresh();
+            app.go(Nav::Shelf(shelf.into()));
+            app.narrow(Some(shelf.into()));
+            app.refresh();
+            assert!(app.nav == Nav::Shelf(shelf.into()) && app.shelf.as_deref() == Some(shelf));
+            std::fs::remove_dir(app.location.join(shelf)).unwrap();
+            app.refresh();
+            assert!(app.nav == Nav::All && app.shelf.is_none());
+            app.go(Nav::Shelf(String::new()));
+            app.narrow(Some(String::new()));
+            if last {
+                std::fs::remove_dir(&sea).unwrap();
+            }
+            app.refresh();
+            assert_eq!((app.nav == Nav::All, app.shelf.is_none()), (last, last), "the row of the loose books goes with the last shelf");
+        }
+
+        app.go(Nav::Series("Whalse".into()));
+        app.refresh();
+        assert!(app.nav == Nav::Series("Whalse".into()));
+        app.lib.as_ref().unwrap().db.set_meta(id, &whales("Whales")).unwrap();
+        app.refresh();
+        assert!(app.nav == Nav::All);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_library_folder_that_moved_does_not_come_back_empty() {
+        let home = scratch("moved");
+        let (root, new) = (home.join("Ribbon"), home.join("Books"));
+        let mut app = App::blank(home.clone());
+        app.open_library(&root);
+        std::fs::rename(&root, &new).unwrap();
+        app.keep_backup(None);
+        let why = loop {
+            match app.backup() {
+                Backup::Failed(why) => break why,
+                _ => std::thread::yield_now(),
+            }
+        };
+        assert!(!root.exists(), "{why}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
+
+    #[test]
+    fn a_change_in_the_folder_shows_while_ribbon_runs() {
+        let home = scratch("follow");
+        let mut app = app(&home);
+        app.create_library();
+        let root = app.location.clone();
+        let look = |app: &mut App| {
+            app.look_again();
+            let new = app.incoming.len();
+            while app.take_in_next() {}
+            (new, app.notice.take().is_some())
+        };
+        let paths = |app: &App| app.data.books.iter().map(|b| b.path.clone()).collect::<Vec<_>>();
+        assert_eq!(look(&mut app), (0, false));
+        std::fs::write(root.join("a.fb2"), BOOK).unwrap();
+        std::fs::write(root.join("bad.epub"), "half").unwrap();
+        std::fs::write(root.join("._a.fb2"), "not a book").unwrap();
+        assert_eq!(look(&mut app), (2, true));
+        assert_eq!((paths(&app), look(&mut app)), (vec!["a.fb2".to_string()], (0, false)), "a file that Ribbon cannot read gives one message");
+        std::fs::write(root.join("bad.epub"), "more than half").unwrap();
+        assert_eq!(look(&mut app), (1, true));
+        assert_eq!(std::fs::read_dir(&root).unwrap().flatten().filter(|e| book::format_of(&e.path()).is_some()).count(), 3, "no file gets a copy");
+
+        let id = app.data.books[0].id;
+        std::fs::create_dir(root.join("Russians")).unwrap();
+        std::fs::write(root.join("bad.epub"), "much more than half").unwrap();
+        app.look_again();
+        std::fs::rename(root.join("a.fb2"), root.join("Russians/a.fb2")).unwrap();
+        crate::actions::open(&mut app, id);
+        assert!(app.reader.take().is_some() && app.notice.is_none() && app.incoming.len() == 1, "a book that moved opens while others wait");
+        assert_eq!(look(&mut app), (1, true));
+        assert_eq!((paths(&app), app.data.shelves.as_slice()), (vec!["Russians/a.fb2".to_string()], ["Russians".to_string()].as_slice()));
+
+        let source = home.join("b.fb2");
+        std::fs::write(&source, BOOK).unwrap();
+        std::fs::rename(&root, home.join("Elsewhere")).unwrap();
+        assert_eq!(look(&mut app), (0, true));
+        app.take_in(&[source]);
+        assert!(app.take_in_next() && app.notice.take().is_some());
+        app.sheet = Some(Sheet::Remove(vec![id]));
+        crate::actions::remove(&mut app);
+        assert!(app.notice.is_some() && app.data.books.len() == 1 && !root.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_folder_of_books_is_read_before_its_library_opens() {
+        let home = scratch("prepare");
+        let mut app = app(&home);
+        let open = |app: &mut App| {
+            app.create_library();
+            assert!(app.lib.is_none() && app.is_restoring() && app.notice.is_some());
+            while !app.finish_restore() {
+                std::thread::yield_now();
+            }
+        };
+        std::fs::create_dir_all(app.location.join(crate::library::DB_NAME).join("no database")).unwrap();
+        app.create_library();
+        assert!(app.lib.is_none() && app.notice.take().is_some());
+        std::fs::remove_dir_all(app.location.join(crate::library::DB_NAME)).unwrap();
+        std::fs::write(app.location.join("a.fb2"), BOOK).unwrap();
+        std::fs::write(app.location.join(backup::RECORDS), "<<<<<<< HEAD").unwrap();
+        open(&mut app);
+        assert_eq!((app.data.books.len(), app.screen == Screen::Library), (1, true));
+        assert!(app.notice.is_some_and(|n| n.contains(backup::RECORDS)));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_added_search_loses_a_book_when_its_time_ends() {
+        const HOUR: i64 = 3600;
+        let home = scratch("aged");
+        let mut app = App { now: 1_000_000, ..app(&home) };
+        app.create_library();
+        add(&app, "a.fb2", book::Meta::default(), app.now);
+        let db = &app.lib.as_ref().unwrap().db;
+        db.save_search("New", "added:today").unwrap();
+        let search = Nav::Search(db.searches().unwrap()[0].id);
+        app.refresh();
+        let counts = |app: &App| (app.nav_count(&search), app.shown_indices().0.len());
+        for (nav, query) in [(search.clone(), ""), (Nav::All, "-added:2d or added:today")] {
+            app.now = 1_000_000;
+            app.refresh();
+            app.go(nav);
+            app.search = TextEdit::new(query);
+            assert_eq!(counts(&app), (1, 1));
+            app.now += 24 * HOUR;
+            assert!(!app.keep_time(&mut Tx::default()));
+            app.now += 1;
+            assert!(app.keep_time(&mut Tx::default()));
+            assert_eq!(counts(&app), (0, 0));
+            assert!(!app.keep_time(&mut Tx::default()));
+        }
+        app.now = 1_000_000 + 48 * HOUR + 1;
+        assert!(app.keep_time(&mut Tx::default()));
+        assert_eq!(counts(&app), (0, 1));
+
+        app.now = 1_000_000;
+        app.refresh();
+        app.keep_time(&mut Tx::default());
+        app.now += 60;
+        app.keep_time(&mut Tx::default());
+        assert_eq!(app.wake, 1_000_000 + HOUR, "a timer that still runs does not get a second one");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_a_wrong_file_type() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch("folder");
+        let (shut, open) = (home.join("shut"), home.join("open"));
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::create_dir(&open).unwrap();
+        std::fs::write(open.join("a.fb2"), "").unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut app = app(&home);
+        app.take_in(&[shut.clone(), open]);
+        assert!(app.notice.take().is_some_and(|n| n.contains("~/shut")));
+        assert_eq!(app.incoming.len(), 1);
+        app.incoming.clear();
+        app.take_in(std::slice::from_ref(&home));
+        assert!(app.notice.take().is_some_and(|n| n.contains("~/shut")));
+        assert_eq!(app.incoming.len(), 1, "a folder that Ribbon cannot read does not hide the books beside it");
+        app.take_in(&[home.join("notes.txt")]);
+        assert!(app.notice.is_some_and(|n| n.contains("EPUB")));
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

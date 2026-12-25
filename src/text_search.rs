@@ -8,13 +8,14 @@ use crate::reader::{self, Panel, Sought};
 use crate::state::{App, Nav};
 use rune::{TextEdit, Tx, Waker};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Found {
     Places(Vec<BookHits>),
     Quotes(Passage, Vec<BookCites>),
+    Failed(String),
 }
 
 impl Found {
@@ -22,6 +23,7 @@ impl Found {
         match self {
             Found::Places(books) => books.iter().map(|b| b.book).collect(),
             Found::Quotes(_, books) => books.iter().map(|b| b.book).collect(),
+            Found::Failed(_) => Vec::new(),
         }
     }
 }
@@ -36,10 +38,13 @@ pub struct TextSearch {
     pub words: TextEdit,
     pub shelf: Option<String>,
     pub found: Option<Found>,
+    /// The words that `found` answers.
+    pub answered: String,
     /// Books that show each place in the order of the book, not only the best three.
     pub all: FastMap<BookId, Vec<Hit>>,
     pub open: BTreeSet<BookId>,
     pub progress: Arc<Mutex<Progress>>,
+    pub file: PathBuf,
     seen: Progress,
     index: Option<TextIndex>,
     asked: String,
@@ -53,13 +58,22 @@ impl TextSearch {
         let (send, asked) = channel::<(u64, String)>();
         let (tell, answers) = channel();
         let worker_file = file.to_path_buf();
+        // A new index file is made here first, because two threads that make it at the same time can lock each other out.
+        let index = TextIndex::open(file).ok();
         std::thread::spawn(move || {
-            let Ok(index) = TextIndex::open(&worker_file) else { return };
+            let mut index = TextIndex::open(&worker_file);
             while let Ok(mut ask) = asked.recv() {
                 while let Ok(newer) = asked.try_recv() {
                     ask = newer;
                 }
-                if tell.send((ask.0, find(&index, &ask.1))).is_err() {
+                if index.is_err() {
+                    index = TextIndex::open(&worker_file);
+                }
+                let found = match &index {
+                    Ok(index) => find(index, &ask.1).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if tell.send((ask.0, found.unwrap_or_else(|e| Some(Found::Failed(e))))).is_err() {
                     return;
                 }
                 if let Some(wake) = &waker {
@@ -71,11 +85,13 @@ impl TextSearch {
             words: TextEdit::new(""),
             shelf: None,
             found: None,
+            answered: String::new(),
             all: FastMap::default(),
             open: BTreeSet::new(),
             progress,
+            file: file.to_path_buf(),
             seen: Progress::default(),
-            index: TextIndex::open(file).ok(),
+            index,
             asked: String::new(),
             asks: 0,
             send,
@@ -85,6 +101,10 @@ impl TextSearch {
 
     pub fn reading(&self) -> Progress {
         self.progress.lock().map_or(Progress::default(), |progress| *progress)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.index.is_none()
     }
 
     pub fn quoted(&self, passage: &Passage) -> Vec<(u16, usize)> {
@@ -101,22 +121,22 @@ impl TextSearch {
     }
 }
 
-fn find(index: &TextIndex, words: &str) -> Option<Found> {
+fn find(index: &TextIndex, words: &str) -> rusqlite::Result<Option<Found>> {
     if words.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     if let Some(passage) = reference::whole(words) {
         let mut books: Vec<BookCites> = Vec::new();
-        for cite in index.citing(&passage).ok()? {
+        for cite in index.citing(&passage)? {
             match books.last_mut() {
                 Some(last) if last.book == cite.hit.book => last.cites.push(cite),
                 _ => books.push(BookCites { book: cite.hit.book, cites: vec![cite] }),
             }
         }
         books.sort_by_key(|b| std::cmp::Reverse(b.cites.len()));
-        return Some(Found::Quotes(passage, books));
+        return Ok(Some(Found::Quotes(passage, books)));
     }
-    index.search(words, 3).ok().map(Found::Places)
+    index.search(words, 3).map(|books| Some(Found::Places(books)))
 }
 
 /// Starts a search when the words change, and takes in the answers of the thread.
@@ -147,6 +167,7 @@ pub fn poll(s: &mut App) -> bool {
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
             t.found = found;
+            t.answered = t.asked.clone();
             answered = true;
         }
     }
@@ -308,5 +329,28 @@ mod tests {
         end_of_run(&mut app);
         assert!(list(&app).is_none() && app.text.as_ref().unwrap().open.is_empty());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_index_that_does_not_open_answers_with_the_error() {
+        let folder = std::env::temp_dir().join(format!("ribbon-text-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("search.db");
+        std::fs::write(&file, "not a database, but long enough to look at".repeat(20)).unwrap();
+        let mut t = TextSearch::start(&file, Arc::default(), None);
+        assert!(t.is_closed());
+        let mut answer = |words: &str| {
+            t.asked = words.into();
+            t.ask();
+            t.answers.recv().unwrap().1
+        };
+        assert!(matches!(answer("sea"), Some(Found::Failed(_))));
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(answer("sea"), Some(Found::Places(books)) if books.is_empty()), "a new file works without a new start");
+        TextIndex::open(&file).unwrap();
+        rusqlite::Connection::open(&file).unwrap().execute_batch("DROP TABLE blocks").unwrap();
+        assert!(matches!(answer("sea"), Some(Found::Failed(_))));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

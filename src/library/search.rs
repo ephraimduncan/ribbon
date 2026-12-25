@@ -101,6 +101,12 @@ impl Query {
     pub fn matches(&self, book: &BookRow, cx: &Context) -> bool {
         self.any.is_empty() || self.any.iter().any(|terms| terms.iter().all(|t| t.matches(book, cx) != t.negate))
     }
+
+    /// The first moment after `since` at which one of the books gets too old for an `added:` term.
+    pub fn changes_at(&self, books: &[BookRow], since: i64) -> Option<i64> {
+        let spans = self.any.iter().flatten().filter_map(|t| if let Field::Added(span) = t.field { span } else { None });
+        spans.flat_map(|span| books.iter().map(move |b| b.added.saturating_add(span).saturating_add(1))).filter(|&at| at > since).min()
+    }
 }
 
 impl Term {
