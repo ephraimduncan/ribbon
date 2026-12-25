@@ -172,11 +172,12 @@ pub fn name_search(s: &mut App) {
 }
 
 pub fn confirm_name(s: &mut App) {
-    let Some(Sheet::Name(naming, edit)) = s.sheet.take() else { return };
+    let Some(Sheet::Name(_, edit)) = &s.sheet else { return };
     let name = edit.text.trim().to_string();
     if name.is_empty() {
         return;
     }
+    let Some(Sheet::Name(naming, _)) = s.sheet.take() else { return };
     match naming {
         Naming::Backup => return s.keep_backup(Some(name)),
         Naming::Restore { books_only } => return s.restore(name, books_only),
@@ -338,6 +339,18 @@ mod tests {
         }
         app.refresh();
         app
+    }
+
+    #[test]
+    fn a_sheet_without_a_name_stays_open() {
+        let mut app = app("name");
+        for (typed, open) in [("  ", true), ("Poems", false)] {
+            app.sheet = Some(Sheet::Name(Naming::Shelf(Vec::new()), TextEdit::new(typed)));
+            confirm_name(&mut app);
+            assert_eq!(app.sheet.is_some(), open);
+        }
+        assert_eq!(app.data.shelves, ["Poems"]);
+        let _ = std::fs::remove_dir_all(&app.home);
     }
 
     #[test]
