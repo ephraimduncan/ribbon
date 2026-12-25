@@ -78,15 +78,19 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         }
     }
     if let Some((path, source)) = package.toc_path.as_ref().and_then(|path| Some((path, text(&mut zip, path)?))) {
+        // A name that leads nowhere takes the place of the first entry below it.
+        let mut parts: Vec<(String, usize)> = Vec::new();
         for (title, href, depth) in toc_links(&source, path) {
-            if let Some((chapter, block)) = find(path, &href) {
-                book.toc.push(TocEntry { title, chapter, block, depth });
+            parts.retain(|(_, part)| *part < depth);
+            let Some((chapter, block)) = href.and_then(|href| find(path, &href)) else {
+                parts.push((title, depth));
+                continue;
+            };
+            if let Some(chapter) = book.chapters.get_mut(chapter).filter(|c| c.title.is_empty() && block == 0) {
+                chapter.title = title.clone();
             }
-        }
-    }
-    for entry in &book.toc {
-        if let Some(chapter) = book.chapters.get_mut(entry.chapter).filter(|c| c.title.is_empty() && entry.block == 0) {
-            chapter.title = entry.title.clone();
+            parts.push((title, depth));
+            book.toc.extend(parts.drain(..).map(|(title, depth)| TocEntry { title, chapter, block, depth }));
         }
     }
     let opening = book.chapters.iter().take(3).find_map(|c| match c.blocks.as_slice() {
@@ -339,33 +343,43 @@ fn is_page(kind: &str) -> bool {
     kind.contains("html") || matches!(kind, "" | "text/x-oeb1-document" | "application/x-dtbook+xml" | "application/xml" | "text/xml")
 }
 
-fn toc_links(source: &str, path: &str) -> Vec<(String, String, usize)> {
-    let mut out: Vec<(String, String, usize)> = Vec::new();
+/// The title, the address and the depth of each entry. The name of a part can have no address.
+fn toc_links(source: &str, path: &str) -> Vec<(String, Option<String>, usize)> {
+    let mut out: Vec<(String, Option<String>, usize)> = Vec::new();
     let ncx = path.ends_with(".ncx") || source.contains("<navMap") || source.contains(":navMap");
     let (mut depth, mut in_toc, mut label, mut href) = (0usize, ncx, None::<String>, None::<String>);
+    // A name that is still open when a list starts below it has no link of its own.
+    let part = |label: Option<String>, depth: usize| {
+        let title = html::squash(&label?);
+        (depth > 0 && !title.is_empty()).then(|| (title, None, depth - 1))
+    };
     for token in html::tokens(source) {
         match token {
             Token::Tag(tag) => match (local(&tag.name), tag.close) {
-                ("navpoint", false) => (depth, label) = (depth + 1, None),
-                ("navpoint", true) => depth = depth.saturating_sub(1),
+                ("navpoint" | "ol", false) => {
+                    out.extend(part(label.take(), depth));
+                    depth += 1;
+                }
+                ("navpoint" | "ol", true) => (depth, label) = (depth.saturating_sub(1), None),
                 ("navlabel", false) | ("text", false) if ncx => label = Some(label.take().unwrap_or_default()),
                 // The lists of pages and figures have no navPoint around their entries.
                 ("content", false) if ncx && depth > 0 => {
                     if let (Some(title), Some(src)) = (label.take(), tag.attr("src")) {
-                        out.push((html::squash(&title), src, depth - 1));
+                        out.push((html::squash(&title), Some(src), depth - 1));
                     }
                 }
                 ("nav", false) => in_toc = tag.attr("epub:type").is_none_or(|t| t.contains("toc")),
                 ("nav", true) => in_toc = ncx,
-                ("ol", false) if !ncx => depth += 1,
-                ("ol", true) if !ncx => depth = depth.saturating_sub(1),
+                ("li", _) if !ncx => label = (in_toc && !tag.close).then(String::new),
                 ("a", false) if !ncx && in_toc => {
                     href = tag.attr("href");
-                    label = Some(String::new());
+                    if href.is_some() {
+                        label = Some(String::new());
+                    }
                 }
-                ("a", true) if !ncx => {
-                    if let (Some(title), Some(target)) = (label.take(), href.take()) {
-                        out.push((html::squash(&title), target, depth.saturating_sub(1)));
+                ("a", true) if !ncx && href.is_some() => {
+                    if let Some(title) = label.take() {
+                        out.push((html::squash(&title), href.take(), depth.saturating_sub(1)));
                     }
                 }
                 (name, _) if name == "br" || html::is_block(name) => {
@@ -660,6 +674,37 @@ mod tests {
             <pageList><navLabel><text>Pages</text></navLabel><pageTarget><navLabel><text>12</text></navLabel><content src='a.xhtml#p12'/></pageTarget></pageList>
             <navList><navLabel><text>Figures</text></navLabel><navTarget><navLabel><text>Figure 1</text></navLabel><content src='a.xhtml#f1'/></navTarget></navList></ncx>";
         assert_eq!(toc_links(ncx, "toc.ncx").into_iter().map(|(title, ..)| title).collect::<Vec<_>>(), ["Loomings"]);
+    }
+
+    #[test]
+    fn a_part_with_no_page_of_its_own_takes_the_place_of_its_first_chapter() {
+        let item = |name: &str| format!("<item id='{name}' href='{name}.xhtml' media-type='application/xhtml+xml'/>");
+        let read_toc = |file: &str, toc: &str| {
+            let list = if file == "nav.xhtml" { "<item id='t' href='nav.xhtml' properties='nav'/>" } else { "<item id='t' href='toc.ncx'/>" };
+            let opf = format!("<package><manifest>{}{}{}{list}</manifest><spine toc='t'><itemref idref='a'/><itemref idref='b'/><itemref idref='c'/></spine></package>", item("a"), item("b"), item("c"));
+            let page = |name: &str| (format!("OEBPS/{name}.xhtml"), format!("<p>{name}</p>"));
+            let pages = ["a", "b", "c"].map(page);
+            let mut files = vec![("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", opf.as_str())];
+            files.extend(pages.iter().map(|(name, body)| (name.as_str(), body.as_str())));
+            let name = format!("OEBPS/{file}");
+            files.push((&name, toc));
+            let book = read(&epub(&files)).unwrap();
+            assert_eq!(book.chapters[0].title, "A");
+            book.toc.into_iter().map(|entry| (entry.title, entry.chapter, entry.depth)).collect::<Vec<_>>()
+        };
+        let want = |entries: &[(&str, usize, usize)]| entries.iter().map(|(title, chapter, depth)| (title.to_string(), *chapter, *depth)).collect::<Vec<_>>();
+
+        let nav = "<nav epub:type='toc'><h1>Contents</h1><ol>
+            <li><span>Part <i>One</i></span><ol><li><a>Book One</a><ol><li><a href='a.xhtml'>A</a></li></ol></li></ol></li>
+            <li><a href='gone.xhtml'>Part Two</a><ol><li><a href='gone.xhtml'>Gone</a></li><li><span>1.</span> <a href='b.xhtml'>B</a> 12<ol><li><a href='b.xhtml'>B 1</a></li></ol></li></ol></li>
+            <li><span>Empty</span><ol><li><span>Nothing</span></li></ol></li><li><a href='c.xhtml'>C</a></li></ol></nav>
+            <nav epub:type='page-list'><ol><li><span>Pages</span><ol><li><a href='a.xhtml'>1</a></li></ol></li></ol></nav>";
+        assert_eq!(read_toc("nav.xhtml", nav), want(&[("Part One", 0, 0), ("Book One", 0, 1), ("A", 0, 2), ("Part Two", 1, 0), ("B", 1, 1), ("B 1", 1, 2), ("C", 2, 0)]));
+
+        let point = |title: &str, src: &str, inner: &str| format!("<navPoint><navLabel><text>{title}</text></navLabel>{src}{inner}</navPoint>");
+        let [a, b, c] = ["a", "b", "c"].map(|name| point(&name.to_uppercase(), &format!("<content src='{name}.xhtml'/>"), ""));
+        let ncx = format!("<ncx><docTitle><text>T</text></docTitle><navMap>{}{c}</navMap></ncx>", point("Part One", "", &format!("{}{a}{b}", point("Empty", "", ""))));
+        assert_eq!(read_toc("toc.ncx", &ncx), want(&[("Part One", 0, 0), ("A", 0, 1), ("B", 1, 1), ("C", 2, 0)]));
     }
 
     #[test]
