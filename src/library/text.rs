@@ -140,6 +140,8 @@ impl TextIndex {
     /// The books that answer the words, with the most answers first, and the best `per_book` answers in each.
     pub fn search(&self, words: &str, per_book: usize) -> rusqlite::Result<Vec<BookHits>> {
         let Some(asked) = expression(words) else { return Ok(Vec::new()) };
+        // The indexer can remove a book between two reads, so all of them read one state of the index.
+        let _read = self.conn.unchecked_transaction()?;
         let mut best = self.conn.prepare_cached(&format!(
             "SELECT id, count FROM (
                 SELECT id, row_number() OVER books AS n, count(*) OVER books AS count, min(score) OVER books AS top FROM (
@@ -619,6 +621,27 @@ mod tests {
         indexer.keep(vec![book]);
         assert_eq!(end_of_run(), 0);
         assert_eq!(TextIndex::open(&file).unwrap().search("shepherd", 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_search_answers_while_books_go() {
+        let file = scratch("race").join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let blocks: Vec<String> = (0..60).map(|i| format!("Faith number {i}.")).collect();
+        let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        for id in 1..40 {
+            index.add(&listed(id), &book(&[("One", &blocks)])).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let going = scope.spawn(|| {
+                let index = TextIndex::open(&file).unwrap();
+                (1..40).for_each(|id| index.forget(id).unwrap());
+            });
+            while !going.is_finished() {
+                index.search("faith", 3).unwrap();
+            }
+        });
+        assert!(index.search("faith", 3).unwrap().is_empty());
     }
 
     #[test]
