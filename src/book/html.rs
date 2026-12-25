@@ -617,6 +617,7 @@ impl Style {
 
 #[derive(Clone, Default)]
 pub struct Styles {
+    kf8: bool,
     rules: Vec<Rule>,
     by_tag: FastMap<String, (Declared, Vec<usize>)>,
     by_class: FastMap<String, Vec<usize>>,
@@ -675,6 +676,13 @@ impl Styles {
         styles
     }
 
+    /// The style sheets of a Kindle file, which can have rules for `@media amzn-kf8`.
+    pub fn parse_kf8(css: &str) -> Styles {
+        let mut styles = Styles { kf8: true, ..Styles::default() };
+        styles.parse_into(css);
+        styles
+    }
+
     pub fn parse_into(&mut self, css: &str) {
         if css.trim().is_empty() {
             return;
@@ -688,6 +696,12 @@ impl Styles {
         while let Some(open) = rest.find('{') {
             let selectors = unwrapped(rest[..open].rsplit(['}', ';']).next().unwrap_or(""));
             rest = &rest[open + 1..];
+            if selectors.get(..6).is_some_and(|name| name.eq_ignore_ascii_case("@media")) {
+                if !self.on_screen(&selectors[6..]) {
+                    rest = past_block(rest).unwrap_or(rest);
+                }
+                continue;
+            }
             if selectors.starts_with('@') && !selectors.contains("font-face") && !selectors.contains("page") {
                 continue;
             }
@@ -717,6 +731,19 @@ impl Styles {
                 self.rules.push(Rule { steps, style, weight });
             }
         }
+    }
+
+    /// Whether a media list takes in a screen. A size or a color that a query asks for counts as present.
+    fn on_screen(&self, media: &str) -> bool {
+        media.split(',').any(|query| {
+            let query = query.to_ascii_lowercase();
+            let mut words = query.split_whitespace().peekable();
+            let not = words.next_if_eq(&"not").is_some();
+            words.next_if_eq(&"only");
+            let kind = words.next().and_then(|word| word.split('(').next()).unwrap_or_default();
+            let screen = matches!(kind, "" | "all" | "screen") || (self.kf8 && kind == "amzn-kf8");
+            if not { !screen || query.contains('(') } else { screen }
+        })
     }
 
     #[inline]
@@ -800,6 +827,20 @@ pub fn embedded(src: &str) -> String {
         rest = &rest[close..];
     }
     out
+}
+
+/// What follows a block of rules, if the block has an end.
+fn past_block(css: &str) -> Option<&str> {
+    let mut depth = 1;
+    let end = css.bytes().position(|b| {
+        depth += match b {
+            b'{' => 1,
+            b'}' => -1,
+            _ => 0,
+        };
+        depth == 0
+    })?;
+    Some(&css[end + 1..])
 }
 
 /// A selector without the marks around it that hide a style sheet from old browsers and from XML.
@@ -1118,7 +1159,7 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
                         continue;
                     }
                 }
-                if tag.name == "style" && !tag.body.trim().is_empty() {
+                if tag.name == "style" && !tag.body.trim().is_empty() && b.styles.on_screen(&tag.attr("media").unwrap_or_default()) {
                     b.styles.to_mut().parse_into(tag.body);
                 }
                 b.tag(tag.name.clone(), &tag);
@@ -1941,6 +1982,25 @@ mod tests {
         let page = r#"<p class="x">Sheet.</p><p style="text-align: left">Inline.</p><p style="text-align: right !important">Both.</p><p class="w">Bold.</p><p class="v">Bold.</p><p class="n">Not bold.</p><p class="h" style="display: block">Gone.</p>"#;
         let seen: Vec<_> = blocks_with(page, &styles, |name| name).blocks.iter().map(|b| (b.align, b.marks.len())).collect();
         assert_eq!(seen, [(Align::Center, 0), (Align::Center, 0), (Align::End, 0), (Align::Center, 1), (Align::Center, 1), (Align::Center, 0)]);
+    }
+
+    #[test]
+    fn rules_for_other_media_do_not_count() {
+        let page = r#"<p class="kf8">New</p><p class="mobi">Old</p>"#;
+        let texts = |styles: &Styles| blocks_with(page, styles, |name| name).blocks.into_iter().map(|b| b.text).collect::<Vec<_>>();
+        let pair = "@media amzn-kf8 { .x { width: 1em } .mobi { display: none } } @media amzn-mobi { .x { width: 1em } .kf8 { display: none } }";
+        assert_eq!(texts(&Styles::parse(pair)), ["New", "Old"]);
+        assert_eq!(texts(&Styles::parse_kf8(pair)), ["New"]);
+        for (media, applies) in [
+            ("print", false), ("PRINT, speech", false), ("not screen", false), ("only print and (color)", false),
+            ("", true), ("all", true), ("print, screen", true), ("not print", true), ("only screen and (min-width: 20em)", true), ("(orientation:portrait)", true), ("not all and (monochrome)", true),
+        ] {
+            let css = format!("@media {media} {{ .mobi {{ display: none }} }} .kf8 {{ text-align: center }}");
+            let shown = blocks_with(page, &Styles::parse(&css), |name| name).blocks;
+            assert_eq!((shown.len(), shown[0].align), (if applies { 1 } else { 2 }, Align::Center), "{media}");
+            let embedded = format!("<style media=\"{media}\">.mobi {{ display: none }}</style>{page}");
+            assert_eq!(read_with_embedded(&embedded, &Styles::default()).blocks.len(), shown.len(), "{media}");
+        }
     }
 
     #[test]

@@ -272,7 +272,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let (body, sheets) = raw.split_at(flow.unwrap_or(raw.len()).min(raw.len()));
     let text = decode_bytes(body, file.utf8);
     let valid_utf8 = file.utf8 && matches!(text, Cow::Borrowed(_));
-    let styles = if sheets.is_empty() { html::Styles::default() } else { html::Styles::parse(&decode_bytes(sheets, file.utf8)) };
+    let styles = if sheets.is_empty() { html::Styles::default() } else { html::Styles::parse_kf8(&decode_bytes(sheets, file.utf8)) };
     let first = |kind: u32| file.exth(kind).next().unwrap_or_default();
     let meta = Meta {
         title: Some(first(EXTH_TITLE)).filter(|t| !t.is_empty()).unwrap_or_else(|| file.name.clone()),
