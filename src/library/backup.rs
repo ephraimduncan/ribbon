@@ -17,6 +17,8 @@ const ABOUT_BOOKS: [&str; 4] = ["books", "columns", "tags", "cells"];
 const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_index", "description", "published", "translator"];
 /// GitHub takes no file larger than 100 MB.
 const LARGEST: u64 = 95_000_000;
+/// Most disks take no file name longer than 255 bytes.
+const LONGEST_NAME: usize = 255;
 const DB_FILES: [&str; 4] = [DB_NAME, "library.db-journal", "library.db-wal", "library.db-shm"];
 
 fn fail(e: impl ToString) -> String {
@@ -226,6 +228,16 @@ fn write_if_changed(file: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn cover_file(book: &str) -> String {
+    let name = full_cover_file(book);
+    if name.len() <= LONGEST_NAME {
+        return name;
+    }
+    // Later versions and other machines must find the same name, so the hash is written out here.
+    let hash = book.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    format!("{}-{hash:016x}.jpg", &name[..name.floor_char_boundary(200)])
+}
+
+fn full_cover_file(book: &str) -> String {
     format!("{}.jpg", book.replace('%', "%25").replace('/', "%2F"))
 }
 
