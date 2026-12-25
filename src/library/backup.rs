@@ -938,9 +938,13 @@ pub fn last(root: &Path) -> Option<i64> {
 
 pub fn save(lib: &Library, now: i64) -> Result<(), String> {
     commit(lib)?;
-    let refused = ["could not read Username", "could not read Password", "Authentication failed"];
-    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"]).map_err(|why| if refused.iter().any(|said| why.contains(said)) { SIGN_IN.to_string() } else { why })?;
+    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"]).map_err(sign_in)?;
     write_if_changed(&lib.root.join(LAST), now.to_string().as_bytes())
+}
+
+fn sign_in(why: String) -> String {
+    let refused = ["could not read Username", "could not read Password", "Authentication failed", "HTTP 401"];
+    if refused.iter().any(|said| why.contains(said)) { SIGN_IN.to_string() } else { why }
 }
 
 pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
@@ -948,7 +952,8 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     if has_origin(root) && !is_on(root) {
         return Err("The library folder is a git repository that Ribbon did not make, so Ribbon does not push to it. To make a backup, run git remote remove origin in that folder, then try again.".into());
     }
-    run(root, "gh", &["auth", "status"]).map_err(|e| if e.starts_with("Could not run") { "Ribbon uses the GitHub tool, gh, for the backup. Install it from cli.github.com.".to_string() } else { SIGN_IN.to_string() })?;
+    // "gh auth status" also fails when a different account has a problem, or with no connection.
+    run(root, "gh", &["auth", "token"]).map_err(|e| if e.starts_with("Could not run") { "Ribbon uses the GitHub tool, gh, for the backup. Install it from cli.github.com.".to_string() } else { SIGN_IN.to_string() })?;
     if !root.join(".git").exists() {
         run(root, "git", &["init", "-q", "-b", "main"])?;
     }
@@ -959,7 +964,7 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     let made = run(root, "gh", &["repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"]);
     match made {
         Err(why) if why.contains("already exists") => {
-            let about = run(root, "gh", &["repo", "view", name, "--json", "isPrivate,sshUrl", "--jq", ".isPrivate, .sshUrl"])?;
+            let about = run(root, "gh", &["repo", "view", name, "--json", "isPrivate,sshUrl", "--jq", ".isPrivate, .sshUrl"]).map_err(sign_in)?;
             let Some(address) = about.strip_prefix("true\n") else {
                 return Err(format!("GitHub has a repository called {name} that is not private. Make it private or choose another name."));
             };
@@ -969,7 +974,7 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
                 return Err(if why.contains("[rejected]") { format!("GitHub has a repository called {name} with other things in it. Choose another name.") } else { why });
             }
         }
-        made => drop(made?),
+        made => drop(made.map_err(sign_in)?),
     }
     write_if_changed(&root.join(LAST), now.to_string().as_bytes())
 }
