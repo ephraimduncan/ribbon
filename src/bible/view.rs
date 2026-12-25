@@ -43,7 +43,7 @@ pub fn toggle(s: &mut App, tx: &mut Tx) {
 pub fn switch(s: &mut App) {
     act(s, |r, lib, _| {
         r.bible.on = !r.bible.on;
-        if r.bible.open {
+        if !r.bible.on && r.bible.open {
             r.bible.close();
             r.retype();
             r.jump = Some(r.place);
@@ -408,6 +408,20 @@ mod tests {
         assert_eq!(r.bible.width, 1000.0);
         r.drag_bible(1000.0, 20.0);
         assert_eq!(r.bible.width, 820.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_switch_closes_the_bible_only_when_it_goes_off() {
+        let dir = std::env::temp_dir().join(format!("ribbon-bible-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = app(&dir);
+        let state = |s: &App| s.reader.as_ref().map(|r| (r.bible.on, r.bible.open));
+        assert_eq!(state(&s), Some((false, true)));
+        switch(&mut s);
+        assert_eq!(state(&s), Some((true, true)));
+        switch(&mut s);
+        assert_eq!(state(&s), Some((false, false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
