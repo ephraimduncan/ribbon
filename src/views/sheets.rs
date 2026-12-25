@@ -29,7 +29,7 @@ fn remove(s: &App, count: usize) -> El {
     let body = col().gap(8.0)
         .child(title(format!("Remove {}?", plural(count, "book", "books"))))
         .child(text("The files go to the Trash. Their highlights, notes and reading positions are deleted.").font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap());
-    ui::sheet("remove", 420.0, col().gap(20.0).child(body).child(buttons(s, ui::primary("confirm-remove", "Move to Trash").on_press(actions::remove))))
+    ui::sheet("remove", 420.0, body, buttons(s, ui::primary("confirm-remove", "Move to Trash").on_press(actions::remove)))
 }
 
 fn backup_failed(s: &App, why: &str) -> El {
@@ -44,7 +44,7 @@ fn backup_failed(s: &App, why: &str) -> El {
             actions::ask_backup(s);
         }
     });
-    ui::sheet("backup-failed", 420.0, col().gap(20.0).child(body).child(buttons(s, again)))
+    ui::sheet("backup-failed", 420.0, body, buttons(s, again))
 }
 
 fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
@@ -68,7 +68,7 @@ fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
         _ => &mut s.search,
     });
     let field = row().child(field.autofocus());
-    ui::sheet("name-sheet", 380.0, col().gap(20.0).child(col().gap(8.0).child(title(heading)).children(about)).child(field).child(buttons(s, ui::primary("confirm-name", verb).on_press(actions::confirm_name))))
+    ui::sheet("name-sheet", 380.0, col().gap(20.0).child(col().gap(8.0).child(title(heading)).children(about)).child(field), buttons(s, ui::primary("confirm-name", verb).on_press(actions::confirm_name)))
 }
 
 fn form(s: &mut App) -> Option<&mut EditForm> {
@@ -127,5 +127,5 @@ fn edit(s: &App, f: &EditForm) -> El {
     if many {
         body = body.child(text("An empty field leaves each book as it is.").font(face(12.0, 400.0, 16.0)).color(p.label));
     }
-    ui::sheet("edit", 520.0, body.child(fields).child(buttons(s, ui::primary("confirm-edit", "Save").on_press(actions::save_edit))))
+    ui::sheet("edit", 520.0, body.child(fields), buttons(s, ui::primary("confirm-edit", "Save").on_press(actions::save_edit)))
 }

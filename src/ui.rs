@@ -1,7 +1,7 @@
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, italic, tabular};
 use rune::shape::{Area, FillRule, Path};
-use rune::{Color, Current, Curve, Easing, El, LineCap, Pixels, PixelsWrap, Shape, TextEdit, Transition, canvas, col, el, row, text, text_input};
+use rune::{Color, Current, Curve, Easing, El, LineCap, Pixels, PixelsWrap, ScrollSpec, Shape, TextEdit, Transition, canvas, col, el, row, text, text_input};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -219,10 +219,16 @@ pub fn bar_item(key: &'static str, title: &str) -> El {
     pressable(e).focus_ring(2.0, -2.0, p.wall).child(label(title, &p).color(p.wall))
 }
 
-pub fn sheet(key: &'static str, width: f32, body: El) -> El {
+/// The body scrolls if the window is too low for it. The buttons always stay in view.
+pub fn sheet(key: &'static str, width: f32, body: El, buttons: El) -> El {
     let p = Palette::day();
-    dialog(col().key(key).w(width).padding(28.0).gap(20.0).radius(RADIUS_SHEET).fill(p.wall).child(body), |s: &mut App| s.sheet = None)
+    // The scroll area cuts off what is outside it, so it has room for the focus rings.
+    let body = body.pt(SHEET_PAD).pb(4.0).px(SHEET_PAD).shrink().min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(16.0);
+    let card = col().key(key).w(width).pb(SHEET_PAD).gap(16.0).shrink().min_h(0.0).radius(RADIUS_SHEET).fill(p.wall).child(body).child(buttons.px(SHEET_PAD));
+    dialog(card, |s: &mut App| s.sheet = None)
 }
+
+const SHEET_PAD: f32 = 28.0;
 
 pub fn dialog(card: El, dismiss: fn(&mut App)) -> El {
     let card = theme::sheet().into_iter().fold(card.continuous_corners(), El::box_shadow)

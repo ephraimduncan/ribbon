@@ -314,7 +314,7 @@ pub fn sheet(s: &App, id: BookId) -> El {
             actions::open(s, id);
         }))
     };
-    ui::sheet("book-stats", 560.0, col().gap(28.0).child(about).child(figures).child(chart(reading, today, s.pointed, &p)).child(buttons))
+    ui::sheet("book-stats", 560.0, col().gap(28.0).child(about).child(figures).child(chart(reading, today, s.pointed, &p)), buttons.pt(8.0))
 }
 
 #[cfg(test)]
