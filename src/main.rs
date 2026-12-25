@@ -87,6 +87,7 @@ fn main() {
         .menu_item(MenuItem::separator().menu("View"))
         .menu_item(view_item("Zen Mode", "mod+shift+f", reader::view::toggle_zen))
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
+        .on_quit(|s: &mut App, _| reader::view::keep_place(s))
         .run();
 }
 

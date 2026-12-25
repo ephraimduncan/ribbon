@@ -40,6 +40,13 @@ fn not_kept(e: &rusqlite::Error) -> String {
     format!("Ribbon could not write to the library: {e}. Make sure that its disk is connected and has free space.")
 }
 
+/// Saves the place, and the note that the user writes at this time.
+pub fn keep_place(s: &mut App) {
+    keep(s, |r, lib, now| {
+        let note = r.save_note(lib);
+        r.save(lib, now).and(note)
+    });
+}
 
 fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
     act(s, |r, lib, _| {
@@ -51,7 +58,7 @@ fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
 }
 
 pub fn close(s: &mut App, tx: &mut Tx) {
-    keep(s, |r, lib, now| r.save(lib, now));
+    keep_place(s);
     if s.reader.take().is_some_and(|r| r.zen) {
         tx.set_full_screen(false);
     }

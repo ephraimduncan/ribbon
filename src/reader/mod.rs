@@ -163,6 +163,7 @@ const BOOK_LEAST: f32 = 360.0;
 const READABLE_COLUMN: f32 = 380.0;
 pub const SCROLL_TOP: f32 = 60.0;
 pub const WORDS_A_MINUTE: u32 = 250;
+const SAVE_EVERY: i64 = 60;
 
 pub struct Reader {
     pub row: BookRow,
@@ -204,6 +205,7 @@ pub struct Reader {
     publisher: Option<&'static str>,
     words: usize,
     moved: Cell<(i64, f64)>,
+    saved: Cell<i64>,
     last_tick: f64,
     pictures: RefCell<Pictures>,
     waker: Option<Waker>,
@@ -321,6 +323,7 @@ impl Reader {
             pen: pen.unwrap_or_default(),
             words: total_words,
             moved: Cell::new((crate::state::now(), row.progress)),
+            saved: Cell::new(crate::state::now()),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
             bible,
             flow: RefCell::new(Flow::with_chapter_bytes(init_ty, &book, chapter_bytes)),
@@ -670,6 +673,7 @@ impl Reader {
     }
 
     pub fn save(&self, lib: &Library, now: i64) -> rusqlite::Result<()> {
+        self.saved.set(now);
         let (progress, reading) = self.reading();
         let (then, _) = self.moved.get();
         let will_log = (1..=300).contains(&(now - then));
@@ -684,8 +688,9 @@ impl Reader {
         }
     }
 
+    /// Logs the reading time, and also saves the place from time to time, in case the app stops without a quit.
     pub fn keep_moving(&self, lib: &Library, now: i64) -> rusqlite::Result<()> {
-        self.log(&lib.db, self.through(), now)
+        if now - self.saved.get() >= SAVE_EVERY { self.save(lib, now) } else { self.log(&lib.db, self.through(), now) }
     }
 
     fn log(&self, db: &db::Db, progress: f64, now: i64) -> rusqlite::Result<()> {
@@ -1149,6 +1154,20 @@ mod tests {
         assert_eq!(lib.db.highlights(None).unwrap()[0].note, "mine");
         r.save(&lib, 1_200).unwrap();
         assert_eq!(lib.db.reading().unwrap()[0].seconds, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrolling_saves_the_place_once_a_minute() {
+        let (dir, lib, mut r) = open("scroll", prose(&[&["one"; 50]]), None);
+        let kept = || lib.db.books().unwrap()[0].place.block;
+        r.saved.set(1_000);
+        r.place.block = 20;
+        r.keep_moving(&lib, 1_059).unwrap();
+        assert_eq!(kept(), 0);
+        r.place.block = 30;
+        r.keep_moving(&lib, 1_060).unwrap();
+        assert_eq!(kept(), 30);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
