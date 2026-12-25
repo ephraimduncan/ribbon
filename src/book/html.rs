@@ -1401,6 +1401,14 @@ impl<'a, 's> Builder<'a, 's> {
         let attrs = TagAttrs::parse(tag.attrs);
         let id = attrs.id.and_then(decode_attr).unwrap_or_default();
         let classes = attrs.class.and_then(decode_attr).unwrap_or_default();
+        let align = attrs.align.and_then(|align| match align.trim().to_ascii_lowercase().as_str() {
+            "center" => Some(Align::Center),
+            // On a table, a side is the place of the table and not of its text.
+            _ if name == "table" => None,
+            "right" => Some(Align::End),
+            "left" | "justify" => Some(Align::Start),
+            _ => None,
+        });
         let own = match name {
             "i" | "em" | "cite" | "dfn" | "var" => Style { italic: Some(true), ..Style::default() },
             "b" | "strong" => Style { bold: Some(true), ..Style::default() },
@@ -1412,7 +1420,7 @@ impl<'a, 's> Builder<'a, 's> {
             // Old Mobipocket files size their headings with `<font size="5">`.
             "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
             "img" | "image" => Style { wide: Some(attrs.width == Some("100%")), ..Style::default() },
-            _ => Style { align: attrs.align.filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
+            _ => Style { align, ..Style::default() },
         };
         let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
         let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
@@ -2593,6 +2601,9 @@ mod tests {
         let p = blocks("<p align=\"center\"><font size=\"5\">II</font></p><p align=\"justify\">One evening.</p>");
         assert_eq!((p.blocks[0].kind, p.blocks[0].align), (Kind::Heading(2), Align::Center));
         assert_eq!((p.blocks[1].kind, p.blocks[1].align), (Kind::Para, Align::Start));
+        let aligns = |page: &str| blocks(page).blocks.iter().map(|b| b.align).collect::<Vec<_>>();
+        assert_eq!(aligns("<p align='Right'>a</p><center><p align='left'>b</p><p align='justify'>c</p><p align='top'>d</p></center>"), [Align::End, Align::Start, Align::Start, Align::Center]);
+        assert_eq!(aligns("<table align='right'><tr><td>a</td><td align='right'>b</td></tr></table>"), [Align::Start, Align::End]);
     }
 
     #[test]
