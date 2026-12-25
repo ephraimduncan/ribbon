@@ -12,7 +12,7 @@ use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, ol
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
-use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Key, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Side as Edge, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Key, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Side as Edge, Span, SurfaceFit, TextEdit, TextHighlight, TextStyle, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::hash::{Hash, Hasher};
@@ -819,12 +819,10 @@ fn scroll_row(s: &App, i: usize) -> El {
     }
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
-        let marks = r.chapter_highlights(chapter);
-        let at = marks.partition_point(|h| h.start.block < index);
-        for mark in marks[at..].iter().take_while(|h| h.start.block == index).filter(|h| !h.note.is_empty()) {
-            let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, laid.line_top(mark.start.offset, line) + 5.0).w(192.0).pl(12.0).gap(6.0)
+        for (top, mark) in notes_beside(r, chapter, index) {
+            let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, top).w(NOTE_WIDTH + 12.0).pl(12.0).gap(6.0)
                 .border_sides([0.0, 0.0, 0.0, 3.0], theme::tint(mark.tint).1)
-                .child(text(&mark.note).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
+                .child(text(&mark.note).font(note_style()).color(p.ink).w(NOTE_WIDTH).wrap())
                 .child(text(crate::views::day(mark.created)).font(face(12.0, 400.0, 16.0)).color(p.label));
             cell = cell.child(note);
         }
@@ -837,6 +835,38 @@ fn scroll_row(s: &App, i: usize) -> El {
         (i == if held { seen } else { last }).then(|| (if i == last { laid.line_top(end.offset, line) + line } else { laid.height }, held))
     }));
     row().w_full().pt(r.lead(chapter, index)).justify_center().child(cell)
+}
+
+const NOTE_WIDTH: f32 = 180.0;
+
+fn note_style() -> TextStyle {
+    face(13.0, 400.0, 19.0)
+}
+
+/// The notes in the margin of a block, with their tops. A note goes below the note before it, so it can be beside a
+/// later block than its words, and a long one can go on beside the next chapter.
+fn notes_beside(r: &Reader, chapter: usize, index: usize) -> Vec<(f32, &Highlight)> {
+    let line = r.look.line();
+    let mut beside = Vec::new();
+    let mut free = f32::MIN;
+    for at in chapter.saturating_sub(1)..=chapter {
+        let mut notes = r.chapter_highlights(at).iter().filter(|h| !h.note.is_empty()).peekable();
+        if notes.peek().is_none() {
+            continue;
+        }
+        let column = r.column(at);
+        for mark in notes {
+            let Some(top) = column.line_at(mark.start, line).map(|top| free.max(top + 5.0)) else { continue };
+            free = top + rune::text::measure(&mark.note, &[], note_style(), Some(NOTE_WIDTH)).1 + 34.0;
+            let block = column.tops.partition_point(|y| *y <= top).saturating_sub(1);
+            if (at, block) == (chapter, index) {
+                beside.push((top - column.tops[block], mark));
+            }
+        }
+        let end = column.tops.last().zip(column.blocks.last()).map_or(0.0, |(top, last)| top + last.height);
+        free -= end + r.lead(at + 1, 0);
+    }
+    beside
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {

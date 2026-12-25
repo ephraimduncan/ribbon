@@ -991,4 +991,31 @@ mod tests {
         assert!(open(&mut rt).place.block > 30);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn the_notes_beside_the_text_do_not_cover_each_other() {
+        let (dir, mut rt) = reading("notes", Layout::Scroll);
+        rt.set_viewport((1800.0, 900.0), 1.0);
+        rewrite(&mut rt, |_| "says that a whale is a large fish ".repeat(12).trim().into());
+        let place = |chapter, block, offset| Place { chapter, block, offset };
+        let long = "a long note about whales ".repeat(16);
+        for (at, note) in [(place(0, 196, 0), "First"), (place(0, 196, 20), "Second"), (place(0, 196, 150), "Third"), (place(0, 197, 0), "Fourth"), (place(0, 199, 0), long.trim()), (place(1, 0, 0), "Last")] {
+            show_mark(&mut rt, at, Place { offset: at.offset + 4, ..at }, false);
+            open(&mut rt).highlights.last_mut().unwrap().note = note.into();
+        }
+        let r = open(&mut rt);
+        r.marked = None;
+        r.go(place(0, 196, 0));
+        rt.invalidate();
+        settle(&mut rt);
+        rt.wheel(900.0, 500.0, -60.0);
+        rt.frame(0.2);
+        let first = rect(&rt, "text-b0-196")[1];
+        let notes: Vec<[f32; 4]> = (1..=6).map(|id| rect(&rt, &format!("note-{id}"))).collect();
+        assert!((notes[0][1] - first - 5.0).abs() < 0.5);
+        for pair in notes.windows(2) {
+            assert!(pair[0][1] + pair[0][3] + 11.0 <= pair[1][1], "{notes:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
