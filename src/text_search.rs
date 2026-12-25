@@ -190,8 +190,10 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     actions::open_at(s, hit.book, at);
     let Some(r) = &mut s.reader else { return };
     r.find = TextEdit::new(words.clone());
-    r.found = places;
-    r.sought = Some(Sought { asked: words, place: hit.place, words: hit.found.clone() });
+    r.library_words = words.trim().to_string();
+    let count = places.len();
+    r.show_found(places, count);
+    r.sought = Some(Sought { place: hit.place, words: hit.found.clone() });
     r.show_panel(Some(Panel::Search));
     r.jump = Some(at);
     if let Some(passage) = passage {
@@ -203,7 +205,7 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
 /// does not have in that form, get the answer of the library search.
 pub fn find_in_book(s: &mut App) {
     let Some(r) = &mut s.reader else { return };
-    let from_library = r.sought.as_ref().is_some_and(|sought| sought.asked == r.find.text);
+    let from_library = r.find.text.trim() == r.library_words;
     if !from_library {
         r.search();
     }
@@ -211,8 +213,14 @@ pub fn find_in_book(s: &mut App) {
         && let Some(t) = &s.text
     {
         match t.places_in(r.row.id, &r.find.text) {
-            Ok(places) => r.found = places,
-            Err(e) => s.notice = Some(format!("Ribbon could not search the text of this book: {e}. Try again.")),
+            Ok(places) => {
+                let count = places.len();
+                r.show_found(places, count);
+            }
+            Err(e) => {
+                r.found.clear();
+                s.notice = Some(format!("Ribbon could not search the text of this book: {e}. Try again."));
+            }
         }
     }
     // The index does not have a book that it reads again at this time.

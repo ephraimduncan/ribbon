@@ -561,7 +561,7 @@ mod tests {
             assert_eq!(open(&mut rt).found.len(), places, "{words}");
         }
         index.forget(id).unwrap();
-        open(&mut rt).sought.as_mut().unwrap().asked = "whale is".into();
+        open(&mut rt).library_words = "whale is".into();
         open(&mut rt).find.text = "whale is".into();
         press(&mut rt, Key::Enter, false);
         assert_eq!(open(&mut rt).found.len(), 203);
@@ -718,7 +718,7 @@ mod tests {
             rewrite(&mut rt, |i| texts.get(i).unwrap_or(&"The loyalty of the father").to_string());
             let r = open(&mut rt);
             r.go(Place::default());
-            r.sought = Some(crate::reader::Sought { asked: String::new(), place: Place { block, ..Place::default() }, words: vec![words] });
+            r.sought = Some(crate::reader::Sought { place: Place { block, ..Place::default() }, words: vec![words] });
             rt.invalidate();
             settle(&mut rt);
             rt.elements().into_iter().filter(|e| e.role == "mark").map(|e| e.text.unwrap_or_default()).collect::<Vec<_>>()
@@ -1176,5 +1176,23 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn the_search_panel_tells_what_it_found() {
+        let (dir, mut rt) = reading("told", Layout::Scroll);
+        rewrite(&mut rt, |i| if i < 200 { "a whale and a whale".into() } else { "three whales, a whale, a whale and a sea".into() });
+        press(&mut rt, Key::Command('f'), false);
+        let ask = "Press Return to search.";
+        for (words, answer) in [("w", "First 300 of 409 places"), ("sea", "3 places"), ("seal", "Nothing found."), ("three whale", "3 places"), (" ", ask)] {
+            open(&mut rt).find.text = words.into();
+            for told in [ask, answer] {
+                rt.invalidate();
+                rt.frame(0.2);
+                assert_eq!(texts(&rt, "/found-head/").last().unwrap(), told, "{words}");
+                press(&mut rt, Key::Enter, false);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

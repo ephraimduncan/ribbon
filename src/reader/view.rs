@@ -1136,10 +1136,12 @@ fn found(r: &Reader) -> El {
                         })
                         .on_submit(|s: &mut App, _| crate::text_search::find_in_book(s));
                     let field = row().h(32.0).mx(8.0).pl(34.0).pr(10.0).center_y().radius(RADIUS_CONTROL).box_shadow(theme::inner_edge(p.field_edge())).child(input).child(ui::search_icon(p.label).absolute(10.0, 8.0));
-                    let count = match (r.found.len(), r.find.text.trim().is_empty()) {
-                        (_, true) => "Press Return to search.".to_string(),
-                        (0, false) => "Nothing found.".to_string(),
-                        (n, false) => crate::views::plural(n, "place", "places"),
+                    let words = r.find.text.trim();
+                    let count = match r.found.len() {
+                        _ if words.is_empty() || words != r.asked => "Press Return to search.".to_string(),
+                        0 => "Nothing found.".to_string(),
+                        n if n < r.places => format!("First {n} of {} places", r.places),
+                        n => crate::views::plural(n, "place", "places"),
                     };
                     return col().w_full().gap(8.0).pb(8.0).child(field).child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).px(8.0));
                 }

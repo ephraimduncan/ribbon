@@ -153,7 +153,6 @@ pub enum Undo {
 
 /// The words that a search of the library found in the block where the book opened.
 pub struct Sought {
-    pub asked: String,
     pub place: Place,
     pub words: Vec<Range<usize>>,
 }
@@ -256,6 +255,12 @@ pub struct Reader {
     pub undo: Vec<Undo>,
     pub find: TextEdit,
     pub found: Vec<Found>,
+    /// The number of places in the book. `found` has the first of them.
+    pub places: usize,
+    /// The words that `found` answers.
+    pub asked: String,
+    /// The words of the library search that opened the book.
+    pub library_words: String,
     pub sought: Option<Sought>,
     pub auto: bool,
     pub swipe: f32,
@@ -486,6 +491,9 @@ impl Reader {
             find: TextEdit::new(""),
             sought: None,
             found: Vec::new(),
+            places: 0,
+            asked: String::new(),
+            library_words: String::new(),
             auto: false,
             swipe: 0.0,
             gesture: false,
@@ -1075,26 +1083,29 @@ impl Reader {
     }
 
     pub fn search(&mut self) {
-        const IN_A_BLOCK: usize = 3;
-        const IN_ALL: usize = 300;
-        self.found.clear();
+        const LISTED: usize = 300;
         let needle = fold(self.find.text.trim());
-        if needle.is_empty() {
-            return;
-        }
-        for (chapter, c) in self.book.chapters.iter().enumerate() {
+        let (mut found, mut places) = (Vec::new(), 0);
+        for (chapter, c) in self.book.chapters.iter().enumerate().filter(|_| !needle.is_empty()) {
             for (block, b) in c.blocks.iter().enumerate().filter(|(_, b)| b.kind != Kind::Image) {
-                for (at, _) in fold(&b.text).match_indices(&needle).take(IN_A_BLOCK) {
+                for (at, _) in fold(&b.text).match_indices(&needle) {
+                    places += 1;
+                    if places > LISTED {
+                        continue;
+                    }
                     let words = unfold(&b.text, at..at + needle.len());
                     let place = Place { chapter, block, offset: words.start };
                     let (snippet, marks) = clip_to(&b.text, &[words], 40, 110);
-                    self.found.push(Found { place, label: self.label_at(place), snippet, marks });
-                    if self.found.len() == IN_ALL {
-                        return;
-                    }
+                    found.push(Found { place, label: self.label_at(place), snippet, marks });
                 }
             }
         }
+        self.show_found(found, places);
+    }
+
+    /// Lists the answer for the words in the search field.
+    pub fn show_found(&mut self, found: Vec<Found>, places: usize) {
+        (self.found, self.places, self.asked) = (found, places, self.find.text.trim().to_string());
     }
 
     pub fn pause(&mut self) {
