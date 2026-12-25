@@ -196,6 +196,7 @@ struct TagAttrs<'a> {
     size: Option<&'a str>,
     kind: Option<&'a str>,
     value: Option<&'a str>,
+    start: Option<&'a str>,
     hidden: bool,
 }
 
@@ -243,6 +244,8 @@ impl<'a> TagAttrs<'a> {
                         out.width = Some(v);
                     } else if k.eq_ignore_ascii_case("value") && out.value.is_none() {
                         out.value = Some(v);
+                    } else if k.eq_ignore_ascii_case("start") && out.start.is_none() {
+                        out.start = Some(v);
                     }
                 }
                 6 if k.eq_ignore_ascii_case("l:href") && out.l_href.is_none() => out.l_href = Some(v),
@@ -1152,7 +1155,7 @@ fn marker_type(value: &str) -> Option<Marker> {
 }
 
 impl Marker {
-    fn write(self, number: u32) -> String {
+    fn write(self, number: i64) -> String {
         match self {
             Marker::None => String::new(),
             Marker::Bullet => "• ".into(),
@@ -1162,7 +1165,7 @@ impl Marker {
                     Marker::Capital => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
                     _ => "αβγδεζηθικλμνξοπρστυφχψω",
                 };
-                let count = alphabet.chars().count() as u32;
+                let count = alphabet.chars().count() as i64;
                 let (mut letters, mut left) = (Vec::new(), number);
                 while left > 0 {
                     letters.extend(alphabet.chars().nth(((left - 1) % count) as usize));
@@ -1514,9 +1517,8 @@ struct Builder<'a, 's> {
     href: Option<(usize, String)>,
 }
 
-#[derive(Default)]
 struct List {
-    number: u32,
+    number: i64,
     /// The first block of each item, and the length of the marker that it got.
     items: Vec<(usize, usize)>,
 }
@@ -1753,7 +1755,10 @@ impl<'a, 's> Builder<'a, 's> {
                 "title" => self.in_title = true,
                 "blockquote" => self.quote += 1,
                 "hgroup" => self.grouped = true,
-                "ul" | "ol" => self.lists.push(List::default()),
+                "ul" | "ol" => {
+                    let first = attrs.start.filter(|_| name == "ol").and_then(|first| first.trim().parse::<i64>().ok()).unwrap_or(1);
+                    self.lists.push(List { number: first.saturating_sub(1), items: Vec::new() });
+                }
                 _ => {}
             }
             if block {
@@ -2886,7 +2891,9 @@ mod tests {
         assert_eq!(read("ol.x { list-style: none }", "<ol class='x'><li>One<ol><li>a</li></ol></li></ol>"), ["One", "1. a"]);
         assert_eq!(read("", "<ol type='a'><li value='26'>One</li><li>Two</li><li value='703'>Three</li><li value='0'>Four</li></ol>"), ["z. One", "aa. Two", "aaa. Three", "0. Four"]);
         assert_eq!(read("", "<ol type='i'><li value='1994'>One</li><li type='1'>Two</li><li value='4000'>Three</li></ol>"), ["mcmxciv. One", "1995. Two", "4000. Three"]);
-        assert_eq!(read("", "<ol><li value='4294967295'>One</li><li>Two</li></ol>"), ["4294967295. One", "4294967295. Two"]);
+        assert_eq!(read("", "<ol><li value='9223372036854775807'>One</li><li>Two</li></ol>"), ["9223372036854775807. One", "9223372036854775807. Two"]);
+        assert_eq!(read("", "<ol start='3'><li>One<ol><li>a</li></ol></li><li>Two</li></ol><ol type='a' start=' 4 '><li>Three</li></ol><ul start='4'><li type='1'>Four</li></ul>"), ["3. One", "1. a", "4. Two", "d. Three", "1. Four"]);
+        assert_eq!(read("", "<ol start='-1'><li>One</li><li>Two</li><li value='7'>Three</li></ol><ol start='x'><li>Four</li></ol>"), ["-1. One", "0. Two", "7. Three", "1. Four"]);
         let spaced = |css: &str| blocks_with("<p>One</p><ul><li>Two</li><li>Three</li></ul><p>Four</p>", &Styles::parse(css), |name| name).blocks.iter().map(|b| b.spaced).collect::<Vec<_>>();
         assert_eq!((spaced("ul { list-style: none }"), spaced("ul { list-style: none; margin: 0 }")), (vec![false, true, false, true], vec![false; 4]));
         let own = blocks("<ol style='list-style: none'><li>i. <s>One</s></li><li>ii. Two</li></ol>").blocks;
