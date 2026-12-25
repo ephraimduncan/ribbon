@@ -149,7 +149,8 @@ impl Library {
         for (_, path) in &books {
             known.insert(path.as_str());
         }
-        let mut strays: Vec<&String> = on_disk.iter().filter(|p| !known.contains(p.as_str())).collect();
+        let is_hidden = |path: &str| path.rsplit('/').next().is_some_and(|name| name.starts_with('.'));
+        let mut strays: Vec<&String> = on_disk.iter().filter(|p| !known.contains(p.as_str()) && !is_hidden(p)).collect();
         strays.sort();
         let mut by_name: FastMap<&str, VecDeque<usize>> = FastMap::with_capacity_and_hasher(strays.len(), Default::default());
         for (idx, p) in strays.iter().enumerate() {

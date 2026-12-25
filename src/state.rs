@@ -1056,21 +1056,17 @@ impl App {
     }
 
     pub fn take_in(&mut self, paths: &[PathBuf]) {
-        let mut files = Vec::new();
-        let mut unread = None;
+        let mut known = Vec::new();
+        let mut unread = Vec::new();
         for path in paths {
-            if path.is_dir() {
-                match std::fs::read_dir(path) {
-                    Ok(entries) => files.extend(entries.flatten().map(|e| e.path())),
-                    Err(e) => unread = Some(format!("Could not read the folder {}: {e}. Let Ribbon open it, or drop the books themselves.", self.tilde(path))),
-                }
-            } else {
-                files.push(path.clone());
+            if book::format_of(path).is_some() {
+                known.push(path.clone());
+            } else if path.is_dir() {
+                known.extend(books_in(path, &mut unread));
             }
         }
-        let known = files.iter().filter(|f| book::format_of(f).is_some()).cloned().collect::<Vec<_>>();
-        if unread.is_some() {
-            self.notice = unread;
+        if let Some((folder, e)) = unread.first() {
+            self.notice = Some(format!("Could not read the folder {}: {e}. Let Ribbon open it, or drop the books themselves.", self.tilde(folder)));
         } else if known.is_empty() && !paths.is_empty() {
             self.notice = Some("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.".into());
         }
@@ -1179,6 +1175,30 @@ fn read_folder(lib: &Library, now: i64) -> Result<(), String> {
     let waits = backup::awaits_records(lib)?;
     lib.sync(now)?;
     if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(()) }
+}
+
+/// The books in a folder and in the folders inside it. A hidden name is not a book: on some disks, macOS puts a `._` file beside each file.
+fn books_in(folder: &Path, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Vec<PathBuf> {
+    let mut books = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) => {
+                unread.push((folder, e));
+                continue;
+            }
+        };
+        for entry in entries.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')) {
+            let path = entry.path();
+            if book::format_of(&path).is_some() {
+                books.push(path);
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+            }
+        }
+    }
+    books
 }
 
 fn sizes(files: Vec<PathBuf>) -> FastMap<PathBuf, u64> {
@@ -1504,6 +1524,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_folder_gives_the_books_of_each_folder_inside_it() {
+        let home = scratch("deep");
+        for folder in ["Eliot/Early", ".git"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        for file in ["top.epub", "Eliot/Middlemarch.EPUB", "Eliot/._Middlemarch.epub", "Eliot/Early/Romola.fb2", "Eliot/cover.jpg", ".git/a.epub"] {
+            std::fs::write(home.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&home, home.join("Eliot/loop")).unwrap();
+        let mut app = app(&home);
+        app.take_in(std::slice::from_ref(&home));
+        let mut found: Vec<_> = app.incoming.iter().map(|book| book.strip_prefix(&home).unwrap().display().to_string()).collect();
+        found.sort();
+        assert_eq!((found, app.notice), (vec!["Eliot/Early/Romola.fb2".to_string(), "Eliot/Middlemarch.EPUB".into(), "top.epub".into()], None));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn a_page_or_a_filter_goes_with_its_shelf_or_series() {
         let home = scratch("gone");
@@ -1578,11 +1617,12 @@ mod tests {
         assert_eq!(look(&mut app), (0, false));
         std::fs::write(root.join("a.fb2"), BOOK).unwrap();
         std::fs::write(root.join("bad.epub"), "half").unwrap();
+        std::fs::write(root.join("._a.fb2"), "not a book").unwrap();
         assert_eq!(look(&mut app), (2, true));
         assert_eq!((paths(&app), look(&mut app)), (vec!["a.fb2".to_string()], (0, false)), "a file that Ribbon cannot read gives one message");
         std::fs::write(root.join("bad.epub"), "more than half").unwrap();
         assert_eq!(look(&mut app), (1, true));
-        assert_eq!(std::fs::read_dir(&root).unwrap().flatten().filter(|e| book::format_of(&e.path()).is_some()).count(), 2, "no file gets a copy");
+        assert_eq!(std::fs::read_dir(&root).unwrap().flatten().filter(|e| book::format_of(&e.path()).is_some()).count(), 3, "no file gets a copy");
 
         let id = app.data.books[0].id;
         std::fs::create_dir(root.join("Russians")).unwrap();
@@ -1681,6 +1721,10 @@ mod tests {
         app.take_in(&[shut.clone(), open]);
         assert!(app.notice.take().is_some_and(|n| n.contains("~/shut")));
         assert_eq!(app.incoming.len(), 1);
+        app.incoming.clear();
+        app.take_in(std::slice::from_ref(&home));
+        assert!(app.notice.take().is_some_and(|n| n.contains("~/shut")));
+        assert_eq!(app.incoming.len(), 1, "a folder that Ribbon cannot read does not hide the books beside it");
         app.take_in(&[home.join("notes.txt")]);
         assert!(app.notice.is_some_and(|n| n.contains("EPUB")));
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
