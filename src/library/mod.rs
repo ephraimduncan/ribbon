@@ -340,11 +340,13 @@ fn file_stem(meta: &Meta) -> String {
     clean(&stem)
 }
 
+/// A name for a file or a folder that macOS, Windows and Linux accept, because a backup can go to a different system.
 fn clean(name: &str) -> String {
-    let cleaned: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { ' ' } else { c }).collect();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '?' | '*' | '"' | '<' | '>' | '|') || c.is_control() { ' ' } else { c }).collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",");
     let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let cleaned: String = cleaned.chars().take(120).collect();
+    // A name can have 255 bytes, and the number and the extension come after it.
+    let cleaned: String = cleaned.char_indices().take(120).take_while(|(at, c)| at + c.len_utf8() <= 240).map(|(_, c)| c).collect();
     let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if cleaned.is_empty() { "Untitled".into() } else { cleaned.to_string() }
 }
@@ -576,6 +578,9 @@ mod tests {
     fn file_names_drop_what_a_folder_cannot_hold() {
         let meta = Meta { title: "Either/Or: A Fragment".into(), author: "S. Kierkegaard".into(), ..Meta::default() };
         assert_eq!(file_stem(&meta), "Either Or A Fragment, S. Kierkegaard");
+        let meta = Meta { title: "What Is \"Art\"?".into(), author: "<Leo> Tolstoy|*".into(), ..Meta::default() };
+        assert_eq!(file_stem(&meta), "What Is Art, Leo Tolstoy");
+        assert_eq!(clean(&"\u{6587}".repeat(130)), "\u{6587}".repeat(80));
         assert_eq!(clean("... ..."), "Untitled");
         assert_eq!(clean(". .hidden"), "hidden");
         assert_eq!(clean("../escaped"), "escaped");
