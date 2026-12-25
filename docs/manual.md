@@ -1,5 +1,9 @@
 # Ribbon manual
 
+## Add books
+
+**Add books** in the toolbar copies books to the library. Cmd-O does the same. On macOS, the **File** menu has the item **Add Books…**. You can also drop files on the window.
+
 ## Search
 
 The search field accepts words and `field:value` terms.
