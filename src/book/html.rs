@@ -554,6 +554,7 @@ pub struct Style {
     below: Option<f32>,
     height: Option<f32>,
     list: Option<Marker>,
+    quotes: Option<bool>,
     inherit: u8,
 }
 
@@ -577,6 +578,7 @@ const ALIGN: u8 = 4;
 const UPPER: u8 = 8;
 const INDENT: u8 = 16;
 const LIST: u8 = 32;
+const QUOTES: u8 = 64;
 
 /// What a rule or a `style` attribute declares, with the `!important` part of it on its own.
 #[derive(Clone, Copy, Default)]
@@ -635,6 +637,7 @@ impl Style {
             below: later.below.or(self.below),
             height: later.height.or(self.height),
             list: later.list.or(self.list.filter(|_| kept(LIST))),
+            quotes: later.quotes.or(self.quotes.filter(|_| kept(QUOTES))),
             inherit: self.inherit | later.inherit,
         }
     }
@@ -767,6 +770,8 @@ struct Open<'a> {
     blocks: usize,
     height: f32,
     below: f32,
+    /// The mark that ends a `q`.
+    quote: Option<char>,
 }
 
 impl Styles {
@@ -1031,6 +1036,7 @@ fn declared(body: &str) -> Declared {
                 let plain = value.contains("url(") || value.split_whitespace().all(|word| matches!(word, "inside" | "outside"));
                 style.list = if plain { Some(Marker::Bullet) } else { known.or(style.list) };
             }
+            "quotes" => style.quotes = Some(value != "none"),
             _ => {}
         }
     }
@@ -1108,6 +1114,7 @@ fn inherited(name: &str) -> Option<Style> {
         "text-transform" => (UPPER, None),
         "text-indent" => (INDENT, None),
         "list-style" | "list-style-type" => (LIST, None),
+        "quotes" => (QUOTES, None),
         _ => return None,
     };
     Some(Style { inherit, size, ..Style::default() })
@@ -1645,6 +1652,7 @@ impl<'a, 's> Builder<'a, 's> {
             }
             let outer = self.style();
             let computed = style.inside(outer);
+            let quote = if name == "q" && shown && self.skip == 0 && !self.in_title && computed.quotes != Some(false) { self.quote_marks(rest) } else { None };
             let mark_changed = (outer.italic == Some(true), outer.bold == Some(true)) != (computed.italic == Some(true), computed.bold == Some(true));
             if mark_changed {
                 self.close_mark();
@@ -1659,11 +1667,27 @@ impl<'a, 's> Builder<'a, 's> {
                 blocks: self.out.blocks.len(),
                 height: style.height.unwrap_or(0.0),
                 below: style.below.unwrap_or(0.0),
+                quote: quote.map(|(_, end)| end),
             });
             if mark_changed {
                 self.open_mark();
             }
+            if let Some((start, _)) = quote {
+                self.text(start, true);
+            }
         }
+    }
+
+    /// The marks around a `q`, which a reader has to add. A book that types them too gets no second pair.
+    fn quote_marks(&self, rest: Tokens<'a>) -> Option<(&'static str, char)> {
+        let (marks, typed) = if self.open.iter().all(|open| open.name != "q") { (("“", '”'), ['“', '„', '«', '"']) } else { (("‘", '’'), ['‘', '‚', '‹', '\'']) };
+        let first = rest.map_while(|token| match token {
+            Token::Text(text) => Some(html_escape::decode_html_entities(text)),
+            Token::Literal(text) => Some(Cow::Borrowed(text)),
+            Token::Tag(tag) => (tag.name != "q").then_some(Cow::Borrowed("")),
+        }).find(|text| !text.trim().is_empty());
+        let typed = self.text.ends_with(typed) || first.is_some_and(|text| text.trim_start().starts_with(typed));
+        (!typed).then_some(marks)
     }
 
     /// The open element that a new tag ends, as in a list with no `</li>`.
@@ -1737,6 +1761,9 @@ impl<'a, 's> Builder<'a, 's> {
                 "hgroup" => check_grouped = true,
                 _ => {}
             }
+            if let Some(mark) = closed.quote {
+                self.close_quote(mark, closed.blocks);
+            }
         }
         if check_title {
             self.in_title = self.open.iter().any(|o| o.name == "title");
@@ -1754,6 +1781,15 @@ impl<'a, 's> Builder<'a, 's> {
         }
         if mark_changed {
             self.open_mark();
+        }
+    }
+
+    /// Ends a `q` that started before the block `from`. Its last block can be complete.
+    fn close_quote(&mut self, mark: char, from: usize) {
+        if !self.text.is_empty() {
+            self.text.push(mark);
+        } else if let Some(block) = self.out.blocks[from..].last_mut().filter(|block| !block.text.is_empty() && block.kind != Kind::Image) {
+            block.text.push(mark);
         }
     }
 
@@ -2108,6 +2144,10 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     fn flush(&mut self) {
+        // The mark before a `q` with blocks in it goes to the first of them.
+        if matches!(self.text.get(self.marked..).unwrap_or_default().trim_end(), "“" | "‘" | "“‘") && self.open.iter().any(|open| open.quote.is_some()) {
+            return;
+        }
         self.close_mark();
         let href = self.close_link();
         let end = self.text.trim_end().len();
@@ -2685,6 +2725,26 @@ mod tests {
         assert_eq!((spaced("ul { list-style: none }"), spaced("ul { list-style: none; margin: 0 }")), (vec![false, true, false, true], vec![false; 4]));
         let own = blocks("<ol style='list-style: none'><li>i. One</li><li>ii. Two</li></ol>").blocks;
         assert_eq!(own.iter().map(|b| (b.text.as_str(), b.marker)).collect::<Vec<_>>(), [("i. One", 3), ("ii. Two", 4)]);
+    }
+
+    #[test]
+    fn a_q_gets_its_marks() {
+        let read = |page: &str| blocks_with(page, &Styles::parse(".none { quotes: none }"), |name| name).blocks.into_iter().map(|b| b.text).collect::<Vec<_>>();
+        for (page, texts) in [
+            ("<p>He said <q>no</q> twice.</p>", &["He said “no” twice."][..]),
+            ("<p><q>Go,</q> she said. <q>He told me <q>no</q>.</q></p>", &["“Go,” she said. “He told me ‘no’.”"]),
+            ("<p><q><q>No</q> was all.</q></p>", &["“‘No’ was all.”"]),
+            ("<p>He said “<q>no</q>” and <q>&ldquo;yes&rdquo;</q>.</p>", &["He said “no” and “yes”."]),
+            ("<p class='none'>He said <q>no</q>.</p>", &["He said no."]),
+            ("<p>He <q>left.</p><p>Then</p>", &["He “left.”", "Then"]),
+            ("<div><q><p>One.</p><p>Two.</p></q><p>Three.</p></div>", &["“One.", "Two.”", "Three."]),
+            ("<p>“<q>He said <q>no</q>.</q>”</p><ul><li><q><p>One.</p></q></li></ul>", &["“He said ‘no’.”", "• “One.”"]),
+            ("<ul><li><q>No</q></li></ul><p>a<q/>b<span style='display: none'><q>c</q></span></p>", &["• “No”", "ab"]),
+        ] {
+            assert_eq!(read(page), texts, "{page}");
+        }
+        assert_eq!(blocks("<title><q>T</q></title><p>x</p>").title.as_deref(), Some("T"));
+        assert_eq!(blocks("<p>So <q><i>it</i> is</q> <i>now</i></p>").blocks[0].marks, [Mark { range: 6..8, italic: true, bold: false }, Mark { range: 15..18, italic: true, bold: false }]);
     }
 
     #[test]
