@@ -272,6 +272,12 @@ fn cover_files(book: &str) -> [String; 3] {
     [cover_file(book), full_cover_file(book), legacy_cover_file(book)]
 }
 
+/// Git on macOS compares the composed form of each path, and other systems compare the path on the disk.
+fn exclude(path: &str) -> String {
+    let composed = ComposingNormalizerBorrowed::new_nfc().normalize(path);
+    if composed == path { escape_exclude(path) } else { escape_exclude(path) + &escape_exclude(&composed) }
+}
+
 fn escape_exclude(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 2);
     out.push('/');
@@ -871,7 +877,7 @@ fn commit(lib: &Library) -> Result<bool, String> {
     loop {
         let books = lib.db.book_paths().map_err(fail)?;
         export(lib)?;
-        let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
+        let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| exclude(&lib.relative(&file)));
         write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
         let added = run(root, "git", &["add", "-A"]);
         let now: FastSet<_> = lib.db.book_paths().map_err(fail)?.into_iter().collect();
@@ -1129,6 +1135,21 @@ mod tests {
         copy.add_shelf("Attic").unwrap();
         let shelves: Vec<String> = copy.shelves().iter().map(|shelf| fold(shelf)).collect();
         assert_eq!(shelves, ["sea", "to lend", "r\u{e9}cits", "arctic", "attic"]);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_large_book_with_an_accent_stays_out_of_the_commit() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-large-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        for path in ["E\u{301}norme.fb2", "Poe\u{301}sie/big.fb2", "\u{c9}tude.fb2"] {
+            fs::create_dir_all(scratch.join(path).parent().unwrap()).unwrap();
+            fs::File::create(scratch.join(path)).unwrap().set_len(LARGEST + 1).unwrap();
+        }
+        run(&scratch, "git", &["init", "-q", "-b", "main"]).unwrap();
+        commit(&lib).unwrap();
+        assert_eq!(run(&scratch, "git", &["ls-files", "*.fb2"]).unwrap(), "");
         let _ = fs::remove_dir_all(&scratch);
     }
 
