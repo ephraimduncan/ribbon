@@ -1,6 +1,6 @@
 use super::books::{BOOKS, NEW_TESTAMENT, Passage};
 use super::{Picked, Run, Tab, VERSIONS, WIDTH};
-use crate::library::db::{Stroke, Tint};
+use crate::library::db::{Pen, Stroke, Tint};
 use crate::reader::view::{act, bar_rule, block_key, float_panel, running_head, stroke_letter, tab, tint_dot};
 use crate::reader::{BAR_HEIGHT, Reader};
 use crate::state::App;
@@ -213,11 +213,8 @@ fn pen_menu(r: &Reader) -> El {
     let (tint, stroke) = r.pen;
     let colours = Tint::ALL.into_iter().map(|t| {
         tint_dot(t, r.pen).on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            act(s, |r, lib, _| {
-                r.set_pen(lib, (t, stroke));
-                r.bible.mark(&lib.db, Some((t, stroke)));
-            });
-            tx.clear_text_selection();
+            act(s, |r, lib, _| r.set_pen(lib, (t, stroke)));
+            mark(s, Some((t, stroke)), tx);
         })
     });
     let strokes = Stroke::ALL.into_iter().map(|st| stroke_letter(st, r.pen).on_press(move |s: &mut App| act(s, |r, lib, _| r.set_pen(lib, (tint, st)))));
@@ -233,11 +230,17 @@ fn pen_menu(r: &Reader) -> El {
             tx.clear_text_selection();
         }))
         .children(r.bible.picked_a_mark().then(|| {
-            ui::bar_item("menu-remove", "Remove").on_press_tx(|s: &mut App, tx: &mut Tx| {
-                act(s, |r, lib, _| r.bible.mark(&lib.db, None));
-                tx.clear_text_selection();
-            })
+            ui::bar_item("menu-remove", "Remove").on_press_tx(|s: &mut App, tx: &mut Tx| mark(s, None, tx))
         }))
+}
+
+fn mark(s: &mut App, pen: Option<Pen>, tx: &mut Tx) {
+    let mut saved = Ok(());
+    act(s, |r, lib, _| saved = r.bible.mark(&lib.db, pen));
+    if let Err(e) = saved {
+        s.notice = Some(format!("Ribbon could not save the mark. Try again. ({e})"));
+    }
+    tx.clear_text_selection();
 }
 
 fn index(r: &Reader, p: &Palette, open: Tab) -> El {
