@@ -350,10 +350,10 @@ impl App {
             Ok(lib) => {
                 let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(Vec::new()) });
                 match read {
-                    Ok(waiting) if waiting.is_empty() => {}
-                    Ok(waiting) => {
-                        let books = crate::views::plural(waiting.len(), "book has", "books have");
-                        self.notice = Some(format!("{books} no file in the backup. To get the notes back, put the files in the library folder and open Ribbon again: {}", waiting.join(", ")));
+                    Ok(missing) if missing.is_empty() => {}
+                    Ok(missing) => {
+                        let books = crate::views::plural(missing.len(), "book", "books");
+                        self.notice = Some(format!("The backup has no file for {books}. Put the files in the library folder and open Ribbon again: {}", missing.join(", ")));
                     }
                     Err(e) => self.notice = Some(e),
                 }

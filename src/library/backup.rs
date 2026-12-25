@@ -1,5 +1,5 @@
-use super::db::{BookId, Db};
 use super::{DB_NAME, Library};
+use crate::book::{Meta, format_of};
 use crate::hash::{FastMap, FastSet};
 use icu_normalizer::ComposingNormalizerBorrowed;
 use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
@@ -7,12 +7,12 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Vis
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::hash::Hash;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::Command;
 
 pub const RECORDS: &str = "library.json";
@@ -38,11 +38,6 @@ struct Table {
 }
 
 impl Table {
-    fn push(&mut self, row: &ImportRow) {
-        self.order.push(self.order.len());
-        self.vals.extend(self.cols.iter().map(|col| row.get(col).cloned().unwrap_or(Sql::Null)));
-    }
-
     #[inline]
     fn row(&self, idx: usize) -> &[Sql] {
         let ncols = self.cols.len();
@@ -85,9 +80,8 @@ impl Table {
                     out.extend_from_slice(b",\n");
                 }
                 out.extend_from_slice(b"    {\n");
-                // A record that waits for its file can come from a version with fewer columns.
-                for (nth, (ci, (name, val))) in self.cols.iter().zip(row.iter()).enumerate().filter(|(_, (_, val))| **val != Sql::Null).enumerate() {
-                    if nth > 0 {
+                for (ci, (name, val)) in self.cols.iter().zip(row.iter()).enumerate() {
+                    if ci > 0 {
                         out.extend_from_slice(b",\n");
                     }
                     out.extend_from_slice(b"      ");
@@ -293,37 +287,21 @@ pub fn export(lib: &Library) -> Result<(), String> {
         }
     }
 
-    let mut waiting: Vec<ImportRecords> = Vec::new();
-    {
-        let mut stmt = lib.db.conn.prepare_cached("SELECT records FROM waiting ORDER BY path").map_err(fail)?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(fail)? {
-            waiting.push(serde_json::from_str(&row.map_err(fail)?).map_err(fail)?);
-        }
-    }
-
-    let mut books = read_table(lib, "SELECT * FROM books ORDER BY path", &["id", "cover"], false)?;
-    if !waiting.is_empty() {
-        waiting.iter().flat_map(|records| &records.books).for_each(|row| books.push(row));
-        let path = books.cols.iter().position(|col| col == "path").unwrap_or(0);
-        let mut order = std::mem::take(&mut books.order);
-        order.sort_by(|&a, &b| cmp_sql_cell(&books.row(a)[path], &books.row(b)[path], None));
-        books.order = order;
-    }
+    let books = read_table(lib, "SELECT * FROM books ORDER BY path", &["id", "cover"], false)?;
     let searches = read_table(lib, "SELECT name, query FROM searches ORDER BY id", &[], false)?;
     let settings = read_table(lib, "SELECT key, value FROM settings ORDER BY key", &[], false)?;
 
-    let read_child = |table: &str, rows: fn(&ImportRecords) -> &[ImportRow]| -> Result<Table, String> {
+    let read_child = |table: &str| -> Result<Table, String> {
         let mut t = read_table(lib, &format!("SELECT * FROM {table}"), &["id"], true)?;
-        waiting.iter().flat_map(rows).for_each(|row| t.push(row));
         t.sort_by_resolved(&paths, &column_names);
         Ok(t)
     };
 
-    let bookmarks = read_child("bookmarks", |records| &records.bookmarks)?;
-    let cells = read_child("cells", |records| &records.cells)?;
-    let highlights = read_child("highlights", |records| &records.highlights)?;
-    let reading = read_child("reading", |records| &records.reading)?;
-    let tags = read_child("tags", |records| &records.tags)?;
+    let bookmarks = read_child("bookmarks")?;
+    let cells = read_child("cells")?;
+    let highlights = read_child("highlights")?;
+    let reading = read_child("reading")?;
+    let tags = read_child("tags")?;
 
     let mut out = Vec::with_capacity(64 * 1024);
     out.extend_from_slice(b"{\n");
@@ -355,7 +333,7 @@ pub fn export(lib: &Library) -> Result<(), String> {
     let folder = lib.root.join(COVERS);
     fs::create_dir_all(&folder).map_err(fail)?;
     let mut kept = FastSet::default();
-    let mut stmt = lib.db.conn.prepare_cached("SELECT path, cover FROM books WHERE cover IS NOT NULL UNION ALL SELECT path, cover FROM waiting WHERE cover IS NOT NULL").map_err(fail)?;
+    let mut stmt = lib.db.conn.prepare_cached("SELECT path, cover FROM books WHERE cover IS NOT NULL").map_err(fail)?;
     let covers = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(fail)?;
     for row in covers {
         let (path, cover) = row.map_err(fail)?;
@@ -601,231 +579,205 @@ fn pair<'a, T: Copy + Eq + Hash>(paths: impl Iterator<Item = &'a str>, there: &F
     found
 }
 
-/// Puts the records of a backup on the books of the library. A record with no file waits for it.
-/// Returns the paths of the books that wait.
+/// Puts the records of a backup on the books of the library. A book with no file keeps its records and waits for the file.
+/// Returns the paths of the books with no file.
 pub fn import(lib: &Library) -> Result<Vec<String>, String> {
     let text = fs::read_to_string(lib.root.join(RECORDS)).map_err(fail)?;
     let records: ImportRecords = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
+    let conn = &lib.db.conn;
+    let known = |table: &str| -> rusqlite::Result<BTreeSet<String>> {
+        conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |row| row.get(0))?.collect()
+    };
     let paths = || records.books.iter().filter_map(|book| book.get_str("path"));
     let books = lib.db.book_paths().map_err(fail)?;
-    let ids = pair(paths(), &books.iter().map(|(id, path)| (path.as_str(), *id)).collect());
-
+    let mut ids = pair(paths(), &books.iter().map(|(id, path)| (path.as_str(), *id)).collect());
     let folder = lib.root.join(COVERS);
     let files: Vec<String> = fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let names: Vec<String> = paths().flat_map(cover_files).collect();
     let covers = pair(names.iter().map(String::as_str), &files.iter().map(|file| (file.as_str(), file)).collect());
-    let cover_of = |path: &str| cover_files(path).iter().find_map(|name| fs::read(folder.join(covers.get(name.as_str())?)).ok());
-
-    let mut alone: BTreeMap<&str, serde_json::Map<String, Value>> = paths().filter(|path| !ids.contains_key(path)).map(|path| (path, serde_json::Map::new())).collect();
-    if !alone.is_empty() {
-        let all: serde_json::Map<String, Value> = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
-        for (part, rows) in &all {
-            let key = if part == "books" { "path" } else { "book" };
-            for row in rows.as_array().into_iter().flatten() {
-                if let Some(own) = row[key].as_str().and_then(|path| alone.get_mut(path))
-                    && let Some(rows) = own.entry(part).or_insert_with(|| Value::Array(Vec::new())).as_array_mut()
-                {
-                    rows.push(row.clone());
-                }
+    let mut missing = Vec::new();
+    let mut write = || -> rusqlite::Result<()> {
+        {
+            let mut stmt = conn.prepare_cached("INSERT OR IGNORE INTO columns (name) VALUES (?1)")?;
+            for name in &records.columns {
+                stmt.execute([sql_ref(&name.0)])?;
             }
         }
-    }
-    lib.db
-        .transaction(|db| {
-            merge(db, &records, &ids, &cover_of)?;
-            let mut stmt = db.conn.prepare_cached("INSERT OR REPLACE INTO waiting (path, records, cover) VALUES (?1, ?2, ?3)")?;
-            for (path, own) in &alone {
-                stmt.execute(rusqlite::params![path, Value::Object(own.clone()).to_string(), cover_of(path)])?;
-            }
-            Ok(())
-        })
-        .map_err(|e| format!("Could not read {RECORDS}: {e}"))?;
-    Ok(alone.into_keys().map(String::from).collect())
-}
-
-/// Gives new books the records that wait for them.
-pub fn take_waiting(lib: &Library, added: &[BookId]) -> Result<(), String> {
-    let conn = &lib.db.conn;
-    let waiting: Vec<String> = conn.prepare_cached("SELECT path FROM waiting").and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect()).map_err(fail)?;
-    if waiting.is_empty() || added.is_empty() {
-        return Ok(());
-    }
-    let mut books = lib.db.book_paths().map_err(fail)?;
-    books.retain(|(id, _)| added.contains(id));
-    let ids = pair(waiting.iter().map(String::as_str), &books.iter().map(|(id, path)| (path.as_str(), *id)).collect());
-    for (path, id) in ids {
-        let (records, cover): (String, Option<Vec<u8>>) = conn.query_row("SELECT records, cover FROM waiting WHERE path = ?1", [path], |row| Ok((row.get(0)?, row.get(1)?))).map_err(fail)?;
-        let records: ImportRecords = serde_json::from_str(&records).map_err(fail)?;
-        lib.db
-            .transaction(|db| {
-                merge(db, &records, &FastMap::from_iter([(path, id)]), &|_| cover.clone())?;
-                db.conn.execute("DELETE FROM waiting WHERE path = ?1", [path]).map(drop)
-            })
-            .map_err(fail)?;
-    }
-    Ok(())
-}
-
-fn merge(db: &Db, records: &ImportRecords, ids: &FastMap<&str, BookId>, cover_of: &dyn Fn(&str) -> Option<Vec<u8>>) -> rusqlite::Result<()> {
-    let conn = &db.conn;
-    let known = |table: &str| -> rusqlite::Result<BTreeSet<String>> {
-        conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |row| row.get(0))?.collect()
-    };
-    {
-        let mut stmt = conn.prepare_cached("INSERT OR IGNORE INTO columns (name) VALUES (?1)")?;
-        for name in &records.columns {
-            stmt.execute([sql_ref(&name.0)])?;
-        }
-    }
-    {
-        let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO searches (name, query) VALUES (?1, ?2)")?;
-        for search in &records.searches {
-            stmt.execute([search.get_ref("name"), search.get_ref("query")])?;
-        }
-    }
-    {
-        let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)")?;
-        for setting in &records.settings {
-            stmt.execute([setting.get_ref("key"), setting.get_ref("value")])?;
-        }
-    }
-    let column_ids: FastMap<String, i64> = conn
-        .prepare_cached("SELECT name, id FROM columns")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let fields = known("books")?;
-    let mut key_buf: Vec<&str> = Vec::with_capacity(32);
-    let mut last_book_keys: Vec<String> = Vec::new();
-    let mut last_book_cover = false;
-    let mut last_book_sql = String::new();
-    let mut book_stmt: Option<rusqlite::Statement<'_>> = None;
-    let mut val_buf: Vec<ToSqlOutput<'_>> = Vec::with_capacity(32);
-    for book in &records.books {
-        let Some(path) = book.get_str("path") else { continue };
-        let Some(&id) = ids.get(path) else { continue };
-        key_buf.clear();
-        val_buf.clear();
-        for (field, value) in &book.0 {
-            let fname = field.as_ref();
-            if !matches!(fname, "id" | "path" | "cover") && fields.contains(fname) {
-                key_buf.push(fname);
-                val_buf.push(sql_ref(value));
+        {
+            let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO searches (name, query) VALUES (?1, ?2)")?;
+            for search in &records.searches {
+                stmt.execute([search.get_ref("name"), search.get_ref("query")])?;
             }
         }
-        let cover_bytes = cover_of(path);
-        let has_cover = cover_bytes.is_some();
-        if let Some(bytes) = cover_bytes {
-            val_buf.push(ToSqlOutput::Owned(Sql::Blob(bytes)));
+        {
+            let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)")?;
+            for setting in &records.settings {
+                stmt.execute([setting.get_ref("key"), setting.get_ref("value")])?;
+            }
         }
-        if !key_buf.is_empty() || has_cover {
-            val_buf.push(ToSqlOutput::Borrowed(ValueRef::Integer(id)));
-            let same_layout = book_stmt.is_some()
-                && last_book_cover == has_cover
-                && last_book_keys.len() == key_buf.len()
-                && last_book_keys.iter().zip(key_buf.iter()).all(|(a, b)| a == b);
-            if !same_layout {
-                last_book_keys.clear();
-                last_book_keys.extend(key_buf.iter().map(|s| (*s).to_string()));
-                last_book_cover = has_cover;
-                last_book_sql.clear();
-                last_book_sql.push_str("UPDATE books SET ");
-                for (i, k) in key_buf.iter().enumerate() {
-                    if i > 0 {
-                        last_book_sql.push_str(", ");
+        let column_ids: FastMap<String, i64> = conn
+            .prepare_cached("SELECT name, id FROM columns")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let fields = known("books")?;
+        let mut key_buf: Vec<&str> = Vec::with_capacity(32);
+        let mut last_book_keys: Vec<String> = Vec::new();
+        let mut last_book_cover = false;
+        let mut last_book_sql = String::new();
+        let mut book_stmt: Option<rusqlite::Statement<'_>> = None;
+        let mut val_buf: Vec<ToSqlOutput<'_>> = Vec::with_capacity(32);
+        for book in &records.books {
+            let Some(path) = book.get_str("path") else { continue };
+            let id = match ids.get(path) {
+                Some(&id) => id,
+                None if waits(book, path) => {
+                    let id = lib.db.add_book(path, book.get_str("format").unwrap_or_default(), &Meta::default(), (0, 0), None, 0)?;
+                    if !lib.path_from_rel(path).exists() {
+                        missing.push(path.to_string());
                     }
-                    last_book_sql.push_str(k);
-                    last_book_sql.push_str(" = ?");
+                    ids.insert(path, id);
+                    id
                 }
-                if has_cover {
-                    if !key_buf.is_empty() {
-                        last_book_sql.push_str(", ");
-                    }
-                    last_book_sql.push_str("cover = ?");
-                }
-                last_book_sql.push_str(" WHERE id = ?");
-                book_stmt = Some(conn.prepare(&last_book_sql)?);
-            }
-            if let Some(stmt) = &mut book_stmt {
-                stmt.execute(rusqlite::params_from_iter(val_buf.drain(..)))?;
-            }
-        }
-    }
-    drop(book_stmt);
-    let child_tables: [(&str, &[ImportRow]); 5] = [
-        ("tags", &records.tags),
-        ("cells", &records.cells),
-        ("highlights", &records.highlights),
-        ("bookmarks", &records.bookmarks),
-        ("reading", &records.reading),
-    ];
-    let mut last_keys: Vec<String> = Vec::new();
-    let mut last_sql = String::new();
-    for (table, list) in child_tables {
-        let fields = known(table)?;
-        let mut del = conn.prepare(&format!("DELETE FROM {table} WHERE book = ?1"))?;
-        for &id in ids.values() {
-            del.execute([id])?;
-        }
-        last_keys.clear();
-        last_sql.clear();
-        let mut row_stmt: Option<rusqlite::Statement<'_>> = None;
-        'rows: for row in list {
-            let Some(&book) = row.get_str("book").and_then(|path| ids.get(path)) else { continue };
+                None => continue,
+            };
             key_buf.clear();
             val_buf.clear();
-            key_buf.push("book");
-            val_buf.push(ToSqlOutput::Borrowed(ValueRef::Integer(book)));
-            for (field, value) in &row.0 {
+            for (field, value) in &book.0 {
                 let fname = field.as_ref();
-                if matches!(fname, "id" | "book") || !fields.contains(fname) {
-                    continue;
+                if !matches!(fname, "id" | "path" | "cover") && fields.contains(fname) {
+                    key_buf.push(fname);
+                    val_buf.push(sql_ref(value));
                 }
-                let bound = if fname == "col" {
-                    let Some(col_id) = (match value {
-                        Sql::Text(name) => column_ids.get(name.as_str()),
-                        _ => None,
-                    }) else {
-                        continue 'rows;
-                    };
-                    ToSqlOutput::Borrowed(ValueRef::Integer(*col_id))
-                } else {
-                    sql_ref(value)
-                };
-                key_buf.push(fname);
-                val_buf.push(bound);
             }
-            let same_layout = row_stmt.is_some()
-                && last_keys.len() == key_buf.len()
-                && last_keys.iter().zip(key_buf.iter()).all(|(a, b)| a == b);
-            if !same_layout {
-                last_keys.clear();
-                last_keys.extend(key_buf.iter().map(|s| (*s).to_string()));
-                last_sql.clear();
-                last_sql.push_str("INSERT OR REPLACE INTO ");
-                last_sql.push_str(table);
-                last_sql.push_str(" (");
-                for (i, k) in key_buf.iter().enumerate() {
-                    if i > 0 {
-                        last_sql.push_str(", ");
-                    }
-                    last_sql.push_str(k);
-                }
-                last_sql.push_str(") VALUES (");
-                for i in 0..key_buf.len() {
-                    if i > 0 {
-                        last_sql.push_str(", ");
-                    }
-                    last_sql.push('?');
-                }
-                last_sql.push(')');
-                row_stmt = Some(conn.prepare(&last_sql)?);
+            let cover_bytes = cover_files(path).iter().find_map(|name| fs::read(folder.join(covers.get(name.as_str())?)).ok());
+            let has_cover = cover_bytes.is_some();
+            if let Some(bytes) = cover_bytes {
+                val_buf.push(ToSqlOutput::Owned(Sql::Blob(bytes)));
             }
-            if let Some(stmt) = &mut row_stmt {
-                stmt.execute(rusqlite::params_from_iter(val_buf.drain(..)))?;
+            if !key_buf.is_empty() || has_cover {
+                val_buf.push(ToSqlOutput::Borrowed(ValueRef::Integer(id)));
+                let same_layout = book_stmt.is_some()
+                    && last_book_cover == has_cover
+                    && last_book_keys.len() == key_buf.len()
+                    && last_book_keys.iter().zip(key_buf.iter()).all(|(a, b)| a == b);
+                if !same_layout {
+                    last_book_keys.clear();
+                    last_book_keys.extend(key_buf.iter().map(|s| (*s).to_string()));
+                    last_book_cover = has_cover;
+                    last_book_sql.clear();
+                    last_book_sql.push_str("UPDATE books SET ");
+                    for (i, k) in key_buf.iter().enumerate() {
+                        if i > 0 {
+                            last_book_sql.push_str(", ");
+                        }
+                        last_book_sql.push_str(k);
+                        last_book_sql.push_str(" = ?");
+                    }
+                    if has_cover {
+                        if !key_buf.is_empty() {
+                            last_book_sql.push_str(", ");
+                        }
+                        last_book_sql.push_str("cover = ?");
+                    }
+                    last_book_sql.push_str(" WHERE id = ?");
+                    book_stmt = Some(conn.prepare(&last_book_sql)?);
+                }
+                if let Some(stmt) = &mut book_stmt {
+                    stmt.execute(rusqlite::params_from_iter(val_buf.drain(..)))?;
+                }
             }
         }
+        drop(book_stmt);
+        let child_tables: [(&str, &[ImportRow]); 5] = [
+            ("tags", &records.tags),
+            ("cells", &records.cells),
+            ("highlights", &records.highlights),
+            ("bookmarks", &records.bookmarks),
+            ("reading", &records.reading),
+        ];
+        let mut last_keys: Vec<String> = Vec::new();
+        let mut last_sql = String::new();
+        for (table, list) in child_tables {
+            let fields = known(table)?;
+            let mut del = conn.prepare(&format!("DELETE FROM {table} WHERE book = ?1"))?;
+            for &id in ids.values() {
+                del.execute([id])?;
+            }
+            last_keys.clear();
+            last_sql.clear();
+            let mut row_stmt: Option<rusqlite::Statement<'_>> = None;
+            'rows: for row in list {
+                let Some(&book) = row.get_str("book").and_then(|path| ids.get(path)) else { continue };
+                key_buf.clear();
+                val_buf.clear();
+                key_buf.push("book");
+                val_buf.push(ToSqlOutput::Borrowed(ValueRef::Integer(book)));
+                for (field, value) in &row.0 {
+                    let fname = field.as_ref();
+                    if matches!(fname, "id" | "book") || !fields.contains(fname) {
+                        continue;
+                    }
+                    let bound = if fname == "col" {
+                        let Some(col_id) = (match value {
+                            Sql::Text(name) => column_ids.get(name.as_str()),
+                            _ => None,
+                        }) else {
+                            continue 'rows;
+                        };
+                        ToSqlOutput::Borrowed(ValueRef::Integer(*col_id))
+                    } else {
+                        sql_ref(value)
+                    };
+                    key_buf.push(fname);
+                    val_buf.push(bound);
+                }
+                let same_layout = row_stmt.is_some()
+                    && last_keys.len() == key_buf.len()
+                    && last_keys.iter().zip(key_buf.iter()).all(|(a, b)| a == b);
+                if !same_layout {
+                    last_keys.clear();
+                    last_keys.extend(key_buf.iter().map(|s| (*s).to_string()));
+                    last_sql.clear();
+                    last_sql.push_str("INSERT OR REPLACE INTO ");
+                    last_sql.push_str(table);
+                    last_sql.push_str(" (");
+                    for (i, k) in key_buf.iter().enumerate() {
+                        if i > 0 {
+                            last_sql.push_str(", ");
+                        }
+                        last_sql.push_str(k);
+                    }
+                    last_sql.push_str(") VALUES (");
+                    for i in 0..key_buf.len() {
+                        if i > 0 {
+                            last_sql.push_str(", ");
+                        }
+                        last_sql.push('?');
+                    }
+                    last_sql.push(')');
+                    row_stmt = Some(conn.prepare(&last_sql)?);
+                }
+                if let Some(stmt) = &mut row_stmt {
+                    stmt.execute(rusqlite::params_from_iter(val_buf.drain(..)))?;
+                }
+            }
+        }
+        Ok(())
+    };
+    conn.execute_batch("BEGIN").map_err(fail)?;
+    match write() {
+        Ok(()) => conn.execute_batch("COMMIT").map(|()| missing).map_err(fail),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(format!("Could not read {RECORDS}: {e}"))
+        }
     }
-    Ok(())
+}
+
+/// A book with no file waits for it, but not one from the library of another reader: its record has no date.
+fn waits(book: &ImportRow, path: &str) -> bool {
+    let path = Path::new(path);
+    book.get("added").is_some() && format_of(path).is_some() && path.components().all(|part| matches!(part, Component::Normal(_)))
 }
 
 fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
@@ -971,7 +923,6 @@ fn only_books(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::Meta;
     use crate::library::db::{Highlight, Place, Read, Status};
     use serde_json::json;
 
@@ -1067,13 +1018,14 @@ mod tests {
     }
 
     #[test]
-    fn records_with_no_file_stay_in_the_backup_and_wait_for_the_book() {
+    fn a_book_with_no_file_keeps_its_records_and_waits_for_the_file() {
         let scratch = std::env::temp_dir().join(format!("ribbon-backup-waiting-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         let (first, second) = (scratch.join("first"), scratch.join("second"));
         let lib = Library::open(&first).unwrap();
-        for name in ["big.fb2", "small.fb2"] {
-            fs::write(first.join(name), BOOK).unwrap();
+        fs::create_dir_all(first.join("Sea")).unwrap();
+        for path in ["Sea/big.fb2", "small.fb2"] {
+            fs::write(first.join(path), BOOK).unwrap();
         }
         lib.sync(10).unwrap();
         let column = lib.db.add_column("Source").unwrap();
@@ -1086,28 +1038,34 @@ mod tests {
         let records = fs::read_to_string(first.join(RECORDS)).unwrap();
 
         fs::create_dir_all(second.join(COVERS)).unwrap();
-        for name in ["small.fb2", RECORDS, ".ribbon/covers/big.fb2.jpg", ".ribbon/covers/small.fb2.jpg"] {
+        for name in ["small.fb2", RECORDS, ".ribbon/covers/Sea%2Fbig.fb2.jpg", ".ribbon/covers/small.fb2.jpg"] {
             fs::copy(first.join(name), second.join(name)).unwrap();
         }
         let copy = Library::open(&second).unwrap();
         copy.sync(30).unwrap();
-        assert_eq!(import(&copy).unwrap(), ["big.fb2"]);
+        assert_eq!(import(&copy).unwrap(), ["Sea/big.fb2"]);
         export(&copy).unwrap();
         assert_eq!(fs::read_to_string(second.join(RECORDS)).unwrap(), records);
-        assert!(second.join(COVERS).join("big.fb2.jpg").exists());
+        assert!(second.join(".ribbon/covers/Sea%2Fbig.fb2.jpg").exists());
 
-        fs::copy(first.join("big.fb2"), second.join("big.fb2")).unwrap();
+        fs::copy(first.join("Sea/big.fb2"), second.join("big.fb2")).unwrap();
         copy.sync(40).unwrap();
         let books = copy.db.books().unwrap();
+        assert_eq!(books.len(), 2);
         let big = books.iter().find(|book| book.path == "big.fb2").unwrap();
-        assert_eq!((big.added, big.custom.len()), (10, 1));
-        assert_eq!(copy.db.cover(big.id).unwrap().unwrap(), b"big.fb2");
-        let mut notes: Vec<_> = copy.db.highlights(None).unwrap().into_iter().map(|mark| mark.note).collect();
-        notes.sort();
-        assert_eq!(notes, ["big.fb2", "small.fb2"]);
-        export(&copy).unwrap();
-        assert_eq!(fs::read_to_string(second.join(RECORDS)).unwrap(), records);
+        assert_eq!((big.added, big.has_cover, big.custom.len()), (10, true, 1));
+        assert!(copy.db.highlights(None).unwrap().iter().any(|mark| mark.book == big.id && mark.note == "Sea/big.fb2"));
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn only_a_book_of_this_reader_inside_the_library_waits() {
+        let waits = |book: Value| waits(&serde_json::from_value(book.clone()).unwrap(), book["path"].as_str().unwrap());
+        assert!(waits(json!({"path": "Sea/big.fb2", "added": 10})));
+        assert!(!waits(json!({"path": "Sea/big.fb2"})));
+        for path in ["", "../thesis.epub", "Sea/../../thesis.epub", "/thesis.epub", "Sea"] {
+            assert!(!waits(json!({"path": path, "added": 10})), "{path}");
+        }
     }
 
     #[test]
