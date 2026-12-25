@@ -725,6 +725,17 @@ impl Reader {
         page - page % spread.pages
     }
 
+    /// The first place on the right page.
+    fn middle(&self) -> Option<Place> {
+        let (spread, chapter) = (self.spread(), self.place.chapter);
+        if spread.pages < 2 {
+            return None;
+        }
+        let (column, right) = (self.column(chapter), self.local_page(self.place) + 1);
+        let (block, offset) = column.at(right as f32 * spread.height, self.look.line());
+        (right < column.pages(spread.height)).then_some(Place { chapter, block, offset })
+    }
+
     pub fn page_number(&self, place: Place) -> usize {
         let spread = self.spread();
         let local = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
@@ -931,7 +942,8 @@ impl Reader {
     }
 
     pub fn pick(&self, selection: &TextSelection) -> Option<Picked> {
-        let (start, end) = selected(&self.book, &self.flow.borrow(), selection)?;
+        let middle = self.middle();
+        let (start, end) = selected(&self.book, &self.flow.borrow(), middle, selection)?;
         let text = self.text_between(start, end);
         (!text.trim().is_empty()).then_some(Picked { start, end, text })
     }
@@ -1142,16 +1154,22 @@ impl Reader {
 
 const AUTO_SPEED: f32 = 14.0;
 
-/// The places in the book where a selection on the screen starts and ends.
-pub fn selected(book: &Book, flow: &Flow, selection: &TextSelection) -> Option<(Place, Place)> {
+/// The places in the book where a selection on the screen starts and ends. A block that continues on the right page
+/// is there two times, so the words of each page stop at the `middle` of the spread.
+pub fn selected(book: &Book, flow: &Flow, middle: Option<Place>, selection: &TextSelection) -> Option<(Place, Place)> {
     let mut ends = selection.texts().iter().filter(|t| t.is_selected()).filter_map(|t| {
         let (chapter, block) = view::block_in(t.path())?;
         let column = flow.laid(chapter)?;
         let composed = column.blocks.get(block)?.composed(book.chapters.get(chapter)?.blocks.get(block)?);
-        Some([t.range().start, t.range().end].map(|at| Place { chapter, block, offset: composed.source_at(at) }))
+        let [start, end] = [t.range().start, t.range().end].map(|at| Place { chapter, block, offset: composed.source_at(at) });
+        Some(match middle {
+            Some(middle) if t.path().contains("/lines/left-") => (start, end.min(middle)),
+            Some(middle) if t.path().contains("/lines/right-") => (start.max(middle), end),
+            _ => (start, end),
+        })
     });
     let first = ends.next()?;
-    Some((first[0], ends.next_back().unwrap_or(first)[1]))
+    Some((first.0, ends.next_back().unwrap_or(first).1))
 }
 
 /// The part of each block between two places.

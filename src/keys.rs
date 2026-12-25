@@ -668,7 +668,11 @@ mod tests {
             }
         }
         let last = points[points.len() - 1];
-        rt.pointer_up(last.0, last.1);
+        // The user can hold the button for some time before the release.
+        (0..60).for_each(|_| { rt.frame(0.016); });
+        rt.pointer_move(last.0 + 1.0, last.1);
+        rt.frame(0.016);
+        rt.pointer_up(last.0 + 1.0, last.1);
         rt.frame(0.2);
         rt.frame(0.2);
     }
@@ -749,6 +753,18 @@ mod tests {
         assert_eq!(selects(&[right, left, up]), [(0, 0), (6, 1)]);
         assert_eq!(selects(&[left, right, below]), [(1, 1), (3, 3)]);
         assert_eq!(selects(&[left, below, right]), [(1, 1), (6, 1)]);
+        // The two ends are in one paragraph, which goes on from the left page to the right page.
+        let numbers = (0..400).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
+        rewrite(&mut rt, |i| if i == 2 { numbers.clone() } else { "says that a whale is a large fish ".repeat(18) });
+        settle(&mut rt);
+        let [_, top, ..] = rect(&rt, "right-b0-2");
+        let (above, under) = (line(&rt, "left-b0-2", 0), line(&rt, "right-b0-2", ((112.0 - top) / 29.0) as usize));
+        let [down, up] = [[above, under], [under, above]].map(|points| {
+            drag(&mut rt, &points);
+            open(&mut rt).picked.clone().unwrap().text
+        });
+        assert_eq!(down, up);
+        assert!(numbers.contains(&down) && down.len() < 200, "{down}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

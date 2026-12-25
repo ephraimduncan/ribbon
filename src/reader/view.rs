@@ -303,8 +303,12 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
     let top = number as f32 * spread.height;
     let bottom = top + spread.height;
     let first_block = column.tops.partition_point(|&y| y <= top).saturating_sub(1);
-    let lines = |height: f32, prefix: &str| {
-        let mut frame = el().w(spread.column).h(height).clip_soft(0.0);
+    // Text that is aside is out of its frame, so Rune does not find it, but its words stay selected.
+    let lines = |prefix: &str, aside: bool| {
+        let mut frame = el().w(spread.column).h(if aside { 1.0 } else { spread.height }).clip_soft(0.0);
+        if r.reach.both {
+            frame = frame.instant_changes();
+        }
         for i in first_block..column.blocks.len() {
             let y = column.tops[i];
             if y >= bottom {
@@ -312,16 +316,16 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
             }
             let laid = &column.blocks[i];
             if y + laid.height > top {
-                frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
+                frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, if aside { spread.height } else { y - top }));
             }
         }
         frame
     };
     let mut leaf = el().key(format!("{prefix}page")).w(spread.column).h(spread.height).selection_group(!r.reach.both);
     leaf = if r.reach.copied() == Some(prefix) {
-        leaf.child(lines(0.0, prefix).key("lines")).child(lines(spread.height, "copy-").key("copy").absolute(0.0, 0.0).selection_group(true))
+        leaf.child(lines(prefix, true).key("lines")).child(lines("copy-", false).key("copy").absolute(0.0, 0.0).selection_group(true))
     } else {
-        leaf.child(lines(spread.height, prefix).key("lines"))
+        leaf.child(lines(prefix, false).key("lines"))
     };
     leaf.children(floating(r, |start, end| {
         let page_of = |y: f32| ((y + 0.5) / spread.height) as usize;
@@ -335,12 +339,12 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
 }
 
 fn selectable(e: El, r: &Reader) -> El {
-    let (book, flow) = (r.book.clone(), r.flow.clone());
+    let (book, flow, middle) = (r.book.clone(), r.flow.clone(), r.middle());
     let (same_book, same_flow) = (book.clone(), flow.clone());
     // The page shows the first words of a chapter in capitals, so a copy takes the text of the book.
     e.selection_group(true)
-        .selection_copy(move |selection| selected(&book, &flow.borrow(), selection).map(|(start, end)| slices_between(&book, start, end).map(|(b, range)| &b.text[range]).collect::<Vec<_>>().join("\n")))
-        .selection_copy_html(move |selection| selected(&same_book, &same_flow.borrow(), selection).map(|(start, end)| html_between(&same_book, start, end)))
+        .selection_copy(move |selection| selected(&book, &flow.borrow(), middle, selection).map(|(start, end)| slices_between(&book, start, end).map(|(b, range)| &b.text[range]).collect::<Vec<_>>().join("\n")))
+        .selection_copy_html(move |selection| selected(&same_book, &same_flow.borrow(), middle, selection).map(|(start, end)| html_between(&same_book, start, end)))
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
             let crossed = r.reach.follow(change);
