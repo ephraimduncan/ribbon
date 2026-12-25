@@ -116,13 +116,16 @@ impl TextIndex {
                 }
                 put.execute(params![row, b.text, chapter as i64, block as i64, through as i64])?;
                 let heading = matches!(b.kind, Kind::Heading(_));
+                let mut quotation = !heading;
                 for (at, passage) in reference::all(&b.text).filter(|(at, passage)| cites_verses(&b.text[at.start..], passage)) {
-                    let quote = above.filter(|_| !heading && quotes_alone(&b.text, at.clone()));
+                    let alone = quotes_alone(&b.text, at.clone());
+                    quotation &= !alone;
+                    let quote = above.filter(|_| !heading && alone);
                     for (first, last) in passage.runs() {
                         cite.execute(params![row, at.start as i64, at.end as i64, quote, passage.book as i64, passage.chapter, first, last])?;
                     }
                 }
-                above = (!heading).then_some(row);
+                above = quotation.then_some(row);
                 row += 1;
             }
         }
@@ -666,11 +669,11 @@ mod tests {
     #[test]
     fn a_heading_has_no_quotation_and_is_none() {
         let index = index("headings");
-        let mut book = book(&[("One", &["He went home."]), ("Two", &["John 3:16", "John 3:17", "For God sent not his Son to condemn.", "John 3:18"])]);
+        let mut book = book(&[("One", &["He went home."]), ("Two", &["John 3:16", "John 3:17", "For God sent not his Son to condemn.", "John 3:18", "John 3:19"])]);
         book.chapters[1].blocks[0].kind = Kind::Heading(2);
         index.add(&listed(1), &book).unwrap();
         let cites = index.citing(&reference::find("John 3").unwrap()).unwrap();
-        assert_eq!(cites.iter().map(|c| (c.hit.text.as_str(), c.hit.marks.len())).collect::<Vec<_>>(), [("John 3:16", 1), ("John 3:17", 1), ("For God sent not his Son to condemn.", 0)]);
+        assert_eq!(cites.iter().map(|c| (c.hit.text.as_str(), c.hit.marks.len())).collect::<Vec<_>>(), [("John 3:16", 1), ("John 3:17", 1), ("For God sent not his Son to condemn.", 0), ("John 3:19", 1)]);
     }
 
     #[test]
