@@ -1400,6 +1400,7 @@ impl<'a, 's> Builder<'a, 's> {
             "center" => Style { align: Some(Align::Center), ..Style::default() },
             // Old Mobipocket files size their headings with `<font size="5">`.
             "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
+            "img" | "image" => Style { wide: Some(attrs.width == Some("100%")), ..Style::default() },
             _ => Style { align: attrs.align.filter(|a| a.eq_ignore_ascii_case("center")).map(|_| Align::Center), ..Style::default() },
         };
         let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
@@ -1409,7 +1410,7 @@ impl<'a, 's> Builder<'a, 's> {
             style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
         }
         let block = is_block(name);
-        let shown = self.hidden == 0;
+        let shown = self.hidden == 0 && style.display != Some(Display::None);
         let picture = if shown && matches!(name, "img" | "image") {
             let src = attrs.src.or(attrs.xlink_href).or(attrs.l_href).or(attrs.href).and_then(decode_attr).map(Cow::into_owned);
             src.or_else(|| attrs.recindex.and_then(decode_attr).map(|rc| format!("recindex:{}", rc.trim())))
@@ -1469,7 +1470,7 @@ impl<'a, 's> Builder<'a, 's> {
         }
         if let Some(src) = picture {
             let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
-            self.place(Block { kind: Kind::Image, text: alt, align: Align::Center, wide: sheet.plain.over(sheet.important).wide == Some(true) || attrs.width == Some("100%"), image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
+            self.place(Block { kind: Kind::Image, text: alt, align: Align::Center, wide: style.wide == Some(true), image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
             self.start = tag.at + 1;
         }
         if !tag.empty && !is_void(name) {
@@ -2499,6 +2500,16 @@ mod tests {
         assert_eq!(links("<p><a href=http://x.org/>Site</a> text</p>"), [("Site".to_string(), "http://x.org/".to_string())]);
     }
 
+    #[test]
+    fn a_hidden_rule_or_picture_leaves_no_block() {
+        let styles = Styles::parse(".x hr.cut, .no { display: none } .w { width: 100% } .n { width: 20% }");
+        let page = r#"<div class="x"><p>a</p><hr class="cut"/><p>b</p><hr style="display: none"/><hr/><p>c<img class="no" src="1"/>d<img style="display: none" src="2"/>e</p></div>"#;
+        let seen: Vec<_> = blocks_with(page, &styles, |name| name).blocks.into_iter().map(|b| (b.kind, b.text)).collect();
+        assert_eq!(seen, [(Kind::Para, "a".into()), (Kind::Para, "b".into()), (Kind::Break, String::new()), (Kind::Para, "cde".into())]);
+        for (img, wide) in [("style='width: 100%'", true), ("width='100%'", true), ("class='w'", true), ("class='w' style='width: 20%'", false), ("class='n' width='100%'", false), ("", false)] {
+            assert_eq!(blocks_with(&format!("<img src='a' {img}/>"), &styles, |name| name).blocks[0].wide, wide, "{img}");
+        }
+    }
 
 
 
