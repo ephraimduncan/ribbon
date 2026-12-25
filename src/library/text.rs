@@ -419,7 +419,7 @@ fn unmark(marked: &str) -> (String, Vec<Range<usize>>) {
 const BEFORE: usize = 80;
 const LENGTH: usize = 260;
 
-/// A part of the text around the first mark, at most about `LENGTH` bytes, cut at spaces. The marks move with it.
+/// A part of the text around the first mark, at most about `LENGTH` bytes, cut at spaces. The marks move with it, and a mark that is too long is cut too.
 fn clip(text: &str, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     let first = marks.first().map_or(0, |m| m.start);
     let (mut from, mut to) = (0, text.len());
@@ -430,14 +430,14 @@ fn clip(text: &str, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
         }
         to = floor(text, (from + LENGTH).min(text.len()));
         if to < text.len() {
-            let end = marks.first().map_or(from, |m| m.end);
-            to = text[..to].rfind(char::is_whitespace).filter(|&at| at >= end).unwrap_or(to);
+            let least = marks.first().map_or(from, |m| if m.end <= to { m.end } else { m.start });
+            to = text[..to].rfind(char::is_whitespace).filter(|&at| at >= least).unwrap_or(to);
         }
     }
     let lead = if from > 0 { "…" } else { "" };
     let tail = if to < text.len() { "…" } else { "" };
     let clipped = format!("{lead}{}{tail}", text[from..to].replace('\n', " "));
-    let marks = marks.iter().filter(|m| m.start >= from && m.end <= to).map(|m| m.start - from + lead.len()..m.end - from + lead.len()).collect();
+    let marks = marks.iter().filter(|m| m.start >= from && m.start < to).map(|m| m.start - from + lead.len()..m.end.min(to) - from + lead.len()).collect();
     (clipped, marks)
 }
 
@@ -568,6 +568,13 @@ mod tests {
         assert!(hit.text.len() < 300);
         assert_eq!(marked(hit), ["anointing"]);
         assert_eq!(&text[hit.place.offset..hit.place.offset + 9], "anointing");
+
+        let phrase = "whenever hypos ".repeat(20);
+        let text = format!("{}{phrase}then to sea.", "word ".repeat(60));
+        index.add(&listed(1), &book(&[("One", &[&text])])).unwrap();
+        let hit = &index.search(&format!("\"{phrase}\""), 1).unwrap()[0].hits[0];
+        let shown = marked(hit)[0];
+        assert!(hit.text == format!("…{}{shown}…", "word ".repeat(15)) && (shown.ends_with("hypos") || shown.ends_with("whenever")), "{}", hit.text);
     }
 
     #[test]
