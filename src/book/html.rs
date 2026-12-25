@@ -1152,7 +1152,7 @@ fn read_tokens<'a>(mut all: Tokens<'a>, styles: &Styles, rename: impl Fn(&str) -
             Token::Text(text) => b.text(text, false),
             Token::Literal(text) => b.text(text, true),
             Token::Tag(tag) => {
-                if !tag.close && tag.name == "div" && !b.text.is_empty() {
+                if !tag.close && !tag.empty && tag.name == "div" && !b.text.is_empty() {
                     let mut peek = all;
                     if matches!(peek.next(), Some(Token::Tag(next)) if next.close && next.name == "div") {
                         b.waiting.extend(tag.attr("id"));
@@ -1182,7 +1182,7 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
             Token::Text(text) => b.text(text, false),
             Token::Literal(text) => b.text(text, true),
             Token::Tag(tag) => {
-                if !tag.close && tag.name == "div" && !b.text.is_empty() {
+                if !tag.close && !tag.empty && tag.name == "div" && !b.text.is_empty() {
                     let mut peek = tok;
                     if matches!(peek.next(), Some(Token::Tag(next)) if next.close && next.name == "div") {
                         b.waiting.extend(tag.attr("id"));
@@ -2247,6 +2247,15 @@ mod tests {
         let p = blocks("<p>Before <img src=\"../images/map.jpeg\" alt=\"A map\"/> after</p><svg><image xlink:href=\"cover.jpg\"/></svg>");
         let seen: Vec<_> = p.blocks.iter().map(|b| (b.kind, b.text.as_str(), b.image.as_deref())).collect();
         assert_eq!(seen, [(Kind::Para, "Before", None), (Kind::Image, "A map", Some("../images/map.jpeg")), (Kind::Para, "after", None), (Kind::Image, "", Some("cover.jpg"))]);
+    }
+
+    #[test]
+    fn a_closed_div_leaves_the_close_tag_to_the_div_around_it() {
+        let page = r#"<div style="text-align: center">Title<div class="clear"/></div><p>Body</p>"#;
+        for p in [blocks(page), read_with_embedded(page, &Styles::default())] {
+            let seen: Vec<_> = p.blocks.iter().map(|b| (b.text.as_str(), b.align)).collect();
+            assert_eq!(seen, [("Title", Align::Center), ("Body", Align::Start)]);
+        }
     }
 
     #[test]
