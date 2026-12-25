@@ -938,7 +938,8 @@ pub fn last(root: &Path) -> Option<i64> {
 
 pub fn save(lib: &Library, now: i64) -> Result<(), String> {
     commit(lib)?;
-    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"]).map_err(|why| if why.contains("could not read Username") { SIGN_IN.to_string() } else { why })?;
+    let refused = ["could not read Username", "could not read Password", "Authentication failed"];
+    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"]).map_err(|why| if refused.iter().any(|said| why.contains(said)) { SIGN_IN.to_string() } else { why })?;
     write_if_changed(&lib.root.join(LAST), now.to_string().as_bytes())
 }
 
