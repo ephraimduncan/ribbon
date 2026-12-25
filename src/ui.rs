@@ -223,7 +223,7 @@ pub fn bar_item(key: &'static str, title: &str) -> El {
 pub fn sheet(key: &'static str, width: f32, body: El, buttons: El) -> El {
     let p = Palette::day();
     // The scroll area cuts off what is outside it, so it has room for the focus rings.
-    let body = body.pt(SHEET_PAD).pb(4.0).px(SHEET_PAD).shrink().min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(16.0);
+    let body = col().child(body.pt(SHEET_PAD).pb(4.0).px(SHEET_PAD)).shrink().min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(16.0);
     let card = col().key(key).w(width).pb(SHEET_PAD).gap(16.0).shrink().min_h(0.0).radius(RADIUS_SHEET).fill(p.wall).child(body).child(buttons.px(SHEET_PAD));
     dialog(card, |s: &mut App| s.sheet = None)
 }
