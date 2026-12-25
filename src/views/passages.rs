@@ -24,7 +24,7 @@ pub(super) fn page(s: &App, p: &Palette) -> El {
     let Some(t) = &s.text else {
         return super::library::main("text", 28.0).child(words("Ribbon reads the text of the books when the library opens.", p));
     };
-    let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of);
+    let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of).shrink();
     let toolbar = row().key("toolbar").h(32.0).center_y().gap(12.0).window_drag().child(field).child(shelf_choice(t, p));
     let body = match &t.found {
         _ if t.words.text.trim().is_empty() => welcome(s, t, p),
@@ -129,8 +129,8 @@ fn group(s: &App, t: &TextSearch, book: &BookRow, hits: Vec<(&Hit, Option<String
         ui::pressable(row().key(format!("text-more-{id}")).role("button").label(&title).h(28.0).px(10.0).ml(-10.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(ui::label(title, p)))
             .on_press(move |s: &mut App| text_search::open_book(s, id))
     });
-    let passages = col().w(600.0).gap(16.0).children(hits.into_iter().map(|(hit, cite)| passage(hit, cite, p))).children(more);
-    row().key(format!("text-{id}")).gap(40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(passages)
+    let passages = col().grow(1.0).min_w(280.0).max_w(600.0).gap(16.0).children(hits.into_iter().map(|(hit, cite)| passage(hit, cite, p))).children(more);
+    row().key(format!("text-{id}")).flex_wrap().gaps(20.0, 40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(passages)
 }
 
 fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
@@ -150,7 +150,7 @@ fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
 
 fn nothing(title: &str, more: &str, p: &Palette) -> El {
     col().key("text-nothing").max_w(560.0).pt(8.0).gap(8.0)
-        .child(text(title).font(face(20.0, 400.0, 28.0)).color(p.ink))
+        .child(text(title).font(face(20.0, 400.0, 28.0)).color(p.ink).w_full().wrap())
         .child(words(more, p))
 }
 

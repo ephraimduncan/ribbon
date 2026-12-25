@@ -556,8 +556,8 @@ fn highlights(s: &App, p: &Palette) -> El {
                             .child(text(&book.title).font(face(15.0, 500.0, 20.0)).color(p.ink).max_w(224.0).truncate())
                             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label).max_w(224.0).truncate())
                             .child(text(plural(mark_indices.len(), "highlight", "highlights")).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
-                    let quotes = col().w(600.0).gap(24.0).children(mark_indices.iter().map(|&idx| quote(&s.data.highlights[idx], &p)));
-                    row().key(format!("highlights-{}", book.id)).gap(40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(quotes)
+                    let quotes = col().grow(1.0).min_w(280.0).max_w(600.0).gap(24.0).children(mark_indices.iter().map(|&idx| quote(&s.data.highlights[idx], &p)));
+                    row().key(format!("highlights-{}", book.id)).flex_wrap().gaps(20.0, 40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(quotes)
                 })
             },
         );
