@@ -644,7 +644,7 @@ fn follow(s: &mut App, target: &str, tx: &mut Tx) {
 }
 
 fn scrolled(r: &Reader, p: &Palette) -> El {
-    let offset = r.scroll.clone();
+    let (offset, end) = (r.scroll.clone(), r.scroll_end.clone());
     let total = r.rows();
     let rows = selectable(col().key("rows").w_full().growth(GrowthSpec::default()))
         .virtual_rows_version(r.row.id)
@@ -681,7 +681,10 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             changed
         });
     let sheet = col().key("page").grow(1.0).min_w(0.0).min_h(0.0).pt(SCROLL_TOP).child(rows).scroll(ScrollSpec::default())
-        .on_scroll_offset(move |at: ScrollPos| offset.set(at.offset[1]))
+        .on_scroll_offset(move |at: ScrollPos| {
+            offset.set(at.offset[1]);
+            end.set(at.max[1]);
+        })
         .on_wheel(|s: &mut App, _, tx: &mut Tx| {
             match s.reader.as_mut().filter(|r| r.auto) {
                 Some(r) => r.pause(),

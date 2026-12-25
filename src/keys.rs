@@ -292,6 +292,51 @@ mod tests {
         rt.frame(0.2);
     }
 
+    fn run(rt: &mut Runtime<App>, clock: &mut f64, seconds: f64) {
+        for _ in 0..(seconds / 0.05) as usize {
+            *clock += 0.05;
+            rt.update(|s, tx| {
+                s.reader.as_mut().unwrap().tick(*clock, tx);
+            });
+            rt.frame(0.05);
+        }
+    }
+
+    #[test]
+    fn auto_scroll_starts_at_the_place_follows_a_jump_and_stops_at_the_end() {
+        let (dir, mut rt) = reading("auto", Layout::Pages);
+        let clock = &mut 0.0;
+        run(&mut rt, clock, 0.2);
+        let r = open(&mut rt);
+        (r.look.layout, r.auto) = (Layout::AutoScroll, true);
+        r.retype();
+        r.jump = Some(r.place);
+        rt.invalidate();
+        rt.frame(0.05);
+        run(&mut rt, clock, 1.0);
+        assert_eq!(open(&mut rt).place.block, 80);
+        let before = open(&mut rt).scroll.get();
+        run(&mut rt, clock, 5.0);
+        let moved = open(&mut rt).scroll.get() - before;
+        assert!((60.0..80.0).contains(&moved), "{moved}");
+
+        open(&mut rt).go(Place { block: 150, ..Place::default() });
+        run(&mut rt, clock, 1.0);
+        assert!(open(&mut rt).auto);
+        assert_eq!(open(&mut rt).place.block, 150);
+
+        for _ in 0..40 {
+            rt.wheel(700.0, 500.0, -400.0);
+            rt.frame(0.05);
+        }
+        press(&mut rt, Key::Text(" ".into()), false);
+        run(&mut rt, clock, 1.0);
+        assert!(!open(&mut rt).auto);
+        press(&mut rt, Key::Command('f'), false);
+        assert!(open(&mut rt).panel.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_jump_shows_the_line_of_the_place() {
         let (dir, mut rt) = reading("line", Layout::Scroll);

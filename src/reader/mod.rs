@@ -204,6 +204,7 @@ pub struct Reader {
     pub swipe: f32,
     pub window: Cell<(f32, f32)>,
     pub scroll: Rc<Cell<f32>>,
+    pub scroll_end: Rc<Cell<f32>>,
     pub jump: Option<Place>,
     pub starts: Vec<usize>,
     total_rows: usize,
@@ -221,6 +222,7 @@ pub struct Reader {
     bottom: usize,
     saved: Cell<i64>,
     last_tick: f64,
+    last_end: f32,
     pictures: RefCell<Pictures>,
     waker: Option<Waker>,
 }
@@ -424,6 +426,7 @@ impl Reader {
             swipe: 0.0,
             window: Cell::new(init_window),
             scroll: Rc::new(Cell::new(0.0)),
+            scroll_end: Rc::new(Cell::new(f32::INFINITY)),
             jump: Some(place),
             starts,
             total_rows,
@@ -436,6 +439,7 @@ impl Reader {
             toc_sorted,
             publisher,
             last_tick: 0.0,
+            last_end: f32::INFINITY,
             pictures: RefCell::default(),
             waker,
         };
@@ -1075,12 +1079,21 @@ impl Reader {
             changed = true;
         }
         if self.look.layout == Layout::Scroll || self.look.layout == Layout::AutoScroll {
-            if let Some(place) = self.jump.take() {
+            let end = self.scroll_end.get();
+            let still = std::mem::replace(&mut self.last_end, end) == end;
+            let jump = self.jump.take();
+            if let Some(place) = jump {
                 self.scroll_to(place, SCROLL_TOP, tx);
+            } else if still && self.scroll.get() >= end {
+                self.auto = false;
             }
             if self.auto && self.look.layout == Layout::AutoScroll {
-                self.scroll.set(self.scroll.get() + AUTO_SPEED * step as f32);
-                tx.scroll_to_instant("page", 0.0, self.scroll.get());
+                // After a jump, `scroll` is not new yet. Then Rune measures the rows around the place, which moves
+                // the offset, and a step in the same frame would undo that.
+                if jump.is_none() && still {
+                    self.scroll.set(self.scroll.get() + AUTO_SPEED * step as f32);
+                    tx.scroll_to_instant("page", 0.0, self.scroll.get());
+                }
                 tx.wake_after(std::time::Duration::from_millis(8));
             }
         }
