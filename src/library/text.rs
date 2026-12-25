@@ -138,20 +138,25 @@ impl TextIndex {
     /// The books that answer the words, with the most answers first, and the best `per_book` answers in each.
     pub fn search(&self, words: &str, per_book: usize) -> rusqlite::Result<Vec<BookHits>> {
         let Some(asked) = expression(words) else { return Ok(Vec::new()) };
-        let mut best = self.conn.prepare_cached(&format!(
-            "SELECT id, count FROM (
-                SELECT id, row_number() OVER books AS n, count(*) OVER books AS count, min(score) OVER books AS top FROM (
-                    SELECT rowid AS id, bm25(blocks) AS score FROM blocks WHERE blocks MATCH ?1
-                ) WINDOW books AS (PARTITION BY id >> {BOOK_BITS} ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
-            ) WHERE n <= ?2 ORDER BY count DESC, top, id >> {BOOK_BITS}, n"
+        // One pass finds the best rows, and a second pass reads their text. CROSS JOIN keeps SQLite from a look-up of each best row, which would read the whole list of a prefix each time.
+        let mut find = self.conn.prepare_cached(&format!(
+            "WITH best AS MATERIALIZED (
+                SELECT id, n, count, top FROM (
+                    SELECT id, row_number() OVER books AS n, count(*) OVER books AS count, min(score) OVER books AS top FROM (
+                        SELECT rowid AS id, bm25(blocks) AS score FROM blocks WHERE blocks MATCH ?1
+                    ) WINDOW books AS (PARTITION BY id >> {BOOK_BITS} ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                ) WHERE n <= ?2
+            )
+            SELECT id, count, chapter, block, through, highlight(blocks, 0, char(1), char(2)) FROM blocks CROSS JOIN best ON id = blocks.rowid
+            WHERE blocks MATCH ?1 ORDER BY count DESC, top, id >> {BOOK_BITS}, n"
         ))?;
-        let rows: Vec<(i64, i64)> = best.query_map(params![asked, per_book as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut rows = find.query(params![asked, per_book as i64])?;
         let mut found: Vec<BookHits> = Vec::new();
-        for (row, count) in rows {
-            let hit = self.hit(&asked, row)?;
+        while let Some(r) = rows.next()? {
+            let hit = self.marked_hit(r.get(0)?, r.get(2)?, r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?)?;
             match found.last_mut() {
                 Some(last) if last.book == hit.book => last.hits.push(hit),
-                _ => found.push(BookHits { book: hit.book, count: count as usize, hits: vec![hit] }),
+                _ => found.push(BookHits { book: hit.book, count: r.get::<_, i64>(1)? as usize, hits: vec![hit] }),
             }
         }
         Ok(found)
@@ -234,14 +239,6 @@ impl TextIndex {
 
     pub fn optimize(&self) -> rusqlite::Result<()> {
         self.conn.execute("INSERT INTO blocks (blocks) VALUES ('optimize')", []).map(drop)
-    }
-
-    fn hit(&self, asked: &str, row: i64) -> rusqlite::Result<Hit> {
-        let (chapter, block, through, marked): (i64, i64, i64, String) = self
-            .conn
-            .prepare_cached("SELECT chapter, block, through, highlight(blocks, 0, char(1), char(2)) FROM blocks WHERE blocks MATCH ?1 AND rowid = ?2")?
-            .query_row(params![asked, row], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        self.marked_hit(row, chapter, block, through, &marked)
     }
 
     fn marked_hit(&self, row: i64, chapter: i64, block: i64, through: i64, marked: &str) -> rusqlite::Result<Hit> {
@@ -542,6 +539,16 @@ mod tests {
         let found = index.search("faith", 2).unwrap();
         assert_eq!(found.iter().map(|b| (b.book, b.count, b.hits.len())).collect::<Vec<_>>(), [(2, 3, 2), (1, 1, 1)]);
         assert_eq!(index.hits_in(2, "faith").unwrap().iter().map(|hit| hit.place.block).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_best_answer_comes_first_in_a_book_and_between_books_with_as_many() {
+        let index = index("top");
+        let long = "Faith comes by hearing, and hearing by the word.";
+        index.add(&listed(1), &book(&[("One", &[long, "Faith and works."])])).unwrap();
+        index.add(&listed(2), &book(&[("One", &[long, "Faith."])])).unwrap();
+        let found = index.search("faith", 2).unwrap();
+        assert_eq!(found.iter().map(|b| (b.book, b.hits.iter().map(|hit| hit.place.block).collect())).collect::<Vec<(BookId, Vec<usize>)>>(), [(2, vec![1, 0]), (1, vec![1, 0])]);
     }
 
     #[test]
