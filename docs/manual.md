@@ -48,6 +48,7 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 | Space (auto-scroll layout) | Start or stop the scroll |
 | Cmd-Z | Remove the last highlight |
 | Cmd-[ | Go back to the page that you left with a link, the contents or the search |
+| Cmd-D | Add a bookmark to the page, or remove it |
 | Cmd-F | Search in the book |
 | Cmd-Shift-F | Start or stop the zen mode |
 | Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |

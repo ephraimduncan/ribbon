@@ -723,10 +723,26 @@ pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) 
 fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
     move |s: &mut App, tx: &mut Tx| {
         go(s, tx, |r| r.leap(place));
-        if let Some(r) = s.reader.as_mut().filter(|r| r.back.is_some() && !r.zen) {
-            r.show_bar();
-            r.leave_bar(tx.clock(), tx);
+        if let Some(r) = s.reader.as_mut().filter(|r| r.back.is_some()) {
+            glimpse_bar(r, tx);
         }
+    }
+}
+
+/// A scroll has no ribbon on the page, so the toolbar shows the change.
+pub fn bookmark(s: &mut App, tx: &mut Tx) {
+    act(s, |r, lib, now| {
+        r.toggle_bookmark(lib, now);
+        if !r.look.pages() {
+            glimpse_bar(r, tx);
+        }
+    });
+}
+
+fn glimpse_bar(r: &mut Reader, tx: &mut Tx) {
+    if !r.zen {
+        r.show_bar();
+        r.leave_bar(tx.clock(), tx);
     }
 }
 
