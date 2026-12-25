@@ -1,3 +1,4 @@
+use super::stats::grouped;
 use super::{cover, plural};
 use crate::library::db::{BookId, BookRow};
 use crate::library::text::{Hit, Progress};
@@ -35,6 +36,11 @@ pub(super) fn page(s: &App, p: &Palette) -> El {
 
 fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
     let books = s.data.books.len();
+    let all = match books {
+        0 => "your books".to_string(),
+        1 => "your book".to_string(),
+        n => format!("all {n} books"),
+    };
     let lead = "Ribbon finds each paragraph that has all of your words, in their other forms too: pray also finds prayed and praying. Select a place to open the book there.";
     let italics = ["pray ", "prayed", "praying"].iter().filter_map(|w| lead.find(w).map(|at| Span::new(at, at + w.trim().len()).italic())).collect();
     let examples = col().pt(20.0).children(EXAMPLES.iter().map(|&(shown, ask, what)| {
@@ -48,10 +54,12 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
     let state = match t.reading() {
         Progress { done, total, .. } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
         Progress { failed, .. } if failed > 0 => format!("Ribbon could not read {failed} of {}. It tries again when you open the library.", plural(books, "book", "books")),
-        _ => format!("Ribbon has read all {}, {:.1} million words.", plural(books, "book", "books"), words_read as f64 / 1e6),
+        _ if books == 0 => String::new(),
+        _ if words_read < 1_000_000 => format!("Ribbon has read {all}, {} words.", grouped(words_read as i64)),
+        _ => format!("Ribbon has read {all}, {:.1} million words.", words_read as f64 / 1e6),
     };
     col().key("text-welcome").max_w(620.0).pt(36.0).gap(12.0)
-        .child(text(format!("Search the words of all {}.", plural(books, "book", "books"))).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
+        .child(text(format!("Search the words of {all}.")).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
         .child(rich(lead, italics).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap())
         .child(examples)
         .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
