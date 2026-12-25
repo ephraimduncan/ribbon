@@ -206,7 +206,7 @@ impl Package {
                     }
                     "dc:description" => p.meta.description = html::squash(&html::blocks(&value).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
                     "dc:date" if p.meta.published.is_empty() => p.meta.published = value.chars().take(4).collect(),
-                    "dc:language" => p.meta.language = value,
+                    "dc:language" if p.meta.language.is_empty() => p.meta.language = value,
                     "dc:subject" => p.meta.tags.push(value),
                     "role" => {
                         if let Some(target) = refines.filter(|r| !r.is_empty()) {
@@ -485,6 +485,11 @@ mod tests {
             let meta = meta(&format!("<dc:title/><dc:description>{source}</dc:description><meta property='x'/><dc:title>A <i>Whale</i><br/>Tale</dc:title>"));
             assert_eq!((meta.description.as_str(), meta.title.as_str()), (text, "A Whale Tale"), "{source}");
         }
+    }
+
+    #[test]
+    fn the_first_language_is_that_of_the_book() {
+        assert_eq!(meta("<dc:language>en</dc:language><dc:language>la</dc:language>").language, "en");
     }
 
     #[test]
