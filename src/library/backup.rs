@@ -967,7 +967,7 @@ fn keep_out(root: &Path) -> Result<(), String> {
 }
 
 /// GitHub refuses each push that has a commit with a file it does not take, also when a later commit removes the file.
-/// Only commits of Ribbon go. Those of the user stay.
+/// Only the commits of Ribbon after the last one of the user go.
 fn undo_large_commits(root: &Path) -> Result<(), String> {
     if run(root, "git", &["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
         return Ok(());
@@ -976,9 +976,9 @@ fn undo_large_commits(root: &Path) -> Result<(), String> {
     if !new.lines().any(|object| object.starts_with('~')) {
         return Ok(());
     }
-    let messages = run(root, "git", &["log", "--no-show-signature", "--format=%s", "HEAD", "--not", "--remotes=origin"])?;
-    if messages.lines().any(|message| message != MESSAGE) {
-        return Ok(());
+    let commits = run(root, "git", &["log", "--no-show-signature", "--format=%H %s", "HEAD", "--not", "--remotes=origin"])?;
+    if let Some((commit, _)) = commits.lines().filter_map(|line| line.split_once(' ')).find(|(_, message)| *message != MESSAGE) {
+        return run(root, "git", &["reset", "-q", "--soft", commit]).map(drop);
     }
     let branch = run(root, "git", &["symbolic-ref", "--short", "HEAD"])?;
     match run(root, "git", &["merge-base", "HEAD", &format!("refs/remotes/origin/{}", branch.trim())]) {
@@ -1301,8 +1301,8 @@ mod tests {
         let root = scratch.join("library");
         let git = |args: &[&str]| run(&root, "git", args).unwrap();
         let grow = |name: &str| fs::File::create(root.join(name)).unwrap().set_len(105_000_000).unwrap();
-        let commit_all = |message: &str| {
-            git(&["add", "-A", "-f"]);
+        let commit_as = |message: &str, files: &str| {
+            git(&["add", "-f", files]);
             git(&["-c", "user.name=Ada", "-c", "user.email=ada@localhost", "commit", "--no-gpg-sign", "-q", "-m", message]);
         };
         let files = |commit: &str| run(&root, "git", &["ls-tree", "-r", "--name-only", "-z", commit]).unwrap().replace('\0', "\n");
@@ -1314,7 +1314,7 @@ mod tests {
         git(&["remote", "add", "origin", "../remote.git"]);
 
         grow("talk.mp3");
-        commit_all(MESSAGE);
+        commit_as(MESSAGE, "-A");
         assert!(files("HEAD").contains("library.db\n"));
         save(&lib, 10).unwrap();
         assert_eq!(git(&["rev-list", "--count", "origin/main"]), "1\n", "the first commit had the large file");
@@ -1322,7 +1322,7 @@ mod tests {
 
         grow("Sea/Atlas/[Map] caf\u{e9}.pdf");
         fs::write(root.join(".gitignore"), "!*.mp3\n").unwrap();
-        commit_all(MESSAGE);
+        commit_as(MESSAGE, "-A");
         fs::write(root.join("notes.txt"), "new").unwrap();
         save(&lib, 20).unwrap();
         assert_eq!(git(&["rev-list", "--count", "origin/main"]), "2\n", "a pushed commit stays");
@@ -1330,9 +1330,15 @@ mod tests {
         assert!(root.join("talk.mp3").exists() && root.join("Sea/Atlas/[Map] caf\u{e9}.pdf").exists());
         assert!(!commit(&lib).unwrap());
 
-        commit_all("My own commit");
+        fs::write(root.join("mine.txt"), "mine").unwrap();
+        commit_as("My own commit", "mine.txt");
+        commit_as(MESSAGE, "-A");
+        save(&lib, 30).unwrap();
+        assert_eq!(git(&["log", "-1", "--format=%s", "origin/main"]), "My own commit\n", "only the commit of Ribbon goes");
+
+        commit_as("My own commit", "-A");
         assert!(commit(&lib).unwrap());
-        assert_eq!(git(&["rev-list", "--count", "HEAD"]), "4\n", "a commit of the user stays");
+        assert_eq!(git(&["rev-list", "--count", "HEAD"]), "5\n", "a commit of the user stays");
         let _ = fs::remove_dir_all(&scratch);
     }
 
