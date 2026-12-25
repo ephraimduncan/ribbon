@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 
@@ -736,8 +737,17 @@ fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
     Err(format!("{program} {}: {}", args[0], said.lines().last().unwrap_or("it failed").trim()))
 }
 
-pub fn is_on(root: &Path) -> bool {
+fn has_origin(root: &Path) -> bool {
     root.join(".git").exists() && run(root, "git", &["remote", "get-url", "origin"]).is_ok()
+}
+
+fn has_records(root: &Path) -> bool {
+    fs::read_to_string(root.join(RECORDS)).is_ok_and(|text| text.contains("\"books\""))
+}
+
+/// The library can be in a git repository of something else, and that one gets no backup.
+pub fn is_on(root: &Path) -> bool {
+    has_origin(root) && (root.join(LAST).exists() || has_records(root))
 }
 
 /// A link in a repository can point at a file outside the library, and Ribbon would write there.
@@ -751,9 +761,28 @@ fn refuse_links(root: &Path) -> Result<(), String> {
     }
 }
 
+fn ignore_database(root: &Path) -> Result<(), String> {
+    let file = root.join(".gitignore");
+    let mut text = match fs::read_to_string(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        read => read.map_err(|e| format!("Could not read {}: {e}", file.display()))?,
+    };
+    for name in DB_FILES.into_iter().chain([".DS_Store"]) {
+        if !text.lines().any(|line| line == name) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(name);
+            text.push('\n');
+        }
+    }
+    write_if_changed(&file, text.as_bytes())
+}
+
 fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
     refuse_links(root)?;
+    ignore_database(root)?;
     export(lib)?;
     let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
     write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
@@ -784,11 +813,13 @@ pub fn save(lib: &Library, now: i64) -> Result<(), String> {
 
 pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     let root = &lib.root;
+    if has_origin(root) && !is_on(root) {
+        return Err("The library folder is a git repository that Ribbon did not make, so Ribbon does not push to it. To make a backup, run git remote remove origin in that folder, then try again.".into());
+    }
     run(root, "gh", &["auth", "status"]).map_err(|e| if e.starts_with("Could not run") { "Ribbon uses the GitHub tool, gh, for the backup. Install it from cli.github.com.".to_string() } else { "Sign in to GitHub first: run gh auth login in a terminal.".to_string() })?;
     if !root.join(".git").exists() {
         run(root, "git", &["init", "-q", "-b", "main"])?;
     }
-    write_if_changed(&root.join(".gitignore"), format!("{DB_NAME}\n{DB_NAME}-journal\n{DB_NAME}-wal\n{DB_NAME}-shm\n.DS_Store\n").as_bytes())?;
     commit(lib)?;
     if is_on(root) {
         return save(lib, now);
@@ -796,7 +827,10 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     let made = run(root, "gh", &["repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"]);
     match made {
         Err(why) if why.contains("already exists") => {
-            let address = run(root, "gh", &["repo", "view", name, "--json", "sshUrl", "--jq", ".sshUrl"])?;
+            let about = run(root, "gh", &["repo", "view", name, "--json", "isPrivate,sshUrl", "--jq", ".isPrivate, .sshUrl"])?;
+            let Some(address) = about.strip_prefix("true\n") else {
+                return Err(format!("GitHub has a repository called {name} that is not private. Make it private or choose another name."));
+            };
             run(root, "git", &["remote", "add", "origin", address.trim()])?;
             if run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).is_err() {
                 let _ = run(root, "git", &["remote", "remove", "origin"]);
@@ -812,7 +846,11 @@ pub fn restore(repository: &str, into: &Path, books_only: bool) -> Result<(), St
     let parent = into.parent().ok_or("The library needs a folder to go in.")?;
     fs::create_dir_all(parent).map_err(fail)?;
     run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy()])?;
-    let checked = refuse_links(into).and_then(|()| if books_only { only_books(into) } else { Ok(()) });
+    let checked = refuse_links(into).and_then(|()| match books_only {
+        true => only_books(into),
+        false if has_records(into) => Ok(()),
+        false => Err(format!("{repository} is not a backup of a Ribbon library. Examine the name and try again.")),
+    });
     checked.inspect_err(|_| drop(fs::remove_dir_all(into)))
 }
 
@@ -860,14 +898,13 @@ mod tests {
         run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
-        fs::write(first.join(".gitignore"), format!("{DB_NAME}\n")).unwrap();
         assert_eq!(last(&first), None);
         save(&lib, 40).unwrap();
         assert_eq!(last(&first), Some(40));
         assert!(!commit(&lib).unwrap(), "nothing changed, so there is nothing to commit");
 
         run(&scratch, "git", &["clone", "-q", &remote.to_string_lossy(), "second"]).unwrap();
-        assert!(!second.join(DB_NAME).exists());
+        assert!(DB_FILES.iter().all(|name| !second.join(name).exists()));
         let copy = Library::open(&second).unwrap();
         copy.sync(30).unwrap();
         import(&copy).unwrap();
@@ -878,6 +915,29 @@ mod tests {
         assert_eq!((marks.len(), marks[0].note.as_str(), marks[0].start), (1, "A yawl.", place));
         assert_eq!(copy.db.reading().unwrap()[0].seconds, 600);
         assert_eq!(copy.db.setting("layout").as_deref(), Some("table"));
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_repository_of_something_else_gets_no_backup() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-foreign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let root = scratch.join("Ribbon");
+        let lib = Library::open(&root).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&root, "git", &["init", "-q", "-b", "main"]).unwrap();
+        run(&root, "git", &["remote", "add", "origin", "../remote.git"]).unwrap();
+        fs::write(root.join(".gitignore"), "target/").unwrap();
+        assert!(!is_on(&root));
+        assert!(start(&lib, "ribbon-library", 5).is_err());
+        assert_eq!(run(&scratch.join("remote.git"), "git", &["branch", "--list"]).unwrap(), "");
+        assert!(!root.join(RECORDS).exists());
+
+        export(&lib).unwrap();
+        assert!(is_on(&root), "a clone of a backup has its records");
+        save(&lib, 6).unwrap();
+        let ignored = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(ignored.starts_with("target/\nlibrary.db\n"));
         let _ = fs::remove_dir_all(&scratch);
     }
 
@@ -946,7 +1006,6 @@ mod tests {
         lib.db.set_setting("layout", "table").unwrap();
 
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
-        fs::write(first.join(".gitignore"), format!("{DB_NAME}*\n")).unwrap();
         commit(&lib).unwrap();
         run(&scratch, "git", &["clone", "-q", "first", "second"]).unwrap();
         only_books(&second).unwrap();
