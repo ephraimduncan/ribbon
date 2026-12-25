@@ -829,6 +829,7 @@ fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn run_within(limit: Duration, root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+    let step = format!("{program} {}", args.iter().find(|arg| !arg.starts_with('-') && !arg.contains('=')).unwrap_or(&args[0]));
     let mut command = Command::new(program);
     command.args(args).current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // An app that starts from Finder does not get the folders of Homebrew.
@@ -847,14 +848,15 @@ fn run_within(limit: Duration, root: &Path, program: &str, args: &[&str]) -> Res
     let Ok(done) = done.recv_timeout(limit) else {
         // Git starts other programs, and they must stop too.
         let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
-        return Err(format!("{program} {}: it did not finish in {} minutes, so Ribbon stopped it. Examine the connection and try again.", args[0], limit.as_secs() / 60));
+        return Err(format!("{step}: it did not finish in {} minutes, so Ribbon stopped it. Examine the connection and try again.", limit.as_secs() / 60));
     };
     let done = done.map_err(|e| format!("Could not run {program}: {e}"))?;
     if done.status.success() {
         return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
     }
     let said = String::from_utf8_lossy(&done.stderr);
-    Err(format!("{program} {}: {}", args[0], said.lines().last().unwrap_or("it failed").trim()))
+    let said = said.lines().filter(|line| !line.starts_with("hint:")).collect::<Vec<_>>().join("\n");
+    Err(format!("{step}: {}", if said.trim().is_empty() { "it failed" } else { said.trim() }))
 }
 
 fn has_origin(root: &Path) -> bool {
@@ -961,9 +963,9 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
                 return Err(format!("GitHub has a repository called {name} that is not private. Make it private or choose another name."));
             };
             run(root, "git", &["remote", "add", "origin", address.trim()])?;
-            if run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]).is_err() {
+            if let Err(why) = run(root, "git", &["push", "-q", "-u", "origin", "HEAD"]) {
                 let _ = run(root, "git", &["remote", "remove", "origin"]);
-                return Err(format!("GitHub has a repository called {name} with other things in it. Choose another name."));
+                return Err(if why.contains("[rejected]") { format!("GitHub has a repository called {name} with other things in it. Choose another name.") } else { why });
             }
         }
         made => drop(made?),
@@ -974,7 +976,7 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
 pub fn restore(repository: &str, into: &Path, books_only: bool) -> Result<(), String> {
     let parent = into.parent().ok_or("The library needs a folder to go in.")?;
     fs::create_dir_all(parent).map_err(fail)?;
-    run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy()])?;
+    run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy(), "--", "-q"])?;
     let checked = refuse_links(into).and_then(|()| match books_only {
         true => only_books(into),
         false if has_records(into) => Ok(()),
@@ -1195,6 +1197,28 @@ mod tests {
             run(&scratch, "kill", &["-0", child.trim()]).is_err()
         });
         assert!(stopped);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_failure_names_its_step_and_its_cause() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-said-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let root = scratch.join("first");
+        let lib = Library::open(&root).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&root, "git", &["init", "-q", "-b", "main"]).unwrap();
+        run(&root, "git", &["remote", "add", "origin", "../remote.git"]).unwrap();
+        save(&lib, 10).unwrap();
+        run(&scratch, "git", &["clone", "-q", "remote.git", "second"]).unwrap();
+        let other = Library::open(&scratch.join("second")).unwrap();
+        other.db.set_setting("layout", "table").unwrap();
+        save(&other, 20).unwrap();
+        lib.db.set_setting("layout", "covers").unwrap();
+        let why = save(&lib, 30).unwrap_err();
+        assert!(why.starts_with("git push: ") && why.contains("[rejected]") && !why.contains("hint:"), "{why}");
+        let why = run(&root, "git", &["-c", "user.name=Ribbon", "commit", "-q", "--file", "none"]).unwrap_err();
+        assert!(why.starts_with("git commit: "), "{why}");
         let _ = fs::remove_dir_all(&scratch);
     }
 
