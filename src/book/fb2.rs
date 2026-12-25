@@ -61,7 +61,7 @@ pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
 /// A file that was cut off can end before its last picture does.
 fn picture(bytes: &[u8], binaries: &Binaries, id: &str) -> Option<Vec<u8>> {
     let &(start, len) = binaries.get(id)?;
-    decode_base64(bytes.get(start as usize..start as usize + len)?)
+    decode_base64(bytes.get(start as usize..start as usize + len)?).filter(|picture| !picture.is_empty())
 }
 
 /// Reads base64 with spaces in it, or with the zero bytes that UTF-16 puts between the letters.
@@ -426,8 +426,8 @@ mod tests {
 
     #[test]
     fn the_first_picture_that_the_file_has_is_the_cover() {
-        for pictures in ["<image l:href=\"#cover.jpg\"/><image l:href=\"#back\"/>", "<image l:href=\"#cover.jpg\"/><image l:href=\"#none\"/>", "<image/><image l:href=\"#none\"/><image l:href=\"#cover.jpg\"/>"] {
-            let xml = BOOK.replace("<image l:href=\"#cover.jpg\"/>", pictures).replace("</FictionBook>", "<binary id=\"back\">d29ybGQ=</binary></FictionBook>");
+        for pictures in ["<image l:href=\"#cover.jpg\"/><image l:href=\"#back\"/>", "<image l:href=\"#cover.jpg\"/><image l:href=\"#none\"/>", "<image/><image l:href=\"#none\"/><image l:href=\"#empty\"/><image l:href=\"#cover.jpg\"/>"] {
+            let xml = BOOK.replace("<image l:href=\"#cover.jpg\"/>", pictures).replace("</FictionBook>", "<binary id=\"empty\"></binary><binary id=\"back\">d29ybGQ=</binary></FictionBook>");
             assert_eq!(read(xml.as_bytes()).unwrap().cover.as_deref(), Some(b"hello".as_slice()), "{pictures}");
         }
     }
