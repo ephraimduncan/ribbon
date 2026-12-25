@@ -177,7 +177,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                     meta.series_index = tag.attr("number").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()).unwrap_or(0.0);
                 }
                 if inside && tag.name == "image" && path.iter().any(|p| p == "coverpage") {
-                    cover = tag.attr("l:href").or_else(|| tag.attr("xlink:href")).or_else(|| tag.attr("href")).map(|h| h.trim_start_matches('#').to_string());
+                    cover = tag.xlink().map(|h| h.trim_start_matches('#').to_string());
                 }
                 if !tag.empty {
                     path.push(tag.name.into_owned());
@@ -395,5 +395,16 @@ mod tests {
         let book = read(&bytes).unwrap();
         assert_eq!(book.cover.as_deref(), Some(b"hello".as_slice()));
         assert_eq!(book.chapters[0].blocks[0].text, "Глава");
+    }
+
+    #[test]
+    fn pictures_and_links_open_with_any_prefix() {
+        for prefix in ["l", "xlink", "xl", "ns1", "XLINK"] {
+            let xml = BOOK.replace("<p>Second part.</p>", "<p id=\"second\">Second <a l:href=\"#second\">part</a>.</p><image l:href=\"#cover.jpg\"/>").replace("l:href", &format!("{prefix}:href"));
+            let book = read(xml.as_bytes()).unwrap();
+            let blocks = &book.chapters[1].blocks;
+            assert_eq!(book.cover.as_deref(), Some(b"hello".as_slice()), "{prefix}");
+            assert_eq!((blocks[0].links[0].to, blocks[1].image.as_deref()), (Some((1, 0)), Some("#cover.jpg")), "{prefix}");
+        }
     }
 }

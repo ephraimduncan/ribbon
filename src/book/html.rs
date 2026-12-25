@@ -42,6 +42,11 @@ impl<'a> Tag<'a> {
     pub fn attr(&self, name: &str) -> Option<String> {
         self.attr_cow(name).map(Cow::into_owned)
     }
+
+    pub fn xlink(&self) -> Option<String> {
+        let attrs = TagAttrs::parse(self.attrs);
+        attrs.xlink_href.or(attrs.href).and_then(decode_attr).map(Cow::into_owned)
+    }
 }
 
 #[inline]
@@ -116,7 +121,6 @@ struct TagAttrs<'a> {
     style: Option<&'a str>,
     align: Option<&'a str>,
     href: Option<&'a str>,
-    l_href: Option<&'a str>,
     xlink_href: Option<&'a str>,
     filepos: Option<&'a str>,
     src: Option<&'a str>,
@@ -169,10 +173,10 @@ impl<'a> TagAttrs<'a> {
                         out.value = Some(v);
                     }
                 }
-                6 if k.eq_ignore_ascii_case("l:href") && out.l_href.is_none() => out.l_href = Some(v),
                 7 if k.eq_ignore_ascii_case("filepos") && out.filepos.is_none() => out.filepos = Some(v),
                 8 if k.eq_ignore_ascii_case("recindex") && out.recindex.is_none() => out.recindex = Some(v),
-                10 if k.eq_ignore_ascii_case("xlink:href") && out.xlink_href.is_none() => out.xlink_href = Some(v),
+                // A file chooses its own prefix for XLink.
+                6.. if k.as_bytes()[k.len() - 5..].eq_ignore_ascii_case(b":href") && out.xlink_href.is_none() => out.xlink_href = Some(v),
                 _ => {}
             }
             true
@@ -1130,7 +1134,6 @@ impl<'a, 's> Builder<'a, 's> {
                 self.close_link();
                 let href = attrs
                     .href
-                    .or(attrs.l_href)
                     .or(attrs.xlink_href)
                     .and_then(decode_attr)
                     .map(Cow::into_owned)
@@ -1149,7 +1152,6 @@ impl<'a, 's> Builder<'a, 's> {
                 let src = attrs
                     .src
                     .or(attrs.xlink_href)
-                    .or(attrs.l_href)
                     .or(attrs.href)
                     .and_then(decode_attr)
                     .map(Cow::into_owned)
