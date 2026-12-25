@@ -360,7 +360,7 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(titles)
         .child(text(&r.excerpt).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().max_lines(3))
         .child(col().gap(16.0).child(bar).child(stand));
-    row().key("continue-reading").gap(40.0).child(with_menu(ticked_cover(s, book, 176.0, 264.0), id).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
+    row().key("continue-reading").gap(40.0).child(with_menu(ticked_cover(s, book, 176.0, 264.0), id).label(book.title.clone()).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
 }
 
 fn standing(book: &BookRow) -> String {
@@ -394,7 +394,7 @@ fn ticked_cover(s: &App, book: &BookRow, w: f32, h: f32) -> El {
     }
     // The ring is inside the cover: the edge of the scrolling page cuts off a ring outside it.
     let ring = rune::Shadow { inset: true, ..theme::ring(3.0, Palette::day().ink) };
-    picture.child(el().absolute(0.0, 0.0).size(w, h).radius(theme::RADIUS_COVER).box_shadow(ring))
+    picture.checked(true).child(el().absolute(0.0, 0.0).size(w, h).radius(theme::RADIUS_COVER).box_shadow(ring))
 }
 
 fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
