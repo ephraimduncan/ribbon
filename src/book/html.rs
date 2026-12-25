@@ -2342,17 +2342,20 @@ impl<'a, 's> Builder<'a, 's> {
 
     /// Puts back the space that some files lose between two sentences. `rest` is the text that comes next.
     fn mend(&mut self, rest: &str) {
+        let mut back = self.text.chars().rev();
+        let Some(last) = back.next().filter(|c| *c == '”' || c.is_uppercase()) else { return };
+        let at = self.text.len() - if last == '”' { 0 } else { last.len_utf8() };
+        if at > self.code && self.style().code == Some(true) {
+            return;
+        }
         let mut rest = rest.chars().filter(|c| *c != '\u{ad}');
         let Some(next) = rest.next() else { return };
-        let at = if self.text.ends_with('”') {
+        if last == '”' {
             if !next.is_alphabetic() || !self.quote_ends(next) {
                 return;
             }
-            self.text.len()
         } else {
-            let mut back = self.text.chars().rev();
-            let Some(capital) = back.next().filter(|c| c.is_uppercase()) else { return };
-            if !next.is_lowercase() && !(next.is_whitespace() && matches!(capital, 'A' | 'I')) {
+            if !next.is_lowercase() && !(next.is_whitespace() && matches!(last, 'A' | 'I')) {
                 return;
             }
             let mut before = back.next();
@@ -2361,10 +2364,6 @@ impl<'a, 's> Builder<'a, 's> {
             }
             let sentence_ends = matches!(before, Some('.' | '!' | '?')) && back.next().is_some_and(char::is_lowercase);
             if !sentence_ends {
-                return;
-            }
-            let word = self.text.rsplit([' ', '\n']).next().unwrap_or_default();
-            if word.contains(['/', '@']) || word.starts_with("www.") {
                 return;
             }
             // `fmt.Println(x)` and `Example.Com.au` are names.
@@ -2376,10 +2375,10 @@ impl<'a, 's> Builder<'a, 's> {
                     _ => {}
                 }
             }
-            self.text.len() - capital.len_utf8()
-        };
-        if at > self.code && self.open.last().is_some_and(|open| open.computed.code == Some(true)) {
-            return;
+            let word = self.text.rsplit([' ', '\n']).next().unwrap_or_default();
+            if word.contains(['/', '@']) || word.starts_with("www.") {
+                return;
+            }
         }
         self.text.insert(at, ' ');
         self.shift(at, 1);
@@ -2389,12 +2388,9 @@ impl<'a, 's> Builder<'a, 's> {
     fn quote_ends(&self, next: char) -> bool {
         let quoted = self.text.strip_suffix('”').unwrap_or_default();
         let stops = quoted.ends_with(['.', '!', '?', ',', '…']);
-        if !stops && !next.is_uppercase() {
-            return false;
-        }
         match quoted.rfind(['“', '„', '”']) {
-            Some(at) if quoted[at..].starts_with('”') => quoted[..at].chars().next_back().is_none_or(char::is_whitespace),
-            Some(_) => true,
+            Some(at) if quoted[at..].starts_with('”') => (stops || next.is_uppercase()) && quoted[..at].chars().next_back().is_none_or(char::is_whitespace),
+            Some(_) => next.is_uppercase() || !quoted.ends_with(char::is_alphanumeric),
             None => stops,
         }
     }
@@ -3005,6 +3001,7 @@ mod tests {
             ("C’est fini.École fermée. Он ушёл.Она осталась. It ended.\u{ad}The next.", "C’est fini. École fermée. Он ушёл. Она осталась. It ended. The next."),
             ("”Hej”, sade han. ”God dag.” ”<i>Hej!</i>”Sedan gick han.", "”Hej”, sade han. ”God dag.” ”Hej!” Sedan gick han."),
             ("Dot your “i”s. “Yes,”he said. “Hello”<i>World</i>", "Dot your “i”s. “Yes,” he said. “Hello” World"),
+            ("“Stop ‘No.’”he said. “Wait—”he said.", "“Stop ‘No.’” he said. “Wait—” he said."),
             ("“Hello.”<sup>12</sup> Then “bye”<a>3</a>.", "“Hello.”¹² Then “bye”3."),
             ("<code>fmt.Println</code> and <tt><b>list</b>.<b>Add</b></tt> end.<code>List</code> is", "fmt.Println and list.Add end. List is"),
             ("fmt.Println(x) is at Example.Com.au", "fmt.Println(x) is at Example.Com.au"),
