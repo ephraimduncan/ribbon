@@ -384,23 +384,41 @@ mod tests {
 
     const FB2: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title><author><first-name>Joseph</first-name><last-name>Conrad</last-name></author></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
 
-    fn scratch(name: &str) -> PathBuf {
+    /// A folder that goes away at the end of its test.
+    pub(super) struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(super) fn scratch(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("ribbon-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch(dir)
     }
 
-    fn library(name: &str) -> (Library, PathBuf) {
+    fn library(name: &str) -> (Scratch, Library, PathBuf) {
         let dir = scratch(name);
         let source = dir.join("download.fb2");
         fs::write(&source, FB2).unwrap();
-        (Library::open(&dir.join("Books")).unwrap(), source)
+        let lib = Library::open(&dir.join("Books")).unwrap();
+        (dir, lib, source)
     }
 
     #[test]
     fn adding_copies_the_file_and_keeps_the_original() {
-        let (lib, source) = library("add");
+        let (_dir, lib, source) = library("add");
         lib.add(&source, "", 10).unwrap();
         fs::write(&source, FB2.replace("Nellie", "Roi des Belges")).unwrap();
         lib.add(&source, "", 11).unwrap();
@@ -414,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_book_that_is_in_the_library_is_not_added_again() {
-        let (lib, source) = library("twice");
+        let (_dir, lib, source) = library("twice");
         lib.add(&source, "Sea", 10).unwrap();
         let own = lib.path_of(&lib.db.books().unwrap()[0]);
         assert!(lib.add(&source, "", 11).is_err() && lib.add(&own, "", 11).is_err());
@@ -431,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_book_that_lost_its_file_gets_it_back() {
-        let (lib, source) = library("lost");
+        let (_dir, lib, source) = library("lost");
         let file = |name: &str, text: &str| {
             let file = source.with_file_name(name);
             fs::write(&file, text).unwrap();
@@ -459,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_lost_book_gets_only_its_own_file() {
-        let (lib, source) = library("own");
+        let (_dir, lib, source) = library("own");
         let write = |path: PathBuf, text: &str| {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, text).unwrap();
@@ -488,7 +506,7 @@ mod tests {
 
     #[test]
     fn a_book_that_cannot_be_recorded_leaves_nothing() {
-        let (lib, source) = library("tags");
+        let (_dir, lib, source) = library("tags");
         fs::write(&source, FB2.replace("<book-title>", "<genre>sea</genre><book-title>")).unwrap();
         assert!(!book::open(&source).unwrap().meta.tags.is_empty());
         lib.db.conn.execute_batch("CREATE TRIGGER full BEFORE INSERT ON tags BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
@@ -498,7 +516,7 @@ mod tests {
 
     #[test]
     fn a_shelf_keeps_the_name_that_its_folder_has() {
-        let (lib, source) = library("names");
+        let (_dir, lib, source) = library("names");
         for shelf in ["Martin Luther King Jr.", "Two  spaces", "Fiction", "Cafe\u{301}"] {
             fs::create_dir_all(lib.root.join(shelf)).unwrap();
         }
@@ -521,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_shelf_is_a_folder() {
-        let (lib, source) = library("shelf");
+        let (_dir, lib, source) = library("shelf");
         lib.add(&source, "", 10).unwrap();
         lib.add_shelf("Sea stories").unwrap();
         let book = lib.db.books().unwrap().remove(0);
@@ -535,7 +553,7 @@ mod tests {
 
     #[test]
     fn sync_follows_files_moved_or_dropped_in_outside_the_app() {
-        let (lib, source) = library("sync");
+        let (_dir, lib, source) = library("sync");
         let id = lib.add(&source, "", 10).unwrap();
         fs::create_dir_all(lib.root.join("Moved")).unwrap();
         fs::rename(lib.root.join("Heart of Darkness, Joseph Conrad.fb2"), lib.root.join("Moved").join("Heart of Darkness, Joseph Conrad.fb2")).unwrap();
@@ -559,7 +577,7 @@ mod tests {
 
     #[test]
     fn shelve_stays_inside_the_library_and_sync_counts_moved_books() {
-        let (lib, source) = library("inv");
+        let (_dir, lib, source) = library("inv");
         lib.add(&source, "", 10).unwrap();
         let book = lib.db.books().unwrap().remove(0);
         lib.shelve(&book, "../escaped").unwrap();
