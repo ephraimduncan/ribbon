@@ -872,7 +872,7 @@ struct Open<'a> {
     torn: bool,
     /// The kind that a heading gives to each block in it.
     title: Option<Kind>,
-    /// Whether the heading has a close tag. If not, only its first block is a title.
+    /// Whether the heading ends after a few words. If not, only its first block is a title.
     ends: bool,
 }
 
@@ -1579,6 +1579,27 @@ fn is_heading(name: &str) -> bool {
 }
 
 #[inline]
+fn is_title(name: &str) -> bool {
+    is_heading(name) || name == "hgroup"
+}
+
+/// Whether a heading has a close tag and holds no more than a title. Some books put a whole chapter in a heading.
+fn ends_soon(name: &str, rest: Tokens<'_>) -> bool {
+    let mut length = 0;
+    for token in rest {
+        match token {
+            Token::Text(text) | Token::Literal(text) => length += text.trim().chars().count(),
+            Token::Tag(tag) if is_heading(&tag.name) => return tag.close && tag.name == name,
+            Token::Tag(_) => {}
+        }
+        if length > LONGEST_TITLE {
+            return false;
+        }
+    }
+    false
+}
+
+#[inline]
 fn is_void(name: &str) -> bool {
     matches!(name, "br" | "hr" | "img" | "image" | "meta" | "link" | "input" | "col" | "mbp:pagebreak")
 }
@@ -1586,6 +1607,8 @@ fn is_void(name: &str) -> bool {
 /// The characters that have a small form above the line, with that form, and those that have one below it.
 const RAISED: (&str, &str) = ("0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVWβγδφχ", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵝᵞᵟᵠᵡ");
 const LOWERED: (&str, &str) = ("0123456789+-−=()aehijklmnoprstuvxβγρφχ", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓᵦᵧᵨᵩᵪ");
+
+const LONGEST_TITLE: usize = 300;
 
 /// A gap wider than this many spaces does not leave room for the text after it.
 const WIDEST_GAP: usize = 40;
@@ -1734,7 +1757,7 @@ impl<'a, 's> Builder<'a, 's> {
         };
         let title = match name.as_bytes() {
             b"hgroup" => Some(Kind::Heading(2)),
-            [b'h', level @ b'1'..=b'6'] if block && !self.grouped => Some(Kind::Heading(level - b'0')),
+            [b'h', level @ b'1'..=b'6'] if block => Some(Kind::Heading(if self.grouped { 2 } else { level - b'0' })),
             _ => None,
         };
         let breaks = match name {
@@ -1848,10 +1871,7 @@ impl<'a, 's> Builder<'a, 's> {
             if computed.code == Some(true) && outer.code != Some(true) {
                 self.code = self.text.len();
             }
-            let ends = title.is_some() && (name == "hgroup" || rest.into_iter().find_map(|token| match token {
-                Token::Tag(tag) if is_heading(&tag.name) => Some(tag.close && tag.name == name),
-                _ => None,
-            }) == Some(true));
+            let ends = title.is_some() && (name == "hgroup" || ends_soon(name, rest));
             self.open.push(Open {
                 name: name_cow,
                 own: style,
@@ -2491,7 +2511,7 @@ impl<'a, 's> Builder<'a, 's> {
             Some((s, w)) if w > 0 => s,
             _ => middle(std::mem::take(&mut self.sizes)).unwrap_or(1.0),
         };
-        let title = self.open.iter().rev().find_map(|open| open.title);
+        let title = self.open.iter().rev().find(|open| is_title(&open.name)).and_then(|open| open.title);
         let raw = Raw { size: block_size, inset: style.inset(), indented: style.indent.is_some_and(|indent| indent > 0.2), bold_line, tagged: title.is_some(), heading, ..Raw::default() };
         let kind = title.unwrap_or(if self.quote > 0 { Kind::Quote } else { Kind::Para });
         let links = std::mem::take(&mut self.links);
@@ -2543,7 +2563,7 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     fn place(&mut self, block: Block, raw: Raw) {
-        if let Some(open) = self.open.iter_mut().rev().find(|open| open.title.is_some()).filter(|open| !open.ends) {
+        if let Some(open) = self.open.iter_mut().rev().find(|open| is_title(&open.name)).filter(|open| !open.ends) {
             open.title = None;
         }
         self.out.starts.push(self.start);
@@ -3038,6 +3058,8 @@ mod tests {
         assert_eq!(kinds("<h1><div>One</div><div>Two</div></h1>Three"), [title(1, "One"), title(1, "Two"), para("Three")]);
         assert_eq!(kinds("<div><h2><img src='a.png'/></h2>One</div>"), [(Kind::Image, String::new()), para("One")]);
         assert_eq!(kinds("<h2>One<p>Two</p><p>Three</p>"), [title(2, "One"), para("Two"), para("Three")]);
+        let chapter = "<p>He went home.</p>".repeat(40);
+        assert_eq!(kinds(&format!("<h2>{chapter}</h2>"))[..2], [title(2, "He went home."), para("He went home.")]);
         assert_eq!(kinds("<hgroup><p>One</p><hr/><p>Two</p></hgroup><p>Three</p>"), [title(2, "One\nTwo"), para("Three")]);
     }
 
