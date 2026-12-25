@@ -736,15 +736,13 @@ impl Reader {
 
     /// Puts the block of the place this far below the top of the view. If its line would then be out of view,
     /// the line goes near the top.
-    pub fn scroll_to(&self, place: Place, depth: f32, tx: &mut Tx) {
+    pub fn scroll_to(&mut self, place: Place, depth: f32, tx: &mut Tx) {
         let line = self.look.line();
-        let row = view::block_key("", place.chapter, place.block);
         let under = self.lead(place.chapter, place.block) + self.column(place.chapter).blocks.get(place.block).map_or(0.0, |laid| laid.line_top(place.offset, line));
-        if depth + under + line > self.window.get().1 - BAR_HEIGHT {
-            tx.scroll_key_to(format!("{row}/here"), SCROLL_TOP);
-        } else {
-            tx.scroll_key_to(row, depth);
-        }
+        let shows = depth + under + line <= self.window.get().1 - BAR_HEIGHT;
+        tx.scroll_key_to(view::block_key("", place.chapter, place.block), if shows { depth } else { SCROLL_TOP - under });
+        // `scroll` is not new yet, so the auto-scroll waits.
+        self.last_end = f32::NAN;
     }
 
     /// The space above the first block of a chapter in the scroll layout.
@@ -1085,18 +1083,18 @@ impl Reader {
             changed = true;
         }
         if self.look.layout == Layout::Scroll || self.look.layout == Layout::AutoScroll {
-            let end = self.scroll_end.get();
-            let still = std::mem::replace(&mut self.last_end, end) == end;
-            let jump = self.jump.take();
-            if let Some(place) = jump {
+            if let Some(place) = self.jump.take() {
                 self.scroll_to(place, SCROLL_TOP, tx);
-            } else if still && self.scroll.get() >= end {
+            }
+            // Rune measures the rows around a new place, which moves the end and the offset. A step in the same frame
+            // would undo that. The app can also poll more than one time in a frame.
+            let end = self.scroll_end.get();
+            let still = step > 0.0 && std::mem::replace(&mut self.last_end, end) == end;
+            if still && self.scroll.get() >= end {
                 self.auto = false;
             }
             if self.auto && self.look.layout == Layout::AutoScroll {
-                // After a jump, `scroll` is not new yet. Then Rune measures the rows around the place, which moves
-                // the offset, and a step in the same frame would undo that.
-                if jump.is_none() && still {
+                if still {
                     self.scroll.set(self.scroll.get() + AUTO_SPEED * step as f32);
                     tx.scroll_to_instant("page", 0.0, self.scroll.get());
                 }

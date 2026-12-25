@@ -17,15 +17,13 @@ pub fn open(s: &mut App, passage: Passage, tx: &mut Tx) {
     let Some(picked) = r.picked.take() else { return };
     let keep = (!r.bible.open).then(|| r.depth_of(picked.start));
     let pages = r.look.pages();
-    if keep.is_some() {
+    if pages && keep.is_some() {
         r.place = picked.start;
-        if pages {
-            tx.instant();
-        }
+        tx.instant();
     }
     show(s, passage, tx);
     tx.clear_text_selection();
-    if let Some((depth, r)) = keep.filter(|_| !pages).zip(s.reader.as_ref()) {
+    if let Some((depth, r)) = keep.filter(|_| !pages).zip(s.reader.as_mut()) {
         r.scroll_to(picked.start, depth, tx);
     }
 }

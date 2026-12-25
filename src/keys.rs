@@ -321,9 +321,32 @@ mod tests {
         assert!((60.0..80.0).contains(&moved), "{moved}");
 
         open(&mut rt).go(Place { block: 150, ..Place::default() });
+        *clock += 0.05;
+        // One frame can poll two times.
+        rt.update(|s, tx| {
+            let r = s.reader.as_mut().unwrap();
+            r.tick(*clock, tx);
+            r.tick(*clock, tx);
+        });
+        rt.frame(0.05);
         run(&mut rt, clock, 1.0);
         assert!(open(&mut rt).auto);
         assert_eq!(open(&mut rt).place.block, 150);
+
+        let start = Place { block: 153, ..Place::default() };
+        open(&mut rt).picked = Some(Picked { start, end: Place { offset: 9, ..start }, text: "John 3:16".into() });
+        let depth = open(&mut rt).depth_of(start);
+        *clock += 0.05;
+        rt.update(|s, tx| {
+            crate::bible::view::open(s, crate::bible::reference::find("John 3:16").unwrap(), tx);
+            s.reader.as_mut().unwrap().tick(*clock, tx);
+        });
+        rt.frame(0.05);
+        let (_, middle) = rt.find("b0-153").unwrap();
+        let top = middle - open(&mut rt).column(0).blocks[153].height / 2.0;
+        assert!((top - 52.0 - depth).abs() < 2.0, "{top} {depth}");
+        rt.update(crate::bible::view::toggle);
+        run(&mut rt, clock, 0.2);
 
         for _ in 0..40 {
             rt.wheel(700.0, 500.0, -400.0);
@@ -356,7 +379,7 @@ mod tests {
             let (laid, line) = (&column.blocks[place.block], r.look.line());
             let lead = if place.chapter == 1 { 3.0 * line } else { 0.0 };
             let top = middle + (lead - laid.height) / 2.0;
-            assert!(laid.height > 900.0 && r.place == place);
+            assert!(laid.height > 900.0);
             let shown = top + laid.line_top(place.offset, line);
             assert!((52.0..900.0 - line).contains(&shown), "{place:?}: {shown}");
             top > 52.0
@@ -367,6 +390,7 @@ mod tests {
                 open(&mut rt).go(place);
                 rt.invalidate();
                 assert_eq!(shows(&mut rt, place), from_the_top);
+                assert_eq!(open(&mut rt).place, place);
             }
         }
         let start = Place { block: 150, offset: long.len() - 30, ..Place::default() };
