@@ -40,6 +40,8 @@ The books with the most places come first, with the three best places of each bo
 
 A place that quotes a verse also opens the Bible at that verse. At the end of the chapter, the Bible shows each verse of the chapter that your books quote, with the number of books. Select a verse to see the places that quote it.
 
+When the field is empty and the menu shows **All books**, the page also shows the five verses that the most books quote. Select one to see the places.
+
 Ribbon reads the text of each book one time and keeps an index in its cache folder, not in the library. When you add or change a book, Ribbon reads that book again. While Ribbon reads, the sidebar shows the number of books that it read.
 
 ## Keys in the reader
@@ -55,7 +57,7 @@ On Windows and Linux, press Ctrl in the place of Cmd.
 | Cmd-Z | Remove the last highlight |
 | Cmd-[ | Go back to the page that you left with a link, the contents or the search |
 | Cmd-D | Add a bookmark to the page, or remove it |
-| Cmd-F | Search in the book |
+| Cmd-F | Search in the book. **Search all books** in that panel looks for the same words in each book. |
 | Cmd-Shift-F | Start or stop the zen mode |
 | Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |
 
@@ -80,6 +82,8 @@ Cmd-Plus and Cmd-Minus make all of the window larger or smaller, from 80% to 130
 ## Highlights
 
 Select text in a book to get the menu. A press on one of the six colours marks the text. The three letters set the stroke: a band of colour, a line below the text, or a line through it. Ribbon remembers the last colour and stroke. A press on a highlight in the text opens the same menu for that highlight. Use it to change the colour or the stroke, to edit the note, or to remove the highlight.
+
+**Highlights** in the sidebar shows the highlights of all of the books. **Export…** saves the highlights that the page shows as a Markdown file. To export only some of them, type words in the search field first.
 
 ## Bible
 
