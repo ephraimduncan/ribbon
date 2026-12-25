@@ -34,8 +34,8 @@ impl Library {
         let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
         fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let target = free_path(&folder, &file_stem(&parsed.meta), format);
-        fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"))?;
-        self.record(&target, format, &parsed, now).inspect_err(|_| drop(fs::remove_file(&target)))
+        let copied = fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"));
+        copied.and_then(|_| self.record(&target, format, &parsed, now)).inspect_err(|_| drop(fs::remove_file(&target)))
     }
 
     fn record(&self, file: &Path, format: &str, parsed: &book::Book, now: i64) -> Result<BookId, String> {
