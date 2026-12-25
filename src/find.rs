@@ -156,7 +156,7 @@ fn add(s: &App, bytes: &[u8]) -> Result<(), String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let scratch = std::env::temp_dir().join(format!("ribbon-find-{stamp}.epub"));
+    let scratch = std::env::temp_dir().join(format!("ribbon-find-{}-{stamp}.epub", std::process::id()));
     let added = std::fs::write(&scratch, bytes)
         .map_err(|e| e.to_string())
         .and_then(|()| lib.add(&scratch, shelf, s.time()));
@@ -563,12 +563,13 @@ mod tests {
                 .added
                 .contains("https://x.test/book.epub")
         );
+        let own = format!("ribbon-find-{}-", std::process::id());
         let leftovers = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
             .flatten()
             .filter(|e| {
                 e.file_type().is_ok_and(|t| t.is_file())
-                    && e.file_name().to_string_lossy().starts_with("ribbon-find-")
+                    && e.file_name().to_string_lossy().starts_with(&own)
             })
             .count();
         assert_eq!(leftovers, 0);
