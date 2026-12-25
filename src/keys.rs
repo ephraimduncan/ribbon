@@ -365,8 +365,9 @@ mod tests {
         let (dir, mut rt) = reading("line", Layout::Scroll);
         let r = open(&mut rt);
         let long = "a whale is a large fish ".repeat(200);
-        for (chapter, block) in [(0, 150), (1, 0)] {
-            r.book.chapters[chapter].blocks[block].text = long.trim().into();
+        // The rows around the place are also much higher than Rune expects.
+        for block in r.book.chapters.iter_mut().flat_map(|c| &mut c.blocks) {
+            block.text = long.trim().into();
         }
         let ty = r.flow.borrow().ty;
         r.flow = std::cell::RefCell::new(crate::reader::flow::Flow::new(ty, &r.book));

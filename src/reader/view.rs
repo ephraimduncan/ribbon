@@ -727,6 +727,9 @@ fn scroll_row(s: &App, i: usize) -> El {
     let Some(laid) = column.blocks.get(index) else { return el() };
     let width = r.flow.borrow().ty.column;
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
+    if (chapter, index) == (r.place.chapter, r.place.block) {
+        cell = cell.child(el().key("here").absolute(0.0, laid.line_top(r.place.offset, line)));
+    }
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
         let marks = r.chapter_highlights(chapter);

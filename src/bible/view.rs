@@ -17,9 +17,11 @@ pub fn open(s: &mut App, passage: Passage, tx: &mut Tx) {
     let Some(picked) = r.picked.take() else { return };
     let keep = (!r.bible.open).then(|| r.depth_of(picked.start));
     let pages = r.look.pages();
-    if pages && keep.is_some() {
+    if keep.is_some() {
         r.place = picked.start;
-        tx.instant();
+        if pages {
+            tx.instant();
+        }
     }
     show(s, passage, tx);
     tx.clear_text_selection();

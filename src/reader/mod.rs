@@ -735,12 +735,16 @@ impl Reader {
     }
 
     /// Puts the block of the place this far below the top of the view. If its line would then be out of view,
-    /// the line goes near the top.
+    /// the line goes near the top. `self.place` must be the place, because only its row has the mark `here`.
     pub fn scroll_to(&mut self, place: Place, depth: f32, tx: &mut Tx) {
         let line = self.look.line();
         let under = self.lead(place.chapter, place.block) + self.column(place.chapter).blocks.get(place.block).map_or(0.0, |laid| laid.line_top(place.offset, line));
-        let shows = depth + under + line <= self.window.get().1 - BAR_HEIGHT;
-        tx.scroll_key_to(view::block_key("", place.chapter, place.block), if shows { depth } else { SCROLL_TOP - under });
+        let row = view::block_key("", place.chapter, place.block);
+        if depth + under + line > self.window.get().1 - BAR_HEIGHT {
+            tx.scroll_key_to(format!("{row}/here"), SCROLL_TOP);
+        } else {
+            tx.scroll_key_to(row, depth);
+        }
         // `scroll` is not new yet, so the auto-scroll waits.
         self.last_end = f32::NAN;
     }
