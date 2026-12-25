@@ -626,9 +626,18 @@ pub struct Style {
     list: Option<Marker>,
     quotes: Option<bool>,
     struck: Option<bool>,
+    space: Option<Space>,
     /// Whether the text is code, where a full stop can stand in a name.
     code: Option<bool>,
     inherit: u8,
+}
+
+/// What stays of the space in the text of a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Space {
+    Words,
+    Lines,
+    All,
 }
 
 /// What stands before an item of a list.
@@ -652,6 +661,7 @@ const UPPER: u8 = 8;
 const INDENT: u8 = 16;
 const LIST: u8 = 32;
 const QUOTES: u8 = 64;
+const SPACE: u8 = 128;
 
 /// What a rule or a `style` attribute declares, with the `!important` part of it on its own.
 #[derive(Clone, Copy, Default)]
@@ -712,6 +722,7 @@ impl Style {
             list: later.list.or(self.list.filter(|_| kept(LIST))),
             quotes: later.quotes.or(self.quotes.filter(|_| kept(QUOTES))),
             struck: later.struck.or(self.struck),
+            space: later.space.or(self.space.filter(|_| kept(SPACE))),
             code: later.code.or(self.code),
             inherit: self.inherit | later.inherit,
         }
@@ -1128,6 +1139,14 @@ fn declared(body: &str) -> Declared {
                 let plain = value.contains("url(") || value.split_whitespace().all(|word| matches!(word, "inside" | "outside"));
                 style.list = if plain { Some(Marker::Bullet) } else { known.or(style.list) };
             }
+            "white-space" => {
+                style.space = match value {
+                    "pre" | "pre-wrap" | "break-spaces" => Some(Space::All),
+                    "pre-line" => Some(Space::Lines),
+                    "normal" | "nowrap" | "initial" => Some(Space::Words),
+                    _ => style.space,
+                }
+            }
             "quotes" => style.quotes = Some(value != "none" && !["\"\"", "''"].iter().any(|empty| value.starts_with(empty))),
             "text-decoration" | "text-decoration-line" => style.struck = Some(value.contains("line-through")),
             _ => {}
@@ -1208,6 +1227,7 @@ fn inherited(name: &str) -> Option<Style> {
         "text-indent" => (INDENT, None),
         "list-style" | "list-style-type" => (LIST, None),
         "quotes" => (QUOTES, None),
+        "white-space" => (SPACE, None),
         _ => return None,
     };
     Some(Style { inherit, size, ..Style::default() })
@@ -1562,6 +1582,9 @@ fn is_void(name: &str) -> bool {
 const RAISED: (&str, &str) = ("0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVWβγδφχ", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵝᵞᵟᵠᵡ");
 const LOWERED: (&str, &str) = ("0123456789+-−=()aehijklmnoprstuvxβγρφχ", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓᵦᵧᵨᵩᵪ");
 
+/// A gap wider than this many spaces does not leave room for the text after it.
+const WIDEST_GAP: usize = 40;
+
 /// A space in the text of a file. A vertical tab counts too, as it does for `char::is_whitespace`.
 #[inline]
 fn is_space(b: u8) -> bool {
@@ -1658,7 +1681,8 @@ impl<'a, 's> Builder<'a, 's> {
             "del" | "s" | "strike" => Style { struck: Some(true), ..Style::default() },
             "center" => Style { align: Some(Align::Center), ..Style::default() },
             "math" if tag.attr_raw("display").is_some_and(|display| display.eq_ignore_ascii_case("block")) => Style { display: Some(Display::Block), align: Some(Align::Center), ..Style::default() },
-            "code" | "tt" | "kbd" | "samp" | "pre" => Style { code: Some(true), align, ..Style::default() },
+            "code" | "tt" | "kbd" | "samp" => Style { code: Some(true), ..Style::default() },
+            "pre" => Style { code: Some(true), space: Some(Space::All), indent: Some(0.0), align, ..Style::default() },
             // Old Mobipocket files size their headings with `<font size="5">`.
             "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
             "img" | "image" => Style { wide: Some(attrs.width == Some("100%")), ..Style::default() },
@@ -2084,7 +2108,8 @@ impl<'a, 's> Builder<'a, 's> {
         let s = decoded.as_ref();
 
         let script = raised || lowered;
-        if !upper && !script {
+        let space = style.space.unwrap_or(Space::Words);
+        if !upper && !script && space == Space::Words {
             let bytes = s.as_bytes();
             let len = bytes.len();
             let mut i = 0usize;
@@ -2234,17 +2259,26 @@ impl<'a, 's> Builder<'a, 's> {
         let cased = |c: char| if upper { c.to_uppercase().next().unwrap_or(c) } else { c };
         let small = |c: char| small(cased(c), raised);
         let whole = script && self.is_script(s, raised, small);
+        let mut gap = 0;
         for (at, c) in s.char_indices().filter(|(_, c)| *c != '\u{ad}') {
-            if !script && self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
+            if space != Space::Words && c == '\n' {
+                self.push_raw('\n');
+                gap = 0;
+                continue;
+            }
+            if !script && gap == 0 && self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
                 self.mend(&s[at..]);
             }
             if c.is_whitespace() {
                 self.padded |= c == '\u{a0}' && self.text.is_empty();
-                if !self.text.is_empty() && !self.text.ends_with([' ', '\n']) {
+                if space == Space::All {
+                    gap += if c == '\t' { 8 - gap % 8 } else { 1 };
+                } else if !self.text.is_empty() && !self.text.ends_with([' ', '\n']) {
                     self.text.push(' ');
                 }
                 continue;
             }
+            self.push_gap(std::mem::take(&mut gap));
             self.start_item();
             match c {
                 c if whole || (script && c.is_ascii_digit()) => self.text.push(small(c).unwrap_or(c)),
@@ -2252,11 +2286,12 @@ impl<'a, 's> Builder<'a, 's> {
                 c => self.text.push(c),
             }
         }
+        self.push_gap(gap);
     }
 
     /// Puts the marker of a list item before its first word. Returns the length of the marker.
     fn start_item(&mut self) -> usize {
-        if self.marker.is_empty() || !self.text.is_empty() {
+        if self.marker.is_empty() || !self.text.trim_start_matches('\u{a0}').is_empty() {
             return 0;
         }
         let marker = std::mem::take(&mut self.marker);
@@ -2264,6 +2299,15 @@ impl<'a, 's> Builder<'a, 's> {
         self.shift(0, marker.len());
         self.marked = marker.len();
         marker.len()
+    }
+
+    /// Keeps a gap as wide as it is in the file. A line can end at its last space, but not at the start of a line.
+    fn push_gap(&mut self, width: usize) {
+        let ends = width > 0 && !self.text.is_empty() && !self.text.ends_with(['\n', ' ', '\u{a0}']);
+        self.text.extend(std::iter::repeat_n('\u{a0}', width.min(WIDEST_GAP) - usize::from(ends)));
+        if ends {
+            self.text.push(' ');
+        }
     }
 
     /// Whether raised or lowered text shows in small characters. If not, only its digits do, as in `3rd`.
@@ -2950,6 +2994,14 @@ mod tests {
         }
         let css = Styles::parse(".c { font-family: 'Courier New', monospace }");
         assert_eq!(blocks_with("<p><span class='c'>list.Add x</span></p>", &css, |name| name).blocks[0].text, "list.Add x");
+    }
+
+    #[test]
+    fn preformatted_text_keeps_its_lines() {
+        let read = |page: &str| blocks(page).blocks.iter().map(|block| block.text.replace('\u{a0}', "_")).collect::<Vec<_>>();
+        assert_eq!(read("<pre class='x'>\n  <b>if</b> a:\r\n    b.C(1)   # d \n\n\t<i>e</i>\n</pre><p>f\n g</p>"), ["__if a:\n____b.C(1)__ # d\n\n________e", "f g"]);
+        assert_eq!(read("<ul><li><pre> a\n b</pre></li><li><pre> </pre>c</li></ul>"), ["• _a\n_b", "• c"]);
+        assert_eq!(read("<p style='white-space: pre-line'>a\n  b  c</p><pre style='white-space: normal'>a\n b</pre>"), ["a\nb c", "a b"]);
     }
 
     #[test]
