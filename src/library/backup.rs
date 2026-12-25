@@ -16,6 +16,7 @@ const ABOUT_BOOKS: [&str; 4] = ["books", "columns", "tags", "cells"];
 const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_index", "description", "published", "translator"];
 /// GitHub takes no file larger than 100 MB.
 const LARGEST: u64 = 95_000_000;
+const DB_FILES: [&str; 4] = [DB_NAME, "library.db-journal", "library.db-wal", "library.db-shm"];
 
 fn fail(e: impl ToString) -> String {
     e.to_string()
@@ -739,8 +740,20 @@ pub fn is_on(root: &Path) -> bool {
     root.join(".git").exists() && run(root, "git", &["remote", "get-url", "origin"]).is_ok()
 }
 
+/// A link in a repository can point at a file outside the library, and Ribbon would write there.
+fn refuse_links(root: &Path) -> Result<(), String> {
+    let mut own: Vec<_> = [RECORDS, ".gitignore", ".ribbon", COVERS].iter().map(|name| root.join(name)).collect();
+    own.extend(DB_FILES.iter().map(|name| root.join(name)));
+    own.extend(fs::read_dir(root.join(COVERS)).into_iter().flatten().flatten().map(|entry| entry.path()));
+    match own.iter().find(|path| path.is_symlink()) {
+        Some(link) => Err(format!("{} is a link to a different place, so Ribbon does not use this library.", link.strip_prefix(root).unwrap_or(link).display())),
+        None => Ok(()),
+    }
+}
+
 fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
+    refuse_links(root)?;
     export(lib)?;
     let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
     write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
@@ -799,10 +812,8 @@ pub fn restore(repository: &str, into: &Path, books_only: bool) -> Result<(), St
     let parent = into.parent().ok_or("The library needs a folder to go in.")?;
     fs::create_dir_all(parent).map_err(fail)?;
     run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy()])?;
-    if books_only {
-        only_books(into).inspect_err(|_| drop(fs::remove_dir_all(into)))?;
-    }
-    Ok(())
+    let checked = refuse_links(into).and_then(|()| if books_only { only_books(into) } else { Ok(()) });
+    checked.inspect_err(|_| drop(fs::remove_dir_all(into)))
 }
 
 fn only_books(root: &Path) -> Result<(), String> {
@@ -867,6 +878,21 @@ mod tests {
         assert_eq!((marks.len(), marks[0].note.as_str(), marks[0].start), (1, "A yawl.", place));
         assert_eq!(copy.db.reading().unwrap()[0].seconds, 600);
         assert_eq!(copy.db.setting("layout").as_deref(), Some("table"));
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_with_a_link_out_of_its_folder_is_refused() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-links-{}", std::process::id()));
+        for name in [RECORDS, ".gitignore", ".ribbon", COVERS, ".ribbon/covers/heart.fb2.jpg", DB_NAME] {
+            let _ = fs::remove_dir_all(&scratch);
+            let link = scratch.join("library").join(name);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            assert!(refuse_links(&scratch.join("library")).is_ok());
+            std::os::unix::fs::symlink(scratch.join("outside"), &link).unwrap();
+            assert!(refuse_links(&scratch.join("library")).is_err(), "{name}");
+        }
         let _ = fs::remove_dir_all(&scratch);
     }
 
