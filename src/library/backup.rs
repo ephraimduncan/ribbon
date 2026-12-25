@@ -8,11 +8,12 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::env;
 use std::fmt;
 use std::fs;
 use std::hash::Hash;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 pub const RECORDS: &str = "library.json";
@@ -819,7 +820,14 @@ fn waits(book: &ImportRow, path: &str) -> bool {
 }
 
 fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
-    let done = Command::new(program).args(args).current_dir(root).output().map_err(|e| format!("Could not run {program}: {e}"))?;
+    let mut command = Command::new(program);
+    command.args(args).current_dir(root);
+    // An app that starts from Finder does not get the folders of Homebrew.
+    let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    if let Ok(path) = env::join_paths(env::split_paths(&path).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))) {
+        command.env("PATH", path);
+    }
+    let done = command.output().map_err(|e| format!("Could not run {program}: {e}"))?;
     if done.status.success() {
         return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
     }
