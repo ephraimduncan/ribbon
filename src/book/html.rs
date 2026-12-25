@@ -358,11 +358,18 @@ impl<'a> Iterator for Tokens<'a> {
                 continue;
             }
             let at = self.at;
-            let end = tag_end(bytes);
-            self.at += end;
+            let mut end = tag_end(bytes);
             if bytes.len() >= 2 && matches!(bytes[1], b'!' | b'?') {
+                if bytes.get(..9).is_some_and(|name| name.eq_ignore_ascii_case(b"<!doctype"))
+                    && let Some(open) = find_byte(&bytes[..end], b'[')
+                    && let Some(list) = declarations_end(&bytes[open + 1..])
+                {
+                    end = open + 1 + list;
+                }
+                self.at += end;
                 continue;
             }
+            self.at += end;
             let inner = rest[1..end].trim_end_matches('>');
             let close = inner.starts_with('/');
             let inner = inner.trim_start_matches('/');
@@ -423,6 +430,26 @@ pub(crate) fn tag_end(bytes: &[u8]) -> usize {
         }
     }
     bytes.len()
+}
+
+/// Where a DOCTYPE ends if it has declarations of its own in brackets, counted from after the first bracket.
+fn declarations_end(bytes: &[u8]) -> Option<usize> {
+    let past = |from: usize, mark: &[u8]| bytes[from..].windows(mark.len()).position(|w| w == mark).map(|i| from + i + mark.len());
+    let mut i = 0;
+    loop {
+        let rest = &bytes[i..];
+        i = match rest.first()? {
+            b']' => {
+                let end = rest[1..].iter().position(|b| !b.is_ascii_whitespace())?;
+                return (rest[1 + end] == b'>').then_some(i + end + 2);
+            }
+            b'<' if rest.starts_with(b"<!--") => past(i, b"-->")?,
+            b'<' if rest.starts_with(b"<?") => past(i, b"?>")?,
+            b'<' if !rest.starts_with(b"<!") => return None,
+            quote @ (b'"' | b'\'') => i + 2 + find_byte(&rest[1..], *quote)?,
+            _ => i + 1,
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1803,6 +1830,16 @@ mod tests {
     fn a_cdata_section_shows_its_text_as_written() {
         let p = blocks("<p><![CDATA[Write &lt;b&gt; for bold, a < b && c]]> &amp; go</p>");
         assert_eq!(p.blocks[0].text, "Write &lt;b&gt; for bold, a < b && c & go");
+    }
+
+    #[test]
+    fn a_doctype_with_a_list_of_its_own_is_not_text() {
+        let list = r#"<!DOCTYPE html PUBLIC "a" "b" [ <!ENTITY foo "a]>b"> <!-- it's ]> --> <?go ]> ?> <!ELEMENT p ANY> ] >"#;
+        for (doctype, text) in [(list, "One"), ("<!doctype html []>", "One"), ("<!DOCTYPE html>", "One"), ("<!DOCTYPE html [ <!ENTITY foo \"foo\">", "One")] {
+            let p = blocks(&format!("{doctype}<html><body><p>One</p><p>[2]></p></body></html>"));
+            let texts: Vec<_> = p.blocks.iter().map(|b| b.text.as_str()).collect();
+            assert_eq!(texts, [text, "[2]>"], "{doctype}");
+        }
     }
 
     #[test]
