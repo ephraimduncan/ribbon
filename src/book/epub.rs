@@ -166,76 +166,95 @@ impl Package {
         let mut spine_ids = Vec::new();
         let mut ncx_id = None;
         let mut cover_id = None;
-        let mut field: Option<(String, Option<String>)> = None;
+        let mut field: Option<(String, Option<String>, String)> = None;
         let mut creators: Vec<(String, String, String)> = Vec::new();
         let mut roles: FastMap<String, String> = FastMap::default();
         for token in html::tokens(opf) {
-            match token {
-                Token::Tag(tag) if tag.close => field = None,
-                Token::Tag(tag) => match local(&tag.name) {
-                    "item" => {
-                        let href = tag.attr("href").unwrap_or_default();
-                        manifest.insert(tag.attr("id").unwrap_or_default(), (
-                            join(opf_path, &href),
-                            tag.attr("media-type").unwrap_or_default(),
-                            tag.attr("properties").unwrap_or_default(),
-                        ));
-                    }
-                    "itemref" => spine_ids.extend(tag.attr("idref")),
-                    "spine" => ncx_id = tag.attr("toc"),
-                    "meta" => {
-                        let content = tag.attr("content").unwrap_or_default();
-                        match tag.attr("name").as_deref() {
-                            Some("cover") => cover_id = Some(content),
-                            Some("calibre:series") => p.meta.series = content,
-                            Some("calibre:series_index") => p.meta.series_index = content.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
-                            _ => {}
-                        }
-                        if let Some(property) = tag.attr("property") {
-                            field = Some((property, tag.attr("refines")));
-                        }
-                    }
-                    name if name.starts_with("dc:") => {
-                        let role = tag.attr("opf:role").or_else(|| tag.attr("role"));
-                        let id = tag.attr("id").map(|id| format!("#{id}"));
-                        if matches!(name, "dc:creator" | "dc:contributor") {
-                            creators.push((id.clone().unwrap_or_default(), role.clone().unwrap_or_default(), String::new()));
-                        }
-                        field = Some((name.to_string(), id));
-                    }
-                    _ => {}
-                },
+            let tag = match token {
+                Token::Tag(tag) => tag,
                 Token::Text(raw) => {
-                    let Some((name, refines)) = &field else { continue };
-                    let value = html::squash(&html_escape::decode_html_entities(raw));
-                    if value.is_empty() {
-                        continue;
+                    if let Some((_, _, text)) = &mut field {
+                        text.push_str(&html_escape::decode_html_entities(raw));
                     }
-                    match name.as_str() {
-                        "dc:identifier" => p.ids.push(value.split_whitespace().collect()),
-                        "dc:title" if p.meta.title.is_empty() => p.meta.title = value,
-                        "dc:creator" | "dc:contributor" => {
-                            if let Some(last) = creators.last_mut() {
-                                last.2 = value;
-                                if name == "dc:creator" && last.1.is_empty() {
-                                    last.1 = "aut".into();
-                                }
+                    continue;
+                }
+            };
+            let name = local(&tag.name);
+            let inner = !name.starts_with("dc:") && !matches!(name, "meta" | "metadata" | "manifest");
+            if inner && let Some((field, _, text)) = &mut field {
+                // Only a description keeps the tags inside it: they part its paragraphs.
+                if field == "dc:description" {
+                    text.push_str(&format!("<{}{name}>", if tag.close { "/" } else { "" }));
+                } else if name == "br" {
+                    text.push(' ');
+                }
+                continue;
+            }
+            if let Some((field, refines, text)) = field.take() {
+                let value = html::squash(&text);
+                match field.as_str() {
+                    _ if value.is_empty() => {}
+                    "dc:identifier" => p.ids.push(value.split_whitespace().collect()),
+                    "dc:title" if p.meta.title.is_empty() => p.meta.title = value,
+                    "dc:creator" | "dc:contributor" => {
+                        if let Some(last) = creators.last_mut() {
+                            last.2 = value;
+                            if field == "dc:creator" && last.1.is_empty() {
+                                last.1 = "aut".into();
                             }
                         }
-                        "dc:description" => p.meta.description = html::squash(&html::blocks(&value).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
-                        "dc:date" if p.meta.published.is_empty() => p.meta.published = value.chars().take(4).collect(),
-                        "dc:language" => p.meta.language = value,
-                        "dc:subject" => p.meta.tags.push(value),
-                        "role" => {
-                            if let Some(target) = refines.as_deref().filter(|r| !r.is_empty()) {
-                                roles.insert(target.to_string(), value);
-                            }
+                    }
+                    "dc:description" => p.meta.description = html::squash(&html::blocks(&value).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
+                    "dc:date" if p.meta.published.is_empty() => p.meta.published = value.chars().take(4).collect(),
+                    "dc:language" => p.meta.language = value,
+                    "dc:subject" => p.meta.tags.push(value),
+                    "role" => {
+                        if let Some(target) = refines.filter(|r| !r.is_empty()) {
+                            roles.insert(target, value);
                         }
-                        "belongs-to-collection" => p.meta.series = value,
-                        "group-position" => p.meta.series_index = value.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
+                    }
+                    "belongs-to-collection" => p.meta.series = value,
+                    "group-position" => p.meta.series_index = value.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
+                    _ => {}
+                }
+            }
+            if tag.close {
+                continue;
+            }
+            match name {
+                "item" => {
+                    let href = tag.attr("href").unwrap_or_default();
+                    manifest.insert(tag.attr("id").unwrap_or_default(), (
+                        join(opf_path, &href),
+                        tag.attr("media-type").unwrap_or_default(),
+                        tag.attr("properties").unwrap_or_default(),
+                    ));
+                }
+                "itemref" => spine_ids.extend(tag.attr("idref")),
+                "spine" => ncx_id = tag.attr("toc"),
+                "meta" => {
+                    let content = tag.attr("content").unwrap_or_default();
+                    match tag.attr("name").as_deref() {
+                        Some("cover") => cover_id = Some(content),
+                        Some("calibre:series") => p.meta.series = content,
+                        Some("calibre:series_index") => p.meta.series_index = content.parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0),
                         _ => {}
                     }
+                    if let Some(property) = tag.attr("property").filter(|_| !tag.empty) {
+                        field = Some((property, tag.attr("refines"), String::new()));
+                    }
                 }
+                name if name.starts_with("dc:") => {
+                    let role = tag.attr("opf:role").or_else(|| tag.attr("role"));
+                    let id = tag.attr("id").map(|id| format!("#{id}"));
+                    if matches!(name, "dc:creator" | "dc:contributor") {
+                        creators.push((id.clone().unwrap_or_default(), role.clone().unwrap_or_default(), String::new()));
+                    }
+                    if !tag.empty {
+                        field = Some((name.to_string(), id, String::new()));
+                    }
+                }
+                _ => {}
             }
         }
         for (id, role, _) in &mut creators {
@@ -446,6 +465,26 @@ mod tests {
             <item href="text/cover.xhtml" id="cover" media-type="application/xhtml+xml"/>
             </manifest></package>"#;
         assert_eq!(Package::parse(opf, "EPUB/content.opf").cover.as_deref(), Some("EPUB/images/cover.jpg"));
+    }
+
+    fn meta(metadata: &str) -> Meta {
+        Package::parse(&format!("<package><metadata>{metadata}</metadata><manifest></manifest></package>"), "content.opf").meta
+    }
+
+    #[test]
+    fn a_description_keeps_all_its_text() {
+        let cases = [
+            ("A tale of <i>whale</i>s at sea.", "A tale of whales at sea."),
+            ("<p>First para.</p><p>Second para.</p>", "First para. Second para."),
+            ("<h:p>First para.</h:p><h:p>Second para.</h:p>", "First para. Second para."),
+            ("One.<br/>Two.<br/>Three.", "One. Two. Three."),
+            ("&lt;p&gt;First &amp;amp; last.&lt;/p&gt;&lt;p&gt;Second para.&lt;/p&gt;", "First & last. Second para."),
+            ("<![CDATA[<p>First para.</p><p>Second para.</p>]]>", "First para. Second para."),
+        ];
+        for (source, text) in cases {
+            let meta = meta(&format!("<dc:title/><dc:description>{source}</dc:description><meta property='x'/><dc:title>A <i>Whale</i><br/>Tale</dc:title>"));
+            assert_eq!((meta.description.as_str(), meta.title.as_str()), (text, "A Whale Tale"), "{source}");
+        }
     }
 
     #[test]
