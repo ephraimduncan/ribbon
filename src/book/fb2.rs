@@ -13,16 +13,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let secs = sections(&source);
     let verse = html::Styles::parse("poem, stanza { margin: 1em 0; text-indent: 0 }");
     let parse_section = |section: &&str| {
-        let mut parsed = html::read_with(section, &verse, |name| match name {
-            "title" => "hgroup",
-            "emphasis" => "i",
-            "strong" => "b",
-            "subtitle" => "h3",
-            "v" | "text-author" | "annotation" => "p",
-            "epigraph" | "cite" => "blockquote",
-            "empty-line" => "hr",
-            name => name,
-        });
+        let mut parsed = html::read_with(section, &verse, html_name);
         let mut usual = html::usual([&parsed]);
         // In a section of short stanzas, the space between them is not the usual space between lines.
         if parsed.blocks.iter().any(|block| block.unindented) {
@@ -46,6 +37,19 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).copied();
     }
     Ok(book)
+}
+
+fn html_name(name: &str) -> &str {
+    match name {
+        "title" => "hgroup",
+        "emphasis" => "i",
+        "strong" => "b",
+        "subtitle" => "h3",
+        "v" | "text-author" | "annotation" => "p",
+        "epigraph" | "cite" => "blockquote",
+        "empty-line" => "hr",
+        name => name,
+    }
 }
 
 pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
@@ -154,6 +158,12 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
     let mut person = [String::new(), String::new(), String::new()];
     let mut nickname = String::new();
     for token in html::tokens(source) {
+        if let Token::Tag(tag) = &token
+            && let name = html_name(&tag.name)
+            && (matches!(name, "br" | "hr") || html::is_block(name))
+        {
+            meta.description.push(' ');
+        }
         match token {
             Token::Tag(tag) if tag.close => {
                 if matches!(tag.name.as_ref(), "author" | "translator") && path.iter().any(|p| p == "title-info") {
@@ -192,8 +202,10 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
                 }
             }
             Token::Text(raw) => {
-                let value = html::squash(&html_escape::decode_html_entities(raw));
-                if value.is_empty() || !path.iter().any(|p| p == "title-info") {
+                let text = html_escape::decode_html_entities(raw);
+                let value = html::squash(&text);
+                let described = path.iter().any(|p| p == "annotation");
+                if (value.is_empty() && !described) || !path.iter().any(|p| p == "title-info") {
                     continue;
                 }
                 let parent = path.iter().rev().nth(1).map(String::as_str);
@@ -206,17 +218,13 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
                     (Some("genre"), _) => meta.tags.push(value.replace('_', " ")),
                     (Some("lang"), _) => meta.language = value,
                     (Some("date"), _) if !year(&value).is_empty() => meta.published = year(&value),
-                    _ if path.iter().any(|p| p == "annotation") => {
-                        if !meta.description.is_empty() {
-                            meta.description.push(' ');
-                        }
-                        meta.description.push_str(&value);
-                    }
+                    _ if described => meta.description.push_str(&text),
                     _ => {}
                 }
             }
         }
     }
+    meta.description = html::squash(&meta.description);
     (meta, covers)
 }
 
@@ -446,5 +454,12 @@ mod tests {
         assert_eq!(year("<date value=\"2002-10-19\"/>"), "2002");
         assert_eq!(year("<date value=\"2006-01-01\">1887</date>"), "1887");
         assert_eq!(year("<date>1958-1962</date>"), "1958");
+    }
+
+    #[test]
+    fn a_description_has_spaces_only_where_the_file_has_them() {
+        let text = |annotation: &str| about(&format!("<annotation>{annotation}</annotation>")).description;
+        assert_eq!(text("<p><strong>W</strong>hen (<emphasis>Nellie</emphasis>) sails up the <emphasis>Congo</emphasis>, <strong>by</strong> <emphasis>boat</emphasis>.</p>"), "When (Nellie) sails up the Congo, by boat.");
+        assert_eq!(text("<p>One.</p><p>Two.</p><subtitle>Three</subtitle><poem><stanza><v>Four</v><v>Five</v></stanza><text-author>Six</text-author></poem>Seven<empty-line/>Eight"), "One. Two. Three Four Five Six Seven Eight");
     }
 }
