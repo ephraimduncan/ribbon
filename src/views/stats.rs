@@ -270,7 +270,7 @@ fn stats_row(s: &App, i: usize, today: i32) -> El {
                 .child(head("Book").grow(1.0).min_w(TITLE))
                 .children(COLUMNS.map(|(name, width, least)| head(name).w(width).shrink().min_w(least)))
         });
-        return col().w_full().gap(40.0).child(figures).child(chart_days(&st.days_30, today, s.pointed, &p)).child(foot);
+        return col().w_full().gap(40.0).child(figures).child(chart_days(&st.days_30, today, s.pointed.filter(|_| s.sheet.is_none()), &p)).child(foot);
     }
     let Some(stat) = st.books.get(i - 1) else { return el() };
     let book = &s.data.books[stat.book_idx];
