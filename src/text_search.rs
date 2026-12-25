@@ -82,6 +82,10 @@ impl TextSearch {
         self.index.as_ref().and_then(|index| index.quoted(passage.book, passage.chapter).ok()).unwrap_or_default()
     }
 
+    fn places_in(&self, book: BookId) -> Option<Vec<Hit>> {
+        self.index.as_ref()?.hits_in(book, &self.asked).ok()
+    }
+
     fn ask(&mut self) {
         self.asks += 1;
         let _ = self.send.send((self.asks, self.asked.clone()));
@@ -152,19 +156,23 @@ pub fn set_words(s: &mut App, words: &str) {
     }
 }
 
+const NO_PLACES: &str = "Ribbon could not read all the places in this book. Quit Ribbon and open it again.";
+
 /// Shows each place in one book, in the order of the book, or only the best three again.
 pub fn open_book(s: &mut App, book: BookId) {
     let Some(t) = &mut s.text else { return };
-    if !t.open.insert(book) {
-        t.open.remove(&book);
+    if t.open.remove(&book) {
         t.all.remove(&book);
         return;
     }
-    if matches!(t.found, Some(Found::Places(_)))
-        && let Some(hits) = t.index.as_ref().and_then(|index| index.hits_in(book, &t.asked).ok())
-    {
+    if matches!(t.found, Some(Found::Places(_))) {
+        let Some(hits) = t.places_in(book) else {
+            s.notice = Some(NO_PLACES.into());
+            return;
+        };
         t.all.insert(book, hits);
     }
+    t.open.insert(book);
 }
 
 /// Opens the book at a place that the search found, with the other places of that book in the search panel.
@@ -174,7 +182,13 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     let words = t.asked.clone();
     let (places, passage): (Vec<Hit>, Option<Passage>) = match &t.found {
         Some(Found::Quotes(passage, books)) => (books.iter().filter(|b| b.book == hit.book).flat_map(|b| b.cites.iter().map(|c| c.hit.clone())).collect(), Some(passage.clone())),
-        _ => (t.index.as_ref().and_then(|index| index.hits_in(hit.book, &words).ok()).unwrap_or_default(), None),
+        _ => {
+            let places = t.places_in(hit.book);
+            if places.is_none() {
+                s.notice = Some(NO_PLACES.into());
+            }
+            (places.unwrap_or_else(|| vec![hit.clone()]), None)
+        }
     };
     actions::open_at(s, hit.book, hit.opens);
     let Some(r) = &mut s.reader else { return };
