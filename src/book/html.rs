@@ -1049,7 +1049,7 @@ fn declared(body: &str) -> Declared {
                 let plain = value.contains("url(") || value.split_whitespace().all(|word| matches!(word, "inside" | "outside"));
                 style.list = if plain { Some(Marker::Bullet) } else { known.or(style.list) };
             }
-            "quotes" => style.quotes = Some(value != "none"),
+            "quotes" => style.quotes = Some(value != "none" && !["\"\"", "''"].iter().any(|empty| value.starts_with(empty))),
             "text-decoration" | "text-decoration-line" => style.struck = Some(value.contains("line-through")),
             _ => {}
         }
@@ -1718,7 +1718,7 @@ impl<'a, 's> Builder<'a, 's> {
 
     /// The marks around a `q`, which a reader has to add. A book that types them too gets no second pair.
     fn quote_marks(&self, rest: Tokens<'a>) -> Option<(&'static str, char)> {
-        let (marks, typed) = if self.open.iter().all(|open| open.name != "q") { (("“", '”'), ['“', '„', '«', '"']) } else { (("‘", '’'), ['‘', '‚', '‹', '\'']) };
+        let (marks, typed) = if self.open.iter().all(|open| open.name != "q") { (("“", '”'), ['“', '„', '«', '»', '"']) } else { (("‘", '’'), ['‘', '‚', '‹', '›', '\'']) };
         let first = rest.map_while(|token| match token {
             Token::Text(text) => Some(html_escape::decode_html_entities(text)),
             Token::Literal(text) => Some(Cow::Borrowed(text)),
@@ -2814,13 +2814,14 @@ mod tests {
 
     #[test]
     fn a_q_gets_its_marks() {
-        let read = |page: &str| blocks_with(page, &Styles::parse(".none { quotes: none }"), |name| name).blocks.into_iter().map(|b| b.text).collect::<Vec<_>>();
+        let read = |page: &str| blocks_with(page, &Styles::parse(".none { quotes: none } .empty { quotes: '' '' }"), |name| name).blocks.into_iter().map(|b| b.text).collect::<Vec<_>>();
         for (page, texts) in [
             ("<p>He said <q>no</q> twice.</p>", &["He said “no” twice."][..]),
             ("<p><q>Go,</q> she said. <q>He told me <q>no</q>.</q></p>", &["“Go,” she said. “He told me ‘no’.”"]),
             ("<p><q><q>No</q> was all.</q></p>", &["“‘No’ was all.”"]),
             ("<p>He said “<q>no</q>” and <q>&ldquo;yes&rdquo;</q>.</p>", &["He said “no” and “yes”."]),
-            ("<p class='none'>He said <q>no</q>.</p>", &["He said no."]),
+            ("<p class='none'>He said <q>no</q>.</p><p class='empty'>He said <q>no</q>.</p>", &["He said no.", "He said no."]),
+            ("<p><q>»Nein«</q></p>", &["»Nein«"]),
             ("<p>He <q>left.</p><p>Then</p>", &["He “left.”", "Then"]),
             ("<div><q><p>One.</p><p>Two.</p></q><p>Three.</p></div>", &["“One.", "Two.”", "Three."]),
             ("<p>“<q>He said <q>no</q>.</q>”</p><ul><li><q><p>One.</p></q></li></ul>", &["“He said ‘no’.”", "• “One.”"]),
