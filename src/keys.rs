@@ -1195,4 +1195,31 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn the_band_goes_to_the_place_that_the_user_opens() {
+        let (dir, mut rt) = reading("band", Layout::Scroll);
+        rewrite(&mut rt, |i| if i % 50 == 3 { "a sea, a whale and a sea".into() } else { "a large fish".into() });
+        press(&mut rt, Key::Command('f'), false);
+        let bands = |rt: &Runtime<App>| rt.elements().into_iter().filter(|e| e.role == "mark" && e.path.contains("/rows/")).map(|e| (e.path.split("/b0-").nth(1).unwrap().split('/').next().unwrap().to_string(), e.text.unwrap_or_default())).collect::<Vec<_>>();
+        let search = |rt: &mut Runtime<App>, words: &str| {
+            open(rt).find.text = words.into();
+            press(rt, Key::Enter, false);
+        };
+        search(&mut rt, "sea");
+        let mut across = Vec::new();
+        for (row, block) in [(0, "3"), (1, "3"), (2, "53")] {
+            tap(&mut rt, &format!("found-{row}"));
+            settle(&mut rt);
+            assert_eq!(bands(&rt), [(block.to_string(), "sea".to_string())]);
+            across.push(open(&mut rt).sought.as_ref().unwrap().words[0].start);
+            tap(&mut rt, "find");
+        }
+        assert_eq!(across, [2, 21, 2]);
+        search(&mut rt, "sea");
+        assert_eq!(bands(&rt).len(), 1);
+        search(&mut rt, "whale");
+        assert!(bands(&rt).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

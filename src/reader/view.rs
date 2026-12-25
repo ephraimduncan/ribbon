@@ -1,6 +1,6 @@
 use super::flow::{Column, LABEL_GAP, Laid, Shape, label_style, link_target};
 use super::lines::Face;
-use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, html_between, parse_key, selected, slices_between};
+use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Sought, Step, html_between, parse_key, selected, slices_between};
 use crate::bible;
 use crate::book::Kind;
 use crate::book::html::Align as Side;
@@ -1149,7 +1149,13 @@ fn found(r: &Reader) -> El {
                 col().key(format!("found-{}", i - 1)).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
                     .child(rich(&hit.snippet, Vec::new()).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap().max_lines(3).text_highlights(hit.marks.iter().map(|m| TextHighlight::new(m.clone(), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink))))
                     .child(text(&hit.label).font(face(12.0, 400.0, 16.0)).color(p.label).w_full().truncate())
-                    .on_press_tx(go_to(hit.place))
+                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                        let Some(r) = &mut s.reader else { return };
+                        let Some(hit) = r.found.get(i - 1) else { return };
+                        let place = hit.place;
+                        r.sought = Some(Sought { place, words: hit.words.clone() });
+                        go_to(place)(s, tx);
+                    })
             },
         )
 }

@@ -139,6 +139,8 @@ pub struct NoteDraft {
 
 pub struct Found {
     pub place: Place,
+    /// The found words in the block.
+    pub words: Vec<Range<usize>>,
     pub label: String,
     pub snippet: String,
     pub marks: Vec<Range<usize>>,
@@ -151,7 +153,7 @@ pub enum Undo {
     Verses(BTreeMap<(usize, u16, u16), Pen>),
 }
 
-/// The words that a search of the library found in the block where the book opened.
+/// The found words in the block of the place that the user opened last.
 pub struct Sought {
     pub place: Place,
     pub words: Vec<Range<usize>>,
@@ -1095,8 +1097,9 @@ impl Reader {
                     }
                     let words = unfold(&b.text, at..at + needle.len());
                     let place = Place { chapter, block, offset: words.start };
-                    let (snippet, marks) = clip_to(&b.text, &[words], 40, 110);
-                    found.push(Found { place, label: self.label_at(place), snippet, marks });
+                    let words = vec![words];
+                    let (snippet, marks) = clip_to(&b.text, &words, 40, 110);
+                    found.push(Found { place, words, label: self.label_at(place), snippet, marks });
                 }
             }
         }
@@ -1105,7 +1108,11 @@ impl Reader {
 
     /// Lists the answer for the words in the search field.
     pub fn show_found(&mut self, found: Vec<Found>, places: usize) {
-        (self.found, self.places, self.asked) = (found, places, self.find.text.trim().to_string());
+        let asked = self.find.text.trim().to_string();
+        if asked != self.asked {
+            self.sought = None;
+        }
+        (self.found, self.places, self.asked) = (found, places, asked);
     }
 
     pub fn pause(&mut self) {

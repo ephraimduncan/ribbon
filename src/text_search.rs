@@ -89,7 +89,7 @@ impl TextSearch {
             Some(passage) => index.citing(&passage)?.into_iter().map(|cite| cite.hit).filter(|hit| hit.book == book).collect(),
             None => index.hits_in(book, words)?,
         };
-        Ok(hits.into_iter().map(|h| reader::Found { place: h.place, label: h.head, snippet: h.text, marks: h.marks }).collect())
+        Ok(hits.into_iter().map(|h| reader::Found { place: h.place, words: h.found, label: h.head, snippet: h.text, marks: h.marks }).collect())
     }
 
     fn ask(&mut self) {
