@@ -436,7 +436,7 @@ fn table(s: &App, p: &Palette) -> El {
         .child(narrows(head("head-series", "Series", Some(170.0), SortBy::Series)))
         .child(narrows(head("head-tags", "Tags", Some(160.0), SortBy::Tags)))
         .child(head("head-rating", "Rating", Some(84.0), SortBy::Rating))
-        .child(head("head-time", "Time to read", Some(112.0), SortBy::Words))
+        .child(head("head-time", "Time to read", Some(112.0), SortBy::Time))
         .child(head("head-format", "Format", Some(64.0), SortBy::Format));
     for column in &s.data.columns {
         let id = column.id;

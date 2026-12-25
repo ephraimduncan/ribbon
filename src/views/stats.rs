@@ -64,9 +64,13 @@ impl Pace {
         Pace { books, library }
     }
 
-    pub fn time_to_read(&self, book: &BookRow) -> Option<String> {
+    pub fn seconds(&self, book: &BookRow) -> Option<i64> {
         let speed = self.books.get(&book.id).copied().unwrap_or(self.library);
-        book.words.map(|words| span(words as i64 * 60 / speed.max(1)))
+        book.words.map(|words| words as i64 * 60 / speed.max(1))
+    }
+
+    pub fn time_to_read(&self, book: &BookRow) -> Option<String> {
+        self.seconds(book).map(span)
     }
 }
 

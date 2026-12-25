@@ -9,6 +9,7 @@ use crate::library::search::{Context, Query, contains_ci, fold};
 use crate::library::text::{Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
+use crate::views::Pace;
 use rune::{Pixels, TextEdit, Tx, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
@@ -51,7 +52,7 @@ pub enum SortBy {
     Tags,
     Rating,
     Format,
-    Words,
+    Time,
     Column(i64),
 }
 
@@ -122,7 +123,7 @@ pub struct Index {
     pub series: Vec<(String, usize)>,
     pub by_search: FastMap<i64, usize>,
     pub total_read_seconds: i64,
-    pub pace: crate::views::Pace,
+    pub pace: Pace,
 }
 
 #[derive(Clone)]
@@ -713,7 +714,7 @@ impl App {
             by_search.insert(saved.id, count);
         }
         let total_read_seconds: i64 = self.data.reading.iter().map(|r| r.seconds).sum();
-        let pace = crate::views::Pace::of(&self.data.reading);
+        let pace = Pace::of(&self.data.reading);
         self.index = Index {
             at: cx.now,
             book_pos,
@@ -838,14 +839,14 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect();
-        let books = &self.data.books;
+        let (books, pace) = (&self.data.books, &self.index.pace);
         indices.sort_by(|&ai, &bi| {
-            let order = compare(&books[ai], &books[bi], sort.by);
+            let order = compare(&books[ai], &books[bi], sort.by, pace);
             if sort.down { order.reverse() } else { order }
         });
         let hero = if self.search.text.trim().is_empty() && matches!(self.nav, Nav::All | Nav::Reading) {
             let started = indices.iter().copied().enumerate().filter(|&(_, i)| books[i].status == Status::Reading && books[i].opened.is_some());
-            started.max_by(|a, b| compare(&books[a.1], &books[b.1], SortBy::Opened))
+            started.max_by(|a, b| compare(&books[a.1], &books[b.1], SortBy::Opened, pace))
         } else {
             None
         };
@@ -1288,7 +1289,7 @@ fn cmp_tags(a: &[String], b: &[String]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-fn compare(a: &BookRow, b: &BookRow, by: SortBy) -> std::cmp::Ordering {
+fn compare(a: &BookRow, b: &BookRow, by: SortBy, pace: &Pace) -> std::cmp::Ordering {
     match by {
         SortBy::Opened => a.opened.cmp(&b.opened).then(a.added.cmp(&b.added)).then(b.id.cmp(&a.id)),
         SortBy::Added => a.added.cmp(&b.added).then(b.id.cmp(&a.id)),
@@ -1298,7 +1299,7 @@ fn compare(a: &BookRow, b: &BookRow, by: SortBy) -> std::cmp::Ordering {
         SortBy::Tags => cmp_tags(&a.tags, &b.tags),
         SortBy::Rating => a.rating.cmp(&b.rating),
         SortBy::Format => a.format.cmp(&b.format),
-        SortBy::Words => a.words.cmp(&b.words),
+        SortBy::Time => pace.seconds(a).cmp(&pace.seconds(b)),
         SortBy::Column(id) => cmp_ignore_case(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
     }
 }
@@ -1466,6 +1467,28 @@ mod tests {
             app.highlight_search = TextEdit::new(typed);
             assert_eq!(app.highlights_view().total_highlights, 2, "{typed}");
         }
+    }
+
+    #[test]
+    fn a_sorted_column_agrees_with_what_it_shows() {
+        let home = scratch("columns");
+        let mut app = app(&home);
+        app.create_library();
+        for (title, words) in [("fast", 90_000), ("none", 85_000), ("slow", 80_000), ("blank", 1), ("long", 95_000), ("mixed", 2)] {
+            let id = add(&app, title, book::Meta { title: title.into(), ..book::Meta::default() }, 1);
+            let db = &app.lib.as_ref().unwrap().db;
+            db.set_words(id, words).unwrap();
+            let seconds = match title { "fast" => 3600, "slow" => 7200, _ => continue };
+            db.add_reading(Read { book: id, day: 1, seconds, words: if title == "fast" { 18_000 } else { 24_000 } }).unwrap();
+        }
+        app.refresh();
+        app.table = true;
+        let mut order = |by| {
+            app.table_sort = Some(Sort { by, down: false });
+            app.shown_indices().0.iter().map(|&i| app.data.books[i].title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(SortBy::Time), ["blank", "mixed", "fast", "none", "slow", "long"]);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
