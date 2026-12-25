@@ -18,6 +18,11 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
         .ok_or("The EPUB names no package file.")?;
     let opf = text(&mut zip, &opf_path).ok_or("The EPUB's package file is missing.")?;
     let package = Package::parse(&opf, &opf_path);
+    // The list of encrypted files can also hold fonts, or stay behind in a book that is no longer locked.
+    let encrypted = text(&mut zip, "META-INF/encryption.xml").map(|list| encrypted_files(&list)).unwrap_or_default();
+    if package.spine.iter().any(|path| encrypted.contains(path) && bytes_of(&mut zip, path).is_none_or(|page| std::str::from_utf8(&page).is_err())) {
+        return Err("This book is locked with DRM, so Ribbon cannot open it.".into());
+    }
 
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
     let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
@@ -99,6 +104,15 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     Ok(book)
 }
 
+fn encrypted_files(list: &str) -> Vec<String> {
+    html::tokens(list)
+        .filter_map(|token| match token {
+            Token::Tag(tag) if local(&tag.name) == "cipherreference" => tag.attr("uri").map(|uri| join("", &uri)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The style sheets that a page links in its head, in order.
 fn linked_sheets(source: &str, path: &str) -> Vec<String> {
     let head = &source[..html::find_ascii_ci(source.as_bytes(), b"<body").unwrap_or(source.len())];
@@ -150,6 +164,11 @@ fn imports(css: &str, path: &str) -> Vec<String> {
         }
         rest = after.trim_start();
     }
+}
+
+/// The name of a tag without its namespace prefix.
+fn local(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
 }
 
 fn is_note(blocks: &[Block]) -> bool {
@@ -392,11 +411,15 @@ mod tests {
     use std::io::Write;
 
     fn epub(files: &[(&str, &str)]) -> Vec<u8> {
+        zipped(&files.iter().map(|(name, body)| (*name, body.as_bytes())).collect::<Vec<_>>())
+    }
+
+    fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
         let mut zip = zip::ZipWriter::new(&mut out);
         for (name, body) in files {
             zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-            zip.write_all(body.as_bytes()).unwrap();
+            zip.write_all(body).unwrap();
         }
         zip.finish().unwrap();
         out.into_inner()
@@ -551,6 +574,19 @@ mod tests {
         assert_eq!(book.chapters[1].blocks[0].links.iter().map(|link| link.to).collect::<Vec<_>>(), places);
         assert_eq!(book.toc.iter().map(|entry| Some((entry.chapter, entry.block))).collect::<Vec<_>>(), places[..7]);
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
+    }
+
+    #[test]
+    fn a_locked_book_is_an_error() {
+        let opf = r#"<package><manifest><item id="a" href="a%201.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#;
+        let list = |file: &str| format!("<encryption xmlns:enc='http://www.w3.org/2001/04/xmlenc#'><enc:EncryptedData><enc:CipherData><enc:CipherReference URI='{file}'/></enc:CipherData></enc:EncryptedData></encryption>");
+        let open = |file: &str, page: &[u8]| {
+            let files: [(&str, &[u8]); 4] = [("META-INF/container.xml", CONTAINER.as_bytes()), ("META-INF/encryption.xml", &list(file).into_bytes()), ("OEBPS/content.opf", opf.as_bytes()), ("OEBPS/a 1.xhtml", page)];
+            read(&zipped(&files))
+        };
+        assert!(open("OEBPS/a%201.xhtml", b"\x9C\xF1\x02\xE8").unwrap_err().contains("DRM"));
+        assert!(open("OEBPS/a%201.xhtml", b"<p>Unlocked</p>").is_ok());
+        assert!(open("OEBPS/font.ttf", b"<p>Text</p>").is_ok());
     }
 
     #[test]
