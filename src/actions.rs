@@ -256,7 +256,7 @@ pub fn save_edit(s: &mut App) {
             published: row.published.clone(),
             translator: row.translator.clone(),
             language: String::new(),
-            tags: tags.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+            tags: split_tags(&tags, &row.tags),
         };
         lib.db.set_meta(row.id, &meta)?;
         if let Some(rating) = form.rating {
@@ -275,6 +275,20 @@ pub fn save_edit(s: &mut App) {
     let books = rows(s, &form.ids);
     let result = lib.db.transaction(|_| books.iter().try_for_each(save)).map_err(|e| e.to_string());
     report(s, result);
+}
+
+/// Splits the text of the Tags field at its commas, but keeps each tag of the book that has a comma in it.
+fn split_tags(text: &str, known: &[String]) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let ends = |tag: &&String| rest.strip_prefix(tag.as_str()).is_some_and(|after| after.is_empty() || after.starts_with(','));
+        let end = known.iter().filter(|tag| tag.contains(',')).filter(ends).map(String::len).max().or_else(|| rest.find(',')).unwrap_or(rest.len());
+        tags.push(rest[..end].trim().to_string());
+        rest = rest[end..].trim_start_matches(',').trim_start();
+    }
+    tags.retain(|tag| !tag.is_empty());
+    tags
 }
 
 pub fn find_books(s: &mut App) {
@@ -339,6 +353,38 @@ mod tests {
         }
         app.refresh();
         app
+    }
+
+    fn change(app: &mut App, ids: &[BookId], fill: impl FnOnce(&mut EditForm)) {
+        edit(app, ids.to_vec());
+        if let Some(Sheet::Edit(form)) = &mut app.sheet {
+            fill(form);
+        }
+        save_edit(app);
+    }
+
+    #[test]
+    fn an_edit_keeps_what_the_user_did_not_change() {
+        let mut app = app("edit");
+        let ids: Vec<BookId> = app.data.books.iter().map(|b| b.id).collect();
+        let tags = |app: &App, i: usize| app.data.books[i].tags.join("|");
+        let number = |app: &App, i: usize| app.data.books[i].series_index;
+
+        change(&mut app, &ids[..1], |form| form.rating = Some(4));
+        assert_eq!((app.data.books[0].rating, tags(&app, 0).as_str(), number(&app, 0)), (4, "History, Ancient|sea", 2.0));
+        change(&mut app, &ids, |form| form.author = TextEdit::new("Gibbon"));
+        assert_eq!((tags(&app, 0).as_str(), tags(&app, 1).as_str()), ("History, Ancient|sea", "Rome"));
+        assert_eq!((number(&app, 0), number(&app, 1)), (2.0, 3.0));
+        let _ = std::fs::remove_dir_all(&app.home);
+    }
+
+    #[test]
+    fn a_known_tag_with_a_comma_stays_whole() {
+        let known = ["History, Ancient".to_string(), "sea".to_string()];
+        assert_eq!(split_tags("History, Ancient, sea, new", &known), ["History, Ancient", "sea", "new"]);
+        assert_eq!(split_tags(" new ,, sea,History, Ancient", &known), ["new", "sea", "History, Ancient"]);
+        assert_eq!(split_tags("History, Ancient Rome,", &known), ["History", "Ancient Rome"]);
+        assert!(split_tags(" , ", &known).is_empty());
     }
 
     #[test]
