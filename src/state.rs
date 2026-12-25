@@ -558,7 +558,7 @@ impl App {
         let fetched = match done.try_recv() {
             Ok(fetched) => fetched,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("Ribbon stopped before the library was ready. Try again.".into()),
+            Err(TryRecvError::Disconnected) => Err("Ribbon could not get the library ready. Try again.".into()),
         };
         self.restoring = None;
         match fetched {
