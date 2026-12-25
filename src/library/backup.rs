@@ -1,10 +1,10 @@
-use super::{DB_NAME, Library};
+use super::{DB_NAME, Library, SHELF_ORDER, clean};
 use crate::book::{Meta, format_of};
 use crate::hash::{FastMap, FastSet};
 use icu_normalizer::ComposingNormalizerBorrowed;
 use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -17,7 +17,7 @@ use std::process::Command;
 
 pub const RECORDS: &str = "library.json";
 const COVERS: &str = ".ribbon/covers";
-const ABOUT_BOOKS: [&str; 4] = ["books", "columns", "tags", "cells"];
+const ABOUT_BOOKS: [&str; 5] = ["books", "columns", "tags", "cells", "shelves"];
 const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_index", "description", "published", "translator"];
 /// GitHub takes no file larger than 100 MB.
 const LARGEST: u64 = 95_000_000;
@@ -156,6 +156,24 @@ fn write_json_str(out: &mut Vec<u8>, s: &str) {
     }
 }
 
+fn write_names(out: &mut Vec<u8>, key: &str, names: &[String]) {
+    out.extend_from_slice(b"  \"");
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\": [");
+    if !names.is_empty() {
+        out.push(b'\n');
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(b"    ");
+            write_json_str(out, name);
+        }
+        out.extend_from_slice(b"\n  ");
+    }
+    out.extend_from_slice(b"],\n");
+}
+
 fn write_i64(out: &mut Vec<u8>, n: i64) {
     let mut buf = [0u8; 24];
     let mut v = n.unsigned_abs();
@@ -291,7 +309,7 @@ pub fn export(lib: &Library) -> Result<(), String> {
 
     let books = read_table(lib, "SELECT * FROM books ORDER BY path", &["id", "cover"], false)?;
     let searches = read_table(lib, "SELECT name, query FROM searches ORDER BY id", &[], false)?;
-    let settings = read_table(lib, "SELECT key, value FROM settings ORDER BY key", &[], false)?;
+    let settings = read_table(lib, &format!("SELECT key, value FROM settings WHERE key <> '{SHELF_ORDER}' ORDER BY key"), &[], false)?;
 
     let read_child = |table: &str| -> Result<Table, String> {
         let mut t = read_table(lib, &format!("SELECT * FROM {table}"), &["id"], true)?;
@@ -310,24 +328,12 @@ pub fn export(lib: &Library) -> Result<(), String> {
     bookmarks.write_json(&mut out, "bookmarks", &paths, &column_names, true);
     books.write_json(&mut out, "books", &paths, &column_names, true);
     cells.write_json(&mut out, "cells", &paths, &column_names, true);
-    out.extend_from_slice(b"  \"columns\": [");
-    if !ordered_columns.is_empty() {
-        out.push(b'\n');
-        for (i, name) in ordered_columns.iter().enumerate() {
-            if i > 0 {
-                out.extend_from_slice(b",\n");
-            }
-            out.extend_from_slice(b"    ");
-            write_json_str(&mut out, name);
-        }
-        out.extend_from_slice(b"\n  ],\n");
-    } else {
-        out.extend_from_slice(b"],\n");
-    }
+    write_names(&mut out, "columns", &ordered_columns);
     highlights.write_json(&mut out, "highlights", &paths, &column_names, true);
     reading.write_json(&mut out, "reading", &paths, &column_names, true);
     searches.write_json(&mut out, "searches", &paths, &column_names, true);
     settings.write_json(&mut out, "settings", &paths, &column_names, true);
+    write_names(&mut out, "shelves", &lib.shelves());
     tags.write_json(&mut out, "tags", &paths, &column_names, false);
     out.extend_from_slice(b"}\n");
     write_if_changed(&lib.root.join(RECORDS), &out)?;
@@ -494,6 +500,7 @@ struct ImportRecords {
     columns: Vec<JsonSql>,
     searches: Vec<ImportRow>,
     settings: Vec<ImportRow>,
+    shelves: Vec<JsonSql>,
     books: Vec<ImportRow>,
     tags: Vec<ImportRow>,
     cells: Vec<ImportRow>,
@@ -517,6 +524,7 @@ impl<'de> Deserialize<'de> for ImportRecords {
                         "columns" => rec.columns = map.next_value::<Option<Vec<JsonSql>>>()?.unwrap_or_default(),
                         "searches" => rec.searches = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
                         "settings" => rec.settings = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
+                        "shelves" => rec.shelves = map.next_value::<Option<Vec<JsonSql>>>()?.unwrap_or_default(),
                         "books" => rec.books = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
                         "tags" => rec.tags = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
                         "cells" => rec.cells = map.next_value::<Option<Vec<ImportRow>>>()?.unwrap_or_default(),
@@ -768,12 +776,34 @@ pub fn import(lib: &Library) -> Result<Vec<String>, String> {
     };
     conn.execute_batch("BEGIN").map_err(fail)?;
     match write() {
-        Ok(()) => conn.execute_batch("COMMIT").map(|()| missing).map_err(fail),
+        Ok(()) => conn.execute_batch("COMMIT").map_err(fail)?,
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(format!("Could not read {RECORDS}: {e}"))
+            return Err(format!("Could not read {RECORDS}: {e}"));
         }
     }
+    import_shelves(lib, &records.shelves)?;
+    Ok(missing)
+}
+
+/// Git keeps no empty folder and no order of folders.
+fn import_shelves(lib: &Library, names: &[JsonSql]) -> Result<(), String> {
+    let names: Vec<&str> = names.iter().filter_map(|name| if let Sql::Text(name) = &name.0 { Some(name.as_str()) } else { None }).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let shelves = lib.shelves();
+    let there = pair(names.iter().copied(), &shelves.iter().map(|shelf| (shelf.as_str(), shelf)).collect());
+    let mut order = Vec::new();
+    for name in names {
+        if let Some(&shelf) = there.get(name) {
+            order.push(shelf.clone());
+        } else {
+            lib.add_shelf(name).map_err(|e| format!("Could not make the shelf {name}: {e}"))?;
+            order.push(clean(name));
+        }
+    }
+    lib.db.set_setting(SHELF_ORDER, &json!(order).to_string()).map_err(fail)
 }
 
 /// A book with no file waits for it, but not one from the library of another reader: its record has no date.
@@ -935,7 +965,6 @@ fn only_books(root: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::library::db::{Highlight, Place, Read, Status};
-    use serde_json::json;
 
     const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
 
@@ -1072,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn tags_come_back_in_their_order() {
+    fn shelves_and_tags_come_back_in_their_order() {
         let scratch = std::env::temp_dir().join(format!("ribbon-backup-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         let (first, second) = (scratch.join("first"), scratch.join("second"));
@@ -1097,6 +1126,9 @@ mod tests {
         copy.sync(30).unwrap();
         import(&copy).unwrap();
         assert!(copy.db.books().unwrap().iter().all(|book| book.tags == tags));
+        copy.add_shelf("Attic").unwrap();
+        let shelves: Vec<String> = copy.shelves().iter().map(|shelf| fold(shelf)).collect();
+        assert_eq!(shelves, ["sea", "to lend", "r\u{e9}cits", "arctic", "attic"]);
         let _ = fs::remove_dir_all(&scratch);
     }
 

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub const DB_NAME: &str = "library.db";
 
 const COVER_RULES: &str = "2";
+const SHELF_ORDER: &str = "shelves";
 
 pub struct Library {
     pub root: PathBuf,
@@ -61,7 +62,9 @@ impl Library {
             .map(|e| (e.metadata().and_then(|m| m.created()).ok(), e.file_name().to_string_lossy().into_owned()))
             .filter(|(_, name)| !name.starts_with('.'))
             .collect();
-        shelves.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        // Git makes the folders of a restored library in its own order, so a restore keeps the order in the settings.
+        let restored: Vec<String> = self.db.setting(SHELF_ORDER).and_then(|names| serde_json::from_str(&names).ok()).unwrap_or_default();
+        shelves.sort_by_cached_key(|(created, name)| (restored.iter().position(|shelf| shelf == name).unwrap_or(restored.len()), *created, name.to_lowercase()));
         shelves.into_iter().map(|(_, name)| name).collect()
     }
 
