@@ -397,7 +397,7 @@ impl<'a> Iterator for Tokens<'a> {
                 Cow::Borrowed(raw_name)
             };
             let attrs = &inner[name_end..];
-            let empty = attrs.trim_end().ends_with('/');
+            let empty = closes_itself(attrs);
             let mut body = "";
             if !close && !empty && (name == "script" || (name == "style" && !self.fb2)) {
                 let needle = format!("</{}{name}", self.prefix).to_ascii_lowercase();
@@ -409,6 +409,20 @@ impl<'a> Iterator for Tokens<'a> {
             return Some(Token::Tag(Tag { name, close, empty, at, attrs, body }));
         }
     }
+}
+
+/// Whether a tag ends in a slash of its own, and not in the slash of a value as in `<a href=http://x.org/>`.
+fn closes_itself(attrs: &str) -> bool {
+    let attrs = attrs.trim_end();
+    if !attrs.ends_with('/') {
+        return false;
+    }
+    let mut last = "";
+    for_each_attr(attrs, |_, value| {
+        last = value;
+        true
+    });
+    last.as_bytes().as_ptr_range().end != attrs.as_bytes().as_ptr_range().end
 }
 
 #[inline]
@@ -1413,7 +1427,7 @@ impl<'a, 's> Builder<'a, 's> {
         }
         self.anchor(attrs.id.filter(|id| !id.is_empty()).or(attrs.name.filter(|_| name == "a")).and_then(decode_attr));
         match name {
-            "a" => {
+            "a" if !tag.empty => {
                 self.close_link();
                 let href = attrs
                     .href
@@ -2477,6 +2491,13 @@ mod tests {
     }
 
 
+    #[test]
+    fn a_closed_link_or_anchor_leaves_the_text_after_it_alone() {
+        let links = |page: &str| blocks(page).blocks.iter().flat_map(|b| b.links.iter().map(|l| (b.text[l.range.clone()].to_string(), l.href.clone())).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(links(r#"<p><a href="http://x.org/"/>One.</p><p>Two.</p>"#), []);
+        assert_eq!(links(r##"<p><a href="#n">note <a id="r"/>12</a> text</p>"##), [("note 12".to_string(), "#n".to_string())]);
+        assert_eq!(links("<p><a href=http://x.org/>Site</a> text</p>"), [("Site".to_string(), "http://x.org/".to_string())]);
+    }
 
 
 
