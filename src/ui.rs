@@ -124,7 +124,7 @@ pub fn nav_row(key: String, name: &str, count: String, here: bool, p: &Palette) 
         .child(leader(p))
         .child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label));
     let e = if here { theme::raised(false).into_iter().fold(e.fill(p.segment), El::box_shadow).child(tick()).current(Current::True) } else { e.hover_fill(p.hover()) };
-    focusable(e).focus_ring(2.0, -2.0, p.ink)
+    e.focusable(true).focus_ring(2.0, -2.0, p.ink)
 }
 
 fn cached_path(slot: &'static OnceLock<Path>, svg: &str) -> &'static Path {
@@ -234,6 +234,8 @@ pub fn dialog(card: El, dismiss: fn(&mut App)) -> El {
     let card = theme::sheet().into_iter().fold(card.continuous_corners(), El::box_shadow)
         .transition(Transition::scale(0.97).combined(Transition::opacity()))
         .transition_motion(Curve::tween(0.15, Easing::EASE_OUT), Curve::tween(0.12, Easing::EASE_OUT))
+        // After a click on a button, the typed text still goes into the same field.
+        .preserve_focus_on_press(true)
         .modal(true, dismiss);
     col().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(24.0).center().fill(theme::scrim()).child(card)
 }
