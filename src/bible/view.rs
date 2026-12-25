@@ -226,8 +226,11 @@ fn pen_menu(r: &Reader) -> El {
         .child(row().key("strokes").role("radiogroup").gap(2.0).children(strokes))
         .child(bar_rule())
         .child(ui::bar_item("menu-copy", "Copy").on_press_tx(|s: &mut App, tx: &mut Tx| {
-            if let Some(picked) = s.reader.as_mut().and_then(|r| r.bible.picked.take()) {
-                tx.copy(picked.text);
+            if let Some(r) = &mut s.reader
+                && let Some(quotation) = r.bible.quotation()
+            {
+                tx.copy(quotation);
+                r.bible.picked = None;
             }
             tx.clear_text_selection();
         }))

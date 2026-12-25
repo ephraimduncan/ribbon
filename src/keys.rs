@@ -89,6 +89,8 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
                 r.undo(lib);
             }
         }
+        Key::Command('[') => view::go_back(s, tx),
+        Key::Command('d') => view::bookmark(s, tx),
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
         Key::Command('f') => {
             r.panel = Some(Panel::Search);

@@ -53,6 +53,8 @@ On Windows and Linux, press Ctrl in the place of Cmd.
 | Left, Page Up, Shift-Space | Previous page |
 | Space (auto-scroll layout) | Start or stop the scroll |
 | Cmd-Z | Remove the last highlight |
+| Cmd-[ | Go back to the page that you left with a link, the contents or the search |
+| Cmd-D | Add a bookmark to the page, or remove it |
 | Cmd-F | Search in the book |
 | Cmd-Shift-F | Start or stop the zen mode |
 | Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |
@@ -65,7 +67,7 @@ To stop the zen mode, press Escape or press **Zen** again. Then the window goes 
 
 ## Series
 
-The page of a series shows the books in the sequence of their numbers. The menu above the covers has other sequences. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
+The page of a series shows the books in the sequence of their numbers. The menu above the covers has other sequences. At the end of a book, the scroll layout shows the next book of the series. A press on that book opens it. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
 
 ## Zoom
 
@@ -83,7 +85,7 @@ Select a reference in a book, for example `John 14:12` or `Luke 22:28, 29`. The 
 
 The name of the chapter at the top of the Bible opens a panel with three lists: **Book**, **Chapter** and **Verse**. The two arrows go to the chapter before and to the chapter after. The short name of the version opens the list of the 31 versions. Ribbon remembers the version and the chapter.
 
-Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
+Select text in the Bible to get a menu with the six colours, the three strokes, **Copy** and **Remove**. **Copy** puts the reference and the version below the words, for example `John 14:12 KJV`. Cmd-C copies only the words. A mark is on full verses, and it stays when you change the version. To change the width of the Bible, drag its left edge. A double click on the edge gives the first width again.
 
 ## Statistics
 
