@@ -142,8 +142,7 @@ impl ImageStore {
                 f.seek(SeekFrom::Start(start)).ok()?;
                 let mut raw = vec![0u8; size];
                 f.read_exact(&mut raw).ok()?;
-                raw.retain(|b| !b.is_ascii_whitespace());
-                base64::engine::general_purpose::STANDARD.decode(&raw).ok()
+                fb2::decode_base64(&raw)
             }
             ImageSource::None => image(fallback_file, name),
         }
@@ -194,7 +193,7 @@ impl ImageStore {
                     f.seek(SeekFrom::Start(start)).ok()?;
                     let mut raw = vec![0u8; take];
                     f.read_exact(&mut raw).ok()?;
-                    raw.retain(|b| !b.is_ascii_whitespace());
+                    raw.retain(|b| *b > b' ');
                     let dec_len = if take < size { raw.len() & !3 } else { raw.len() };
                     if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&raw[..dec_len])
                         && let Some(dims) = dimensions_from_bytes(&decoded)

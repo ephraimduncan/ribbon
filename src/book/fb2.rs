@@ -47,9 +47,10 @@ pub fn image(file: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     decode_base64(&bytes[start as usize..start as usize + len])
 }
 
+/// Reads base64 with spaces in it, or with the zero bytes that UTF-16 puts between the letters.
 pub(super) fn decode_base64(raw: &[u8]) -> Option<Vec<u8>> {
     let mut packed = Vec::with_capacity(raw.len());
-    packed.extend(raw.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+    packed.extend(raw.iter().copied().filter(|b| *b > b' '));
     base64::engine::general_purpose::STANDARD.decode(&packed).ok()
 }
 
@@ -57,6 +58,19 @@ type Binaries = FastMap<String, (u64, usize)>;
 
 /// The text of a file up to its first picture, and where the base64 of each picture is in the file.
 fn split(bytes: &[u8]) -> (Cow<'_, str>, Binaries) {
+    if let Some((encoding, mark)) = encoding_rs::Encoding::for_bom(bytes).filter(|(encoding, _)| *encoding != encoding_rs::UTF_8) {
+        let text = encoding.decode_without_bom_handling(&bytes[mark..]).0;
+        let mut binaries = binary_offsets(text.as_bytes(), encoding_rs::UTF_8, 0);
+        let mut found: Vec<_> = binaries.values_mut().collect();
+        found.sort_unstable();
+        let (mut past, mut at) = (0, mark as u64);
+        for (start, len) in found {
+            at += 2 * text[past..*start as usize].encode_utf16().count() as u64;
+            past = *start as usize;
+            (*start, *len) = (at, 2 * *len);
+        }
+        return (text, binaries);
+    }
     let binaries_at = html::find_ascii_ci(bytes, b"<binary").unwrap_or(bytes.len());
     let (text, encoding) = decode(&bytes[..binaries_at]);
     (text, binary_offsets(bytes, encoding, binaries_at))
@@ -306,6 +320,18 @@ mod tests {
                 let book = read(xml.as_bytes()).unwrap();
                 assert_eq!((book.meta.title.as_str(), book.cover.as_deref()), ("Книга", Some(b"hello".as_slice())), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn finds_the_pictures_of_a_utf_16_file() {
+        let xml = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-16\"?><FictionBook><description><title-info><coverpage><image href=\"#обложка\"/></coverpage></title-info></description><body><p>Текст 😀</p></body><binary id=\"b\">d29y\nbGQ=</binary><binary id=\"обложка\">aGVsbG8=</binary></FictionBook>";
+        for bytes in [xml.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>(), xml.encode_utf16().flat_map(u16::to_be_bytes).collect()] {
+            let book = read(&bytes).unwrap();
+            assert_eq!(book.chapters[0].blocks[0].text, "Текст 😀");
+            assert_eq!(book.cover.as_deref(), Some(b"hello".as_slice()));
+            let (start, len) = split(&bytes).1["b"];
+            assert_eq!(decode_base64(&bytes[start as usize..start as usize + len]).as_deref(), Some(b"world".as_slice()));
         }
     }
 
