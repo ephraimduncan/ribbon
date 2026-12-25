@@ -303,7 +303,7 @@ pub fn export(lib: &Library) -> Result<(), String> {
     let cells = read_child("cells")?;
     let highlights = read_child("highlights")?;
     let reading = read_child("reading")?;
-    let tags = read_child("tags")?;
+    let tags = read_table(lib, "SELECT tags.* FROM tags JOIN books ON books.id = tags.book ORDER BY books.path, tags.rowid", &[], true)?;
 
     let mut out = Vec::with_capacity(64 * 1024);
     out.extend_from_slice(b"{\n");
@@ -1068,6 +1068,35 @@ mod tests {
         });
         assert_eq!(run(&root, "git", &["ls-files", "*.fb2"]).unwrap(), "Sea/heart.fb2\n");
         assert!(run(&root, "git", &["show", "HEAD:library.json"]).unwrap().contains("\"Sea/heart.fb2\""));
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn tags_come_back_in_their_order() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let (first, second) = (scratch.join("first"), scratch.join("second"));
+        let lib = Library::open(&first).unwrap();
+        for (shelf, book) in [("Sea", Some("a.fb2")), ("To lend", None), ("Re\u{301}cits", Some("b.fb2")), ("Arctic", Some("c.fb2"))] {
+            lib.add_shelf(shelf).unwrap();
+            if let Some(book) = book {
+                fs::write(first.join(shelf).join(book), BOOK).unwrap();
+            }
+        }
+        lib.sync(10).unwrap();
+        let tags = ["theology", "prayer", "Zeal"].map(String::from);
+        for book in lib.db.books().unwrap() {
+            lib.db.set_meta(book.id, &Meta { title: "T".into(), tags: tags.to_vec(), ..Meta::default() }).unwrap();
+        }
+        run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
+        commit(&lib).unwrap();
+
+        run(&scratch, "git", &["clone", "-q", "first", "second"]).unwrap();
+        only_books(&second).unwrap();
+        let copy = Library::open(&second).unwrap();
+        copy.sync(30).unwrap();
+        import(&copy).unwrap();
+        assert!(copy.db.books().unwrap().iter().all(|book| book.tags == tags));
         let _ = fs::remove_dir_all(&scratch);
     }
 
