@@ -2,7 +2,7 @@ use super::plural;
 use crate::actions;
 use crate::library::db::Status;
 use crate::state::{App, EditForm, Naming, Sheet};
-use crate::theme::{Palette, face, tracked};
+use crate::theme::{Palette, RADIUS_CONTROL, face, tracked};
 use crate::ui;
 use rune::{El, TextEdit, col, row, text};
 
@@ -92,7 +92,8 @@ fn edit(s: &App, f: &EditForm) -> El {
     }
     let rating = row().gap(4.0).center_y().children((1..=5u8).map(|n| {
         let lit = f.rating.is_some_and(|r| r >= n);
-        ui::stars(1, if lit { p.ink } else { p.leader }).key(format!("rate-{n}")).role("button").label(plural(n.into(), "star", "stars")).checked(f.rating == Some(n)).padding(3.0)
+        ui::focusable(ui::stars(1, if lit { p.ink } else { p.leader })).key(format!("rate-{n}")).role("button").label(plural(n.into(), "star", "stars")).checked(f.rating == Some(n)).padding(3.0)
+            .radius(RADIUS_CONTROL).focus_ring(2.0, 0.0, p.ink)
             .on_press(move |s: &mut App| {
                 if let Some(form) = form(s) {
                     form.rating = Some(if form.rating == Some(n) { 0 } else { n });

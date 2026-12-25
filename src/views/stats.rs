@@ -213,6 +213,9 @@ pub fn page(s: &App, p: &Palette) -> El {
     let total_rows = 1 + st.books.len();
     let list = col()
         .key("stats-rows")
+        .role("grid")
+        .label("Statistics of each book")
+        .focus_group()
         .w_full()
         .pb(56.0)
         .growth(GrowthSpec::default())
@@ -281,7 +284,8 @@ fn stats_row(s: &App, i: usize, today: i32) -> El {
         let speed = (stat.seconds >= 60 && stat.words > 0).then(|| stat.words * 60 / stat.seconds);
         let values = [span(stat.seconds), dash(speed), grouped(stat.words), stat.days.to_string(), format!("{:.0}%", book.progress * 100.0), stat.last_day.map(|day| date(day, today)).unwrap_or_default()];
         let cells = COLUMNS.into_iter().zip(values).map(|((_, width, least), value)| text(value).font(tabular(face(13.0, 400.0, 16.0))).color(p.label).w(width).shrink().min_w(least));
-        row().key(format!("stats-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).hover_fill(p.hover())
+        ui::focusable(row().key(format!("stats-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).hover_fill(p.hover()))
+            .focus_ring(2.0, -2.0, p.ink)
             .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y()
                 .child(cover(s, book, 20.0, 30.0, false))
                 .child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))

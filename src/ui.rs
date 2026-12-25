@@ -1,7 +1,7 @@
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, italic, tabular};
 use rune::shape::{Area, FillRule, Path};
-use rune::{Color, Current, Curve, Easing, El, LineCap, Pixels, PixelsWrap, ScrollSpec, Shape, TextEdit, Transition, canvas, col, el, row, text, text_input};
+use rune::{Color, Current, Curve, Easing, El, LineCap, Pixels, PixelsWrap, ScrollSpec, Shape, TextEdit, Transition, Tx, canvas, col, el, row, text, text_input};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -178,7 +178,11 @@ pub fn search_field(key: &'static str, edit: &TextEdit, hint: &'static str, widt
         .child(input)
         .child(search_icon(p.label).absolute(10.0, 8.0));
     if !edit.text.is_empty() {
-        field = field.child(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross(p.label)).preserve_focus_on_press(true).on_press(move |s: &mut App| bind(s).clear()));
+        let clear = focusable(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross(p.label))).radius(RADIUS_CONTROL).focus_ring(2.0, 0.0, p.ink);
+        field = field.child(clear.preserve_focus_on_press(true).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            bind(s).clear();
+            tx.focus(format!("{key}-input"), false);
+        }));
     }
     field
 }

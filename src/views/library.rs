@@ -5,7 +5,7 @@ use crate::state::{App, Backup, Nav, Sheet, Sort, SortBy};
 use crate::theme::{self, Palette, RADIUS_SHEET, face, italic, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
-use rune::{El, GrowthSpec, PopupItem, PopupMenu, ScrollSpec, Span, TextCase, Tx, col, el, rich, row, text};
+use rune::{El, GrowthSpec, Key, KeyEvent, PopupItem, PopupMenu, ScrollSpec, Span, TextCase, Tx, col, el, rich, row, text};
 use std::borrow::Cow;
 
 pub fn view(s: &App) -> El {
@@ -55,7 +55,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .child(entry("nav-stats".into(), "Statistics", Nav::Stats));
         let section = |title: &'static str, count: usize, build_rows: &dyn Fn() -> Vec<El>| {
             let folded = s.folded.contains(title);
-            let head = row().key(format!("section-{title}")).role("button").label(title).expanded(!folded).h(28.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
+            let head = ui::focusable(row().key(format!("section-{title}")).role("button").label(title).expanded(!folded)).focus_ring(2.0, -2.0, p.ink).h(28.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
                 .child(text(title).font(italic(12.0, 16.0)).color(p.label).grow(1.0))
                 .children(folded.then(|| text(count.to_string()).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)))
                 .child(ui::fold_mark(folded, p.label))
@@ -92,7 +92,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
         }
         let summary = if s.data.books.is_empty() { if s.data.unread { "Could not be read" } else { "Empty" }.to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
         let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
-        let foot = col().key("folder").px(20.0)
+        let foot = ui::focusable(col().key("folder").role("button")).focus_ring(2.0, -2.0, p.ink).px(20.0)
             .child(text(root).font(face(12.0, 400.0, 17.0)).color(p.ink).truncate_middle())
             .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
             .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
@@ -234,6 +234,11 @@ fn covers(s: &App, p: &Palette) -> El {
         .key("grid")
         .w_full()
         .pb(56.0)
+        .on_layout(|s: &mut App, [_, _, w, _]| {
+            if w > 0.0 && (s.covers_width.get() - w).abs() > 1.0 {
+                s.covers_width.set(w);
+            }
+        })
         .growth(GrowthSpec::default())
         .virtual_overscan(0.5, 0.25)
         .virtual_rows_version(version)
@@ -261,16 +266,13 @@ fn covers(s: &App, p: &Palette) -> El {
             },
             |s: &App, i| cover_virtual_row(s, i),
         );
+    // The scroll area cuts off what is outside it, so it has room for the focus rings.
     let scroll = col()
         .key(list_key(s))
-        .w_full()
+        .px(4.0)
+        .mx(-4.0)
         .grow(1.0)
         .min_h(0.0)
-        .on_layout(|s: &mut App, [_, _, w, _]| {
-            if w > 0.0 && (s.covers_width.get() - w).abs() > 1.0 {
-                s.covers_width.set(w);
-            }
-        })
         .child(list)
         .scroll(ScrollSpec::default());
     let mut covers = main("covers", 40.0)
@@ -293,7 +295,7 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
         return memo("hero", (s.data_rev, book.id, s.selected.contains(&book.id)), || col().key("hero").w_full().pb(40.0).child(continue_reading(s, book, &p)));
     }
     if i + 1 == header {
-        let sort = row().key("sort").h(20.0).gap(6.0).center_y()
+        let sort = ui::focusable(row().key("sort").role("button").label(format!("Sort: {}", sort_name(s.grid_sort)))).radius(theme::RADIUS_CONTROL).focus_ring(2.0, 2.0, p.ink).h(20.0).gap(6.0).center_y()
             .child(text(sort_name(s.grid_sort)).font(face(13.0, 500.0, 20.0)).color(p.ink))
             .child(ui::chevron(p.ink))
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
@@ -425,7 +427,7 @@ fn table(s: &App, p: &Palette) -> El {
     let (shown, shown_rev) = s.shown_indices();
     let head = |key: &'static str, name: &str, width: Option<f32>, by: SortBy| {
         let sorted = s.table_sort.filter(|sort| sort.by == by).map(|sort| !sort.down);
-        let cell = text(name).key(key).role("columnheader").font(italic(13.0, 16.0)).color(p.label).sorted(sorted)
+        let cell = column_head(key, name, p).sorted(sorted)
             .on_press(move |s: &mut App| s.sort_table(by));
         match width {
             Some(width) => cell.w(width),
@@ -433,7 +435,7 @@ fn table(s: &App, p: &Palette) -> El {
         }
     };
     let all = !shown.is_empty() && s.selected.len() >= shown.len() && shown.iter().all(|&i| s.selected.contains(&s.data.books[i].id));
-    let tick_all = row().key("check-all").role("checkbox").label("Select all").checked(all).w(28.0).h(30.0).center_y().child(ui::checkbox(all)).on_press(move |s: &mut App| s.tick_all(!all));
+    let tick_all = ui::focusable(row().key("check-all")).role("checkbox").label("Select all").checked(all).w(28.0).h(30.0).center_y().child(ui::checkbox(all).focus_ring(2.0, 2.0, p.ink)).on_press(move |s: &mut App| s.tick_all(!all));
     let mut header = row().key("header").h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(tick_all)
         .child(head("head-title", "Title", None, SortBy::Title).min_w(TITLE))
@@ -445,13 +447,15 @@ fn table(s: &App, p: &Palette) -> El {
         .child(head("head-format", "Format", Some(64.0), SortBy::Format));
     for column in &s.data.columns {
         let id = column.id;
-        let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(13.0, 16.0)).color(p.label)
-            .on_press(move |s: &mut App| s.sort_table(SortBy::Column(id)));
+        let cell = column_head(format!("head-column-{id}"), &column.name, p).on_press(move |s: &mut App| s.sort_table(SortBy::Column(id)));
         header = header.child(cell.w(CUSTOM));
     }
     let header = header.on_secondary_press(|s: &mut App, press, tx: &mut Tx| actions::column_menu(s, press, tx));
     let rows = col()
         .key("table-rows")
+        .role("grid")
+        .label("Books")
+        .focus_group()
         .w_full()
         .pb(96.0)
         .growth(GrowthSpec::default())
@@ -488,6 +492,10 @@ fn table(s: &App, p: &Palette) -> El {
     page
 }
 
+fn column_head(key: impl Into<String>, name: &str, p: &Palette) -> El {
+    ui::focusable(text(name).key(key).role("columnheader")).font(italic(13.0, 16.0)).color(p.label).focus_ring(2.0, 2.0, p.ink)
+}
+
 fn muted(value: &str, size: f32, p: &Palette, ink: bool) -> El {
     if value.is_empty() {
         return text(DASH).font(face(size, 400.0, 16.0)).color(p.leader);
@@ -507,7 +515,7 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
     let thumb = if book.has_cover { thumb } else { thumb.fill(p.plinth) };
     let rating = if book.rating == 0 { row().w(84.0).child(muted("", 13.0, p, false)) } else { row().w(84.0).center_y().child(ui::stars(book.rating, p.ink)) };
     let time_str = s.index.pace.time_to_read(book).unwrap_or_default();
-    let mut line = row().key(format!("row-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+    let mut line = ui::focusable(row().key(format!("row-{id}")).role("row")).focus_ring(2.0, -2.0, p.ink).h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(row().key("check").role("checkbox").label(book.title.clone()).checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
         .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
         .child(narrows(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink())))
@@ -530,6 +538,14 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
             }
         })
         .on_double_press(move |s: &mut App| actions::open(s, id))
+        .on_key(move |s: &mut App, event: &KeyEvent, tx: &mut Tx| {
+            match &event.key {
+                Key::Enter => actions::open(s, id),
+                Key::Text(t) if t == " " && !tx.key_repeat() => s.tick(id, event.mods.shift),
+                _ => return false,
+            }
+            true
+        })
 }
 
 fn bulk_bar(s: &App) -> El {
@@ -586,7 +602,7 @@ fn highlights(s: &App, p: &Palette) -> El {
         .child(col().gap(12.0)
             .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
             .children(notice(s)))
-        .child(col().grow(1.0).min_h(0.0).child(head).child(col().key(format!("highlight-list-{}", s.highlight_search.text)).w_full().grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
+        .child(col().grow(1.0).min_h(0.0).child(head).child(col().key(format!("highlight-list-{}", s.highlight_search.text)).px(10.0).mx(-10.0).grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
 }
 
 fn quote(h: &Highlight, p: &Palette) -> El {
@@ -596,7 +612,7 @@ fn quote(h: &Highlight, p: &Palette) -> El {
         parts.push(format!("page {}", h.page));
     }
     parts.push(day(h.created));
-    let mut block = col().key(format!("highlight-{}", h.id)).gap(8.0)
+    let mut block = ui::focusable(col().key(format!("highlight-{}", h.id)).role("link")).radius(theme::RADIUS_CONTROL).focus_ring(2.0, 6.0, p.ink).gap(8.0)
         .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap());
     if !h.note.is_empty() {
         let note = format!("Note. {}", h.note);
