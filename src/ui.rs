@@ -178,7 +178,7 @@ pub fn search_field(key: &'static str, edit: &TextEdit, hint: &'static str, widt
         .child(input)
         .child(search_icon(p.label).absolute(10.0, 8.0));
     if !edit.text.is_empty() {
-        field = field.child(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross(p.label)).on_press(move |s: &mut App| *bind(s) = TextEdit::new("")));
+        field = field.child(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross(p.label)).preserve_focus_on_press(true).on_press(move |s: &mut App| bind(s).clear()));
     }
     field
 }
