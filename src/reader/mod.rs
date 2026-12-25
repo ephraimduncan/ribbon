@@ -1379,9 +1379,9 @@ mod tests {
     #[test]
     fn a_search_finds_what_the_page_shows() {
         let long = format!("{}he had little or no money\u{a0}in his purse{}", "Some years ago\u{a0}".repeat(12), " and nothing to do on shore".repeat(12));
-        let mut book = prose(&[&["Don’t, said Brontë.", "one line\ntwo lines", "I am 7 years old", "Map of the whale grounds", &long]]);
+        let mut book = prose(&[&["Don’t, said Brontë.", "one line\ntwo lines", "I am 7 years old", "Map of the whale grounds", &long, "İstanbul, İzmir, köy, iki"]]);
         book.chapters[0].blocks[3].kind = Kind::Image;
-        assert_eq!(book.words(), 3 + 4 + 5 + crate::book::count_words(&long));
+        assert_eq!(book.words(), 3 + 4 + 5 + 4 + crate::book::count_words(&long));
         let (dir, _, mut r) = open("search", book, None);
         let mut found = |words: &str| -> Vec<(usize, String)> {
             r.find = TextEdit::new(words);
@@ -1400,6 +1400,8 @@ mod tests {
             ("", vec![]),
             (" \u{301} ", vec![]),
             ("money in", one(4, "money\u{a0}in")),
+            ("köy", one(5, "köy")),
+            ("iki", one(5, "iki")),
         ] {
             assert_eq!(found(words), hits, "{words:?}");
         }
