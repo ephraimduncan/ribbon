@@ -16,7 +16,7 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,6 +345,7 @@ impl App {
     }
 
     pub fn open_library(&mut self, root: &Path) {
+        self.notice = None;
         match Library::open(root) {
             Ok(lib) => {
                 let read = backup::awaits_records(&lib).and_then(|waits| {
@@ -378,6 +379,9 @@ impl App {
     }
 
     pub fn create_library(&mut self) {
+        if self.is_restoring() {
+            return;
+        }
         let root = self.location.clone();
         self.open_library(&root);
         if self.lib.is_none() || self.demo {
@@ -478,7 +482,14 @@ impl App {
         news
     }
 
+    pub fn is_restoring(&self) -> bool {
+        self.restoring.is_some()
+    }
+
     pub fn restore(&mut self, repository: String, books_only: bool) {
+        if self.is_restoring() {
+            return;
+        }
         let (send, done) = std::sync::mpsc::channel();
         let (into, waker) = (self.location.clone(), self.waker.clone());
         self.notice = Some(format!("Fetching {repository} from GitHub…"));
@@ -492,11 +503,15 @@ impl App {
     }
 
     pub fn finish_restore(&mut self) -> bool {
-        let Some(fetched) = self.restoring.as_ref().and_then(|done| done.try_recv().ok()) else { return false };
+        let Some(done) = &self.restoring else { return false };
+        let fetched = match done.try_recv() {
+            Ok(fetched) => fetched,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("The restore stopped before the end. Try again.".into()),
+        };
         self.restoring = None;
         match fetched {
             Ok(root) => {
-                self.notice = None;
                 self.location = root;
                 self.create_library();
             }
