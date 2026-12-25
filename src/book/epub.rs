@@ -21,7 +21,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let package = Package::parse(&opf, &opf_path);
     // The list of encrypted files can also hold fonts, or stay behind in a book that is no longer locked.
     let encrypted = text(&mut zip, "META-INF/encryption.xml").map(|list| encrypted_files(&list)).unwrap_or_default();
-    if package.spine.iter().any(|path| encrypted.contains(path) && bytes_of(&mut zip, path).is_none_or(|page| std::str::from_utf8(&page).is_err())) {
+    if package.spine.iter().any(|path| encrypted.contains(path) && bytes_of(&mut zip, path).is_some_and(|page| std::str::from_utf8(&page).is_err())) {
         return Err("This book is locked with DRM, so Ribbon cannot open it.".into());
     }
 
@@ -612,7 +612,8 @@ mod tests {
 
     #[test]
     fn a_locked_book_is_an_error() {
-        let opf = r#"<package><manifest><item id="a" href="a%201.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#;
+        let opf = r#"<package><manifest><item id="a" href="a%201.xhtml" media-type="application/xhtml+xml"/><item id="b" href="gone.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
         let list = |file: &str| format!("<encryption xmlns:enc='http://www.w3.org/2001/04/xmlenc#'><enc:EncryptedData><enc:CipherData><enc:CipherReference URI='{file}'/></enc:CipherData></enc:EncryptedData></encryption>");
         let open = |file: &str, page: &[u8]| {
             let files: [(&str, &[u8]); 4] = [("META-INF/container.xml", CONTAINER.as_bytes()), ("META-INF/encryption.xml", &list(file).into_bytes()), ("OEBPS/content.opf", opf.as_bytes()), ("OEBPS/a 1.xhtml", page)];
@@ -621,6 +622,7 @@ mod tests {
         assert!(open("OEBPS/a%201.xhtml", b"\x9C\xF1\x02\xE8").unwrap_err().contains("DRM"));
         assert!(open("OEBPS/a%201.xhtml", b"<p>Unlocked</p>").is_ok());
         assert!(open("OEBPS/font.ttf", b"<p>Text</p>").is_ok());
+        assert!(open("OEBPS/gone.xhtml", b"<p>Text</p>").is_ok());
     }
 
     #[test]
