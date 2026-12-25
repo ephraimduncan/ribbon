@@ -58,7 +58,7 @@ impl Library {
         books
             .iter()
             .filter(|b| found.is_of(b, &own_name(b)) && !self.path_of(b).exists())
-            .max_by_key(|b| (b.size == found.size, b.shelf() == shelf))
+            .max_by_key(|b| (b.size == found.size, b.title == found.meta.title, b.shelf() == shelf))
     }
 
     /// The path in the library of a file that is there already, where `sync` looks for books.
@@ -172,13 +172,14 @@ impl Library {
             for (path, file) in &found {
                 let own = book.path == *path;
                 if own || file.is_of(book, &name) {
-                    pairs.push((Reverse((file.size == book.size, own, file_name(path) == book.file_name())), book.id, *path));
+                    // Of two copies of a book, the newer one had its file last.
+                    pairs.push((Reverse((file.size == book.size, own, file.meta.title == book.title, file_name(path) == book.file_name(), book.id)), *path));
                 }
             }
         }
         pairs.sort_unstable();
         let mut settled: FastSet<BookId> = FastSet::default();
-        for (_, id, path) in pairs {
+        for (Reverse((.., id)), path) in pairs {
             if !homes.contains_key(path) && settled.insert(id) {
                 homes.insert(path, id);
             }
@@ -641,6 +642,36 @@ mod tests {
         fs::write(lib.root.join("C/2.fb2"), bare("Something else.")).unwrap();
         lib.sync(15).unwrap();
         assert_eq!((id_at("E/2.fb2"), lib.db.books().unwrap().len()), (Some(third), 6), "a different book can have the same file name");
+    }
+
+    #[test]
+    fn two_books_of_one_size_keep_their_own_files() {
+        let (_dir, lib, source) = library("volumes");
+        let volume = |n: u8| FB2.replace("Heart of Darkness", &format!("Volume {n}"));
+        for (name, n) in [("a.fb2", 1), ("b.fb2", 2), ("c.fb2", 2)] {
+            fs::write(lib.root.join(name), volume(n)).unwrap();
+        }
+        let id_at = |path: &str| lib.db.books().unwrap().iter().find(|b| b.path == path).map(|b| b.id);
+        let go = |from: &str, to: &str| fs::rename(lib.root.join(from), lib.root.join(to)).unwrap();
+        lib.sync(10).unwrap();
+        let [first, second, copy] = ["a.fb2", "b.fb2", "c.fb2"].map(|path| id_at(path).unwrap());
+
+        for ([a, b], [c, d]) in [(["a.fb2", "b.fb2"], ["z.fb2", "y.fb2"]), (["z.fb2", "y.fb2"], ["d.fb2", "e.fb2"])] {
+            go(a, c);
+            go(b, d);
+            lib.sync(11).unwrap();
+            assert_eq!((id_at(c), id_at(d)), (Some(first), Some(second)), "two files get new names");
+        }
+
+        fs::remove_file(lib.root.join("e.fb2")).unwrap();
+        lib.sync(12).unwrap();
+        go("c.fb2", "x.fb2");
+        lib.sync(13).unwrap();
+        assert_eq!((id_at("x.fb2"), id_at("e.fb2")), (Some(copy), Some(second)), "the copy that had a file keeps it");
+
+        fs::remove_file(lib.root.join("d.fb2")).unwrap();
+        fs::write(&source, volume(1)).unwrap();
+        assert_eq!(lib.add(&source, "", 14), Ok(first));
     }
 
     #[test]
