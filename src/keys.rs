@@ -1017,6 +1017,23 @@ mod tests {
             assert!(pair[0][1] + pair[0][3] + 11.0 <= pair[1][1], "{notes:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Each chapter is shorter than the first note, and one of them has no note.
+        let chapter = |_| Chapter { title: String::new(), blocks: vec![Block { kind: Kind::Para, text: "A whale is a large fish.".into(), paragraph: true, ..Block::default() }] };
+        let (dir, mut rt) = opened("short", Book { chapters: (0..60).map(chapter).collect(), ..Book::default() }, Layout::Scroll);
+        rt.set_viewport((1800.0, 900.0), 1.0);
+        for (chapter, note) in [(1, long.trim()), (3, "Second"), (4, "Third")] {
+            show_mark(&mut rt, place(chapter, 0, 0), place(chapter, 0, 4), false);
+            open(&mut rt).highlights.last_mut().unwrap().note = note.into();
+        }
+        open(&mut rt).go(place(1, 0, 0));
+        rt.invalidate();
+        settle(&mut rt);
+        let notes: Vec<[f32; 4]> = (1..=3).map(|id| rect(&rt, &format!("note-{id}"))).collect();
+        for pair in notes.windows(2) {
+            assert!(pair[0][1] + pair[0][3] + 11.0 <= pair[1][1], "{notes:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

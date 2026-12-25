@@ -4,7 +4,7 @@ use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Pap
 use crate::bible;
 use crate::book::Kind;
 use crate::book::html::Align as Side;
-use crate::hash::FastHasher;
+use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{Highlight, Pen, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
@@ -14,6 +14,7 @@ use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
 use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Key, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Side as Edge, Span, SurfaceFit, TextEdit, TextHighlight, TextStyle, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
@@ -744,6 +745,8 @@ fn follow(s: &mut App, target: &str, tx: &mut Tx) {
 fn scrolled(r: &Reader, p: &Palette) -> El {
     let (offset, end) = (r.scroll.clone(), r.scroll_end.clone());
     let total = r.rows();
+    // Each run of the view places the notes again.
+    let notes = RefCell::new(FastMap::default());
     let rows = selectable(col().key("rows").w_full().growth(GrowthSpec::default()), r)
         .virtual_rows_version(r.row.id)
         .virtual_rows(total + 1, r.look.line() * 4.0, move |s: &App, i| {
@@ -753,7 +756,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             }
             let (chapter, block) = r.block_of(i);
             Cow::Owned(block_key("", chapter, block))
-        }, scroll_row)
+        }, move |s: &App, i| scroll_row(s, i, &notes))
         .on_visible_rows(|s: &mut App, visible| {
             let now = s.time();
             let (Some(lib), Some(r)) = (&s.lib, &mut s.reader) else { return false };
@@ -802,7 +805,7 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
     col().w_full().h_full().child(head).child(body)
 }
 
-fn scroll_row(s: &App, i: usize) -> El {
+fn scroll_row(s: &App, i: usize, notes: &RefCell<FastMap<usize, Vec<Beside>>>) -> El {
     let Some(r) = &s.reader else { return el() };
     let p = r.look.palette();
     let line = r.look.line();
@@ -819,8 +822,10 @@ fn scroll_row(s: &App, i: usize) -> El {
     }
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
     if room >= 43.0 + 192.0 + 12.0 {
-        for (top, mark) in notes_beside(r, chapter, index) {
-            let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, top).w(NOTE_WIDTH + 12.0).pl(12.0).gap(6.0)
+        let mut notes = notes.borrow_mut();
+        for beside in notes.entry(chapter).or_insert_with(|| notes_beside(r, chapter)).iter().filter(|beside| beside.block == index) {
+            let Some(mark) = r.highlights.iter().find(|h| h.id == beside.mark) else { continue };
+            let note = col().key(format!("note-{}", mark.id)).absolute(width + 43.0, beside.top).w(NOTE_WIDTH + 12.0).pl(12.0).gap(6.0)
                 .border_sides([0.0, 0.0, 0.0, 3.0], theme::tint(mark.tint).1)
                 .child(text(&mark.note).font(note_style()).color(p.ink).w(NOTE_WIDTH).wrap())
                 .child(text(crate::views::day(mark.created)).font(face(12.0, 400.0, 16.0)).color(p.label));
@@ -843,30 +848,48 @@ fn note_style() -> TextStyle {
     face(13.0, 400.0, 19.0)
 }
 
-/// The notes in the margin of a block, with their tops. A note goes below the note before it, so it can be beside a
-/// later block than its words, and a long one can go on beside the next chapter.
-fn notes_beside(r: &Reader, chapter: usize, index: usize) -> Vec<(f32, &Highlight)> {
-    let line = r.look.line();
-    let mut beside = Vec::new();
-    let mut free = f32::MIN;
-    for at in chapter.saturating_sub(1)..=chapter {
-        let mut notes = r.chapter_highlights(at).iter().filter(|h| !h.note.is_empty()).peekable();
-        if notes.peek().is_none() {
-            continue;
-        }
-        let column = r.column(at);
-        for mark in notes {
-            let Some(top) = column.line_at(mark.start, line).map(|top| free.max(top + 5.0)) else { continue };
-            free = top + rune::text::measure(&mark.note, &[], note_style(), Some(NOTE_WIDTH)).1 + 34.0;
-            let block = column.tops.partition_point(|y| *y <= top).saturating_sub(1);
-            if (at, block) == (chapter, index) {
-                beside.push((top - column.tops[block], mark));
-            }
-        }
-        let end = column.tops.last().zip(column.blocks.last()).map_or(0.0, |(top, last)| top + last.height);
-        free -= end + r.lead(at + 1, 0);
+/// A note in the margin, with its top in the block beside it.
+struct Beside {
+    block: usize,
+    top: f32,
+    mark: i64,
+}
+
+/// The notes in the margin of a chapter. A note goes below the note before it, so it can be beside a later block than
+/// its words, or beside a later chapter.
+fn notes_beside(r: &Reader, chapter: usize) -> Vec<Beside> {
+    // A note is not longer than this, so the chapters above it have no effect here.
+    const REACH: f32 = 3000.0;
+    let noted = |mark: &&Highlight| !mark.note.is_empty();
+    if !r.highlights.iter().any(|mark| noted(&mark)) {
+        return Vec::new();
     }
-    beside
+    let (mut first, mut above) = (chapter, 0.0);
+    while first > 0 && above < REACH {
+        first -= 1;
+        above += r.column(first).height;
+    }
+    let line = r.look.line();
+    let (mut start, mut free) = (0.0, f32::MIN);
+    let mut tops = Vec::new();
+    for at in first..=chapter {
+        let column = r.column(at);
+        for mark in r.chapter_highlights(at).iter().filter(noted) {
+            let Some(top) = column.line_at(mark.start, line) else { continue };
+            let top = free.max(start + top + 5.0);
+            free = top + rune::text::measure(&mark.note, &[], note_style(), Some(NOTE_WIDTH)).1 + 34.0;
+            tops.push((top, mark.id));
+        }
+        if at < chapter {
+            start += column.height + r.lead(at + 1, 0);
+        }
+    }
+    let column = r.column(chapter);
+    let end = if chapter + 1 < r.book.chapters.len() { start + column.height + r.lead(chapter + 1, 0) } else { f32::MAX };
+    tops.into_iter().filter(|(top, _)| (start..end).contains(top)).map(|(top, mark)| {
+        let block = column.tops.partition_point(|y| start + y <= top).saturating_sub(1);
+        Beside { block, top: top - start - column.tops[block], mark }
+    }).collect()
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {
