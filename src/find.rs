@@ -167,7 +167,6 @@ fn add(s: &App, bytes: &[u8]) -> Result<(), String> {
 pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
     match event.key {
         Key::Escape => s.find = None,
-        Key::Enter => ask(s),
         _ => return false,
     }
     true
@@ -210,7 +209,9 @@ pub fn view(s: &App) -> Option<El> {
         420.0,
         find_query,
     );
-    let search = ui::primary("find-go", "Search").on_press(ask);
+    let search = ui::primary("find-go", "Search")
+        .default_button()
+        .on_press(ask);
     let body = match &find.results {
         Results::Idle => words(
             &format!(
@@ -315,6 +316,7 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
     .center_y()
     .radius(RADIUS_CONTROL)
     .hover_fill(p.hover())
+    .press_on_return()
     .on_press(move |s: &mut App| download(s, &key));
     let button = if done { button.inert() } else { button };
     row()
