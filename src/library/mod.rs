@@ -31,8 +31,7 @@ impl Library {
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
         let format = book::format_of(source).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
         let parsed = book::open(source)?;
-        let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
-        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let folder = self.folder(shelf).map_err(|e| e.to_string())?;
         let target = free_path(&folder, &file_stem(&parsed.meta), format);
         let copied = fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"));
         copied.and_then(|_| self.record(&target, format, &parsed, now)).inspect_err(|_| drop(fs::remove_file(&target)))
@@ -69,16 +68,29 @@ impl Library {
     }
 
     pub fn add_shelf(&self, name: &str) -> io::Result<()> {
-        fs::create_dir_all(self.root.join(clean(name)))
+        self.folder(name).map(drop)
+    }
+
+    /// The folder of a shelf, by the name that it has on the disk: a new shelf gets a clean name, but the file manager can make other names.
+    fn folder(&self, shelf: &str) -> io::Result<PathBuf> {
+        if shelf.is_empty() {
+            return Ok(self.root.clone());
+        }
+        let known = self.shelves().iter().any(|name| name == shelf);
+        let folder = self.root.join(if known { shelf.to_string() } else { clean(shelf) });
+        fs::create_dir_all(&folder)?;
+        // macOS finds a folder also by a name with another letter case or Unicode form.
+        let real = folder.canonicalize()?;
+        let inside = real.parent() == Some(self.root.canonicalize()?.as_path());
+        Ok(real.file_name().filter(|_| inside).map_or(folder, |name| self.root.join(name)))
     }
 
     pub fn shelve(&self, book: &BookRow, shelf: &str) -> Result<(), String> {
         let from = self.path_of(book);
-        let folder = if shelf.is_empty() { self.root.clone() } else { self.root.join(clean(shelf)) };
+        let folder = self.folder(shelf).map_err(|e| e.to_string())?;
         if from.parent() == Some(folder.as_path()) {
             return Ok(());
         }
-        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let stem = from.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let to = free_path(&folder, &stem, &book.format);
         fs::rename(&from, &to).map_err(|e| format!("Could not move {}: {e}", book.title))?;
@@ -357,6 +369,28 @@ mod tests {
         lib.db.conn.execute_batch("CREATE TRIGGER full BEFORE INSERT ON tags BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
         assert!(lib.add(&source, "", 10).is_err());
         assert!(lib.db.books().unwrap().is_empty() && lib.files().is_empty());
+    }
+
+    #[test]
+    fn a_shelf_keeps_the_name_that_its_folder_has() {
+        let (lib, source) = library("names");
+        for shelf in ["Martin Luther King Jr.", "Two  spaces", "Fiction", "Cafe\u{301}"] {
+            fs::create_dir_all(lib.root.join(shelf)).unwrap();
+        }
+        lib.add(&source, "Two  spaces", 10).unwrap();
+        let shelf_of = |shelf: &str| {
+            lib.add_shelf(shelf).unwrap();
+            lib.shelve(&lib.db.books().unwrap()[0], shelf).unwrap();
+            lib.db.books().unwrap()[0].path.clone()
+        };
+        assert_eq!(lib.db.books().unwrap()[0].shelf(), "Two  spaces");
+        assert_eq!(shelf_of("Martin Luther King Jr."), "Martin Luther King Jr./Heart of Darkness, Joseph Conrad.fb2");
+        if lib.root.join("fiction").exists() {
+            assert_eq!(shelf_of("fiction"), "Fiction/Heart of Darkness, Joseph Conrad.fb2");
+            assert_eq!(shelf_of("Fiction"), "Fiction/Heart of Darkness, Joseph Conrad.fb2");
+            assert_eq!(shelf_of("caf\u{e9}"), "Cafe\u{301}/Heart of Darkness, Joseph Conrad.fb2");
+        }
+        assert_eq!(lib.shelves().len(), 4);
     }
 
     #[test]
