@@ -8,6 +8,7 @@ use rune::TextSelection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::ops::RangeInclusive;
 
 pub struct Version {
     pub id: &'static str,
@@ -208,17 +209,17 @@ impl Bible {
         runs
     }
 
-    pub fn mark_on(&self, verse: u16) -> Option<Pen> {
-        self.marks.get(&(self.place.book, self.place.chapter, verse)).copied()
+    pub fn mark_on(&self, mut verses: RangeInclusive<u16>) -> Option<Pen> {
+        verses.find_map(|verse| self.marks.get(&(self.place.book, self.place.chapter, verse)).copied())
     }
 
     fn picked_verses(&self) -> Vec<u16> {
         let Some(picked) = &self.picked else { return Vec::new() };
-        self.runs().iter().map(|run| run.first).filter(|first| (picked.first..=picked.last).contains(first)).collect()
+        self.runs().iter().filter(|run| (picked.first..=picked.last).contains(&run.first)).flat_map(|run| run.first..=run.last).collect()
     }
 
     pub fn picked_a_mark(&self) -> bool {
-        self.picked_verses().into_iter().any(|verse| self.mark_on(verse).is_some())
+        self.picked_verses().into_iter().any(|verse| self.mark_on(verse..=verse).is_some())
     }
 
     pub fn mark(&mut self, db: &Db, pen: Option<Pen>) {
@@ -275,6 +276,29 @@ mod tests {
         assert_eq!(runs("gnt", "1 Samuel 13")[..2], [(1, 1, true), (2, 2, false)]);
         assert!(runs("tpt", "Ezekiel 28").is_empty());
         assert!(runs("nabre", "Joel 3").is_empty());
+    }
+
+    #[test]
+    fn a_mark_on_joined_verses_is_on_each_of_them() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let pen = (Tint::Blue, Stroke::Marker);
+        let pick = |first| Some(Picked { first, last: first, text: String::new() });
+        let mut message = open(&db, "msg", "John 14");
+        message.picked = pick(11);
+        message.mark(&db, Some(pen));
+        assert_eq!(message.marks.keys().map(|key| key.2).collect::<Vec<_>>(), [11, 12, 13, 14]);
+
+        let mut king_james = open(&db, "eng-kjv2006", "John 14");
+        for verse in [11, 13, 14] {
+            king_james.picked = pick(verse);
+            king_james.mark(&db, None);
+        }
+        let mut message = open(&db, "msg", "John 14");
+        assert_eq!(message.mark_on(11..=14), Some(pen));
+        message.picked = pick(11);
+        assert!(message.picked_a_mark());
+        message.mark(&db, None);
+        assert!(message.marks.is_empty());
     }
 
     #[test]

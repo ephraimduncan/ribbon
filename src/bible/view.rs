@@ -190,7 +190,7 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
     let bible = &r.bible;
     let named = bible.place.verses.iter().any(|&verse| run.holds(verse));
     let number = if run.first == run.last { run.first.to_string() } else { format!("{}–{}", run.first, run.last) };
-    let mark = bible.mark_on(run.first);
+    let mark = bible.mark_on(run.first..=run.last);
     let all = run.text.len();
     let underline = mark.filter(|mark| mark.1 == Stroke::Underline).map(|(tint, _)| Span::new(0, all).underline(theme::tint(tint).1));
     let words = rich(run.text, underline.into_iter().collect()).font(font).color(p.ink).grow(1.0).min_w(0.0).wrap().selectable(true).selection_color(p.selection()).key("words");
