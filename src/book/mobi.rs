@@ -412,7 +412,11 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         Some(decode_bytes(raw.get(from..to)?, file.utf8).into_owned())
     });
     let parsed = read_parts(&pages, |(_, page, linked)| html::read_with(page, &styles[linked.as_slice()], |name| name));
-    let read: Vec<(usize, html::Parsed)> = pages.iter().zip(parsed).map(|((from, ..), parsed)| (*from, parsed.unwrap_or_else(unread))).collect();
+    let read: Vec<(usize, html::Parsed)> = pages.iter().zip(parsed).map(|((from, page, _), parsed)| (*from, parsed.unwrap_or_else(|| {
+        let mut gap = unread();
+        gap.ends = vec![page.len()];
+        gap
+    }))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     let images = ImageStore::mobi(file.first_image, file.starts.iter().map(|&s| s as u64).collect(), bytes.len() as u64);
     // An old file has no style sheet and indents its paragraphs, as Mobipocket did.
