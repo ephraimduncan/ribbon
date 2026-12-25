@@ -529,7 +529,15 @@ pub struct Style {
     above: Option<f32>,
     below: Option<f32>,
     height: Option<f32>,
+    inherit: u8,
 }
+
+/// The properties that a rule can take from the element around, against the rules before it.
+const ITALIC: u8 = 1;
+const BOLD: u8 = 2;
+const ALIGN: u8 = 4;
+const UPPER: u8 = 8;
+const INDENT: u8 = 16;
 
 /// What a rule or a `style` attribute declares, with the `!important` part of it on its own.
 #[derive(Clone, Copy, Default)]
@@ -555,6 +563,7 @@ enum Size {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Display {
+    Inherit,
     Inline,
     Block,
     None,
@@ -563,15 +572,16 @@ enum Display {
 impl Style {
     #[inline]
     fn over(self, later: Style) -> Style {
+        let kept = |property: u8| later.inherit & property == 0;
         Style {
-            italic: later.italic.or(self.italic),
-            bold: later.bold.or(self.bold),
-            align: later.align.or(self.align),
-            upper: later.upper.or(self.upper),
+            italic: later.italic.or(self.italic.filter(|_| kept(ITALIC))),
+            bold: later.bold.or(self.bold.filter(|_| kept(BOLD))),
+            align: later.align.or(self.align.filter(|_| kept(ALIGN))),
+            upper: later.upper.or(self.upper.filter(|_| kept(UPPER))),
             size: later.size.or(self.size),
             margin: later.margin.or(self.margin),
             padding: later.padding.or(self.padding),
-            indent: later.indent.or(self.indent),
+            indent: later.indent.or(self.indent.filter(|_| kept(INDENT))),
             wide: later.wide.or(self.wide),
             display: later.display.or(self.display),
             raised: later.raised.or(self.raised),
@@ -579,6 +589,7 @@ impl Style {
             above: later.above.or(self.above),
             below: later.below.or(self.below),
             height: later.height.or(self.height),
+            inherit: self.inherit | later.inherit,
         }
     }
 
@@ -599,7 +610,7 @@ impl Style {
             above: self.above,
             below: self.below,
             height: self.height,
-            ..outer.over(self)
+            ..outer.over(Style { inherit: 0, ..self })
         }
     }
 
@@ -909,6 +920,12 @@ fn declared(body: &str) -> Declared {
         } else {
             Cow::Borrowed(name)
         };
+        if matches!(value, "inherit" | "unset")
+            && let Some(inherited) = inherited(name_cow.as_ref())
+        {
+            *style = style.over(inherited);
+            continue;
+        }
         match name_cow.as_ref() {
             "font" => {
                 if let Some((italic, bold, size)) = font(value) {
@@ -943,7 +960,9 @@ fn declared(body: &str) -> Declared {
             "display" => {
                 style.display = match value {
                     "none" => Some(Display::None),
-                    "inline" | "inline-block" => Some(Display::Inline),
+                    "inherit" => Some(Display::Inherit),
+                    "initial" | "unset" | "contents" => Some(Display::Inline),
+                    value if value.contains("inline") || value.starts_with("ruby") => Some(Display::Inline),
                     _ => Some(Display::Block),
                 }
             }
@@ -951,6 +970,21 @@ fn declared(body: &str) -> Declared {
         }
     }
     all
+}
+
+/// The style that takes a property from the element around, if CSS passes that property down.
+fn inherited(name: &str) -> Option<Style> {
+    let (inherit, size) = match name {
+        "font" => (ITALIC | BOLD, Some(Size::Times(1.0))),
+        "font-size" => (0, Some(Size::Times(1.0))),
+        "font-style" => (ITALIC, None),
+        "font-weight" => (BOLD, None),
+        "text-align" => (ALIGN, None),
+        "text-transform" => (UPPER, None),
+        "text-indent" => (INDENT, None),
+        _ => return None,
+    };
+    Some(Style { inherit, size, ..Style::default() })
 }
 
 const PAGE_WIDTH: f32 = 30.0;
@@ -962,7 +996,7 @@ fn length_or_auto(value: &str) -> Option<f32> {
 }
 
 fn length(value: &str) -> Option<f32> {
-    if matches!(value, "0" | "initial") {
+    if matches!(value, "0" | "initial" | "unset") {
         return Some(0.0);
     }
     let units = [("rem", 1.0), ("em", 1.0), ("px", 1.0 / 16.0), ("pt", 1.0 / 12.0), ("in", 6.0), ("cm", 2.36), ("mm", 0.236), ("%", PAGE_WIDTH / 100.0)];
@@ -1408,6 +1442,9 @@ impl<'a, 's> Builder<'a, 's> {
             // Many sheets take `sup` back to the baseline and then lift it with `top`.
             if (style.raised, style.lowered) == (Some(false), Some(false)) {
                 (style.raised, style.lowered) = (own.raised, own.lowered);
+            }
+            if style.display == Some(Display::Inherit) {
+                style.display = self.open.last().and_then(|outer| outer.display.or(is_block(&outer.name).then_some(Display::Block)));
             }
             match style.display {
                 Some(Display::None) => self.hidden += 1,
@@ -2042,7 +2079,7 @@ mod tests {
         assert_eq!(read("oblique small-caps 700 12pt / 1.2 \"Bold Face\", serif"), (Some(true), Some(true), Some(Size::Fixed(1.0))));
         assert_eq!(read("400 medium serif"), (Some(false), Some(false), Some(Size::Fixed(1.0))));
         assert_eq!(read("italic 8em serif"), (Some(true), Some(false), None));
-        assert_eq!(read("inherit"), (Some(true), None, None));
+        assert_eq!(read("inherit"), (None, None, Some(Size::Times(1.0))));
         assert_eq!(read("caption"), (Some(true), None, None));
     }
 
@@ -2198,6 +2235,31 @@ mod tests {
         let p = blocks_with("<p class=\"plain\">One <span class=\"up\">two</span></p>", &styles, |name| name);
         assert_eq!(p.blocks[0].text, "One TWO");
         assert_eq!(p.blocks[0].marks, vec![Mark { range: 0..4, italic: true, bold: false }]);
+    }
+
+    #[test]
+    fn inherit_takes_the_style_of_the_element_around() {
+        let styles = Styles::parse("a, span, .same { font-style: inherit; font-weight: unset } .up { font-style: italic; text-align: right; text-transform: uppercase; font-size: 2em; text-indent: 2em } .same { font-style: inherit; font-size: inherit; text-align: inherit; text-transform: inherit; text-indent: inherit } .own { font-style: inherit; font-style: italic } .start { text-align: initial }");
+        let read = |page: &str| blocks_with(page, &styles, |name| name).blocks.remove(0);
+        assert_eq!(read("<p><i>See <a href='x'>the <b>book</b></a> now</i></p>").marks, blocks("<p><i>See the <b>book</b> now</i></p>").blocks[0].marks);
+        let quiet = read(r#"<div style="text-align: center"><p class="up same">One</p></div>"#);
+        assert_eq!((quiet.text.as_str(), quiet.kind, quiet.align, quiet.marks.len(), quiet.unindented), ("One", Kind::Para, Align::Center, 0, false));
+        assert_eq!(read(r#"<p><i class="same">One</i></p>"#).marks, []);
+        assert_eq!(read(r#"<p><b class="own">One</b></p>"#).marks, [Mark { range: 0..3, italic: true, bold: true }]);
+        assert_eq!(read(r#"<center><p class="start">One</p></center>"#).align, Align::Start);
+    }
+
+    #[test]
+    fn only_a_block_display_breaks_a_line() {
+        let read = |display: &str, page: &str| blocks_with(page, &Styles::parse(&format!(".k {{ display: {display} }}")), |name| name).blocks[0].text.clone();
+        let page = r#"<p>She read <span class="k">the word</span> twice.</p>"#;
+        for display in ["inline", "inline-block", "inline-flex", "inline-table", "inline flex", "contents", "initial", "unset", "ruby-text"] {
+            assert_eq!(read(display, page), "She read the word twice.", "{display}");
+        }
+        for display in ["block", "table", "flex", "inherit"] {
+            assert_eq!(read(display, page), "She read\nthe word\ntwice.", "{display}");
+        }
+        assert_eq!(read("inherit", r#"<p><i>She read <span class="k">the word</span> twice.</i></p>"#), "She read the word twice.");
     }
 
     #[test]
