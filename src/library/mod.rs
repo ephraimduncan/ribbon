@@ -29,41 +29,39 @@ impl Library {
     }
 
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
-        let format = book::format_of(source).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
-        let parsed = book::open(source)?;
+        let found = Found::read(source)?;
         let books = self.db.books().map_err(|e| e.to_string())?;
-        let size = fs::metadata(source).map_or(0, |m| m.len());
         let own = self.own_file(source);
-        let lost = self.lost_book(&books, &parsed, format, size, shelf);
+        let lost = self.lost_book(&books, &found, shelf);
         let known = match own.as_ref().and_then(|file| file.canonicalize().ok()) {
             Some(file) => books.iter().any(|b| self.path_of(b).canonicalize().is_ok_and(|path| path == file)),
             // A library can have two copies of a book, and the one that lost its file gets it back.
-            None => lost.is_none_or(|b| b.size != size) && books.iter().any(|b| b.size == size && same_bytes(source, &self.path_of(b))),
+            None => lost.is_none_or(|b| b.size != found.size) && books.iter().any(|b| b.size == found.size && same_bytes(source, &self.path_of(b))),
         };
         if known {
             return Err("This book is already in the library.".into());
         }
         let id = lost.map(|b| b.id);
+        let put = |file: &Path| self.db.transaction(|db| record(db, &self.relative(file), &found, id, now)).map_err(|e| e.to_string());
         if let Some(file) = own {
-            return self.record(&file, format, &parsed, id, now);
+            return put(&file);
         }
         let shelf = lost.filter(|_| shelf.is_empty()).map_or(shelf, |b| b.shelf());
         let folder = self.folder(shelf).map_err(|e| e.to_string())?;
-        let target = self.free_path(&folder, &file_stem(&parsed.meta), format, id)?;
+        let target = self.free_path(&folder, &file_stem(&found.meta), found.format, id)?;
         let copied = fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"));
-        copied.and_then(|_| self.record(&target, format, &parsed, id, now)).inspect_err(|_| drop(fs::remove_file(&target)))
+        copied.and_then(|_| put(&target)).inspect_err(|_| drop(fs::remove_file(&target)))
     }
 
     /// The book that lost this file, or a different edition of it. A file name with no author is too general to find an edition.
-    fn lost_book<'a>(&self, books: &'a [BookRow], parsed: &book::Book, format: &str, size: u64, shelf: &str) -> Option<&'a BookRow> {
-        let name = backup::fold(&format!("{}.{format}", file_stem(&parsed.meta)));
-        let words = parsed.words() as u64;
+    fn lost_book<'a>(&self, books: &'a [BookRow], found: &Found, shelf: &str) -> Option<&'a BookRow> {
+        let name = backup::fold(&format!("{}.{}", file_stem(&found.meta), found.format));
         books
             .iter()
-            .filter(|b| b.format == format)
-            .filter(|b| b.size == size && (b.title == parsed.meta.title || b.words == Some(words)) || !parsed.meta.author.is_empty() && backup::fold(b.file_name()) == name)
+            .filter(|b| b.format == found.format)
+            .filter(|b| b.size == found.size && (b.title == found.meta.title || b.words == Some(found.words as u64)) || !found.meta.author.is_empty() && backup::fold(b.file_name()) == name)
             .filter(|b| !self.path_of(b).exists())
-            .max_by_key(|b| (b.size == size, b.shelf() == shelf))
+            .max_by_key(|b| (b.size == found.size, b.shelf() == shelf))
     }
 
     /// The path in the library of a file that is there already, where `sync` looks for books.
@@ -71,19 +69,6 @@ impl Library {
         let source = source.canonicalize().ok()?;
         let file = self.root.join(source.strip_prefix(self.root.canonicalize().ok()?).ok()?);
         self.files().contains(&file).then_some(file)
-    }
-
-    /// A book that lost its file gets this one and keeps its row, with the highlights and the place.
-    fn record(&self, file: &Path, format: &str, parsed: &book::Book, lost: Option<BookId>, now: i64) -> Result<BookId, String> {
-        let path = self.relative(file);
-        let about = (fs::metadata(file).map(|m| m.len()).unwrap_or(0), parsed.words());
-        let cover = parsed.cover.as_deref().and_then(thumbnail);
-        self.db
-            .transaction(|db| match lost {
-                Some(id) => db.set_file(id, &path, about, cover.as_deref()).map(|()| id),
-                None => db.add_book(&path, format, &parsed.meta, about, cover.as_deref(), now),
-            })
-            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn relative(&self, file: &Path) -> String {
@@ -197,27 +182,11 @@ impl Library {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        let to_add: Vec<(PathBuf, &'static str)> = strays
-            .into_iter()
-            .zip(matched)
-            .filter_map(|(path, used)| {
-                if used {
-                    return None;
-                }
-                let file = path.split('/').fold(self.root.clone(), |p, part| p.join(part));
-                let format = book::format_of(&file)?;
-                Some((file, format))
-            })
-            .collect();
+        let to_add: Vec<PathBuf> = strays.into_iter().zip(matched).filter(|(_, used)| !used).map(|(path, _)| self.path_from_rel(path)).collect();
         if !to_add.is_empty() {
-            let parsed = open_many(&to_add);
+            let found = par_map(&to_add, |file| Some((file.clone(), Found::read(file).ok()?)));
             self.db
-                .transaction(|db| {
-                    for (file, format, parsed, size, cover) in &parsed {
-                        db.add_book(&self.relative(file), format, &parsed.meta, (*size, parsed.words()), cover.as_deref(), now)?;
-                    }
-                    Ok(())
-                })
+                .transaction(|db| found.iter().try_for_each(|(file, found)| record(db, &self.relative(file), found, None, now).map(drop)))
                 .map_err(|e| e.to_string())?;
         }
         self.find_covers(&on_disk)?;
@@ -326,13 +295,39 @@ fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Option<U> + Sync) ->
     })
 }
 
-fn open_many(files: &[(PathBuf, &'static str)]) -> Vec<(PathBuf, &'static str, book::Book, u64, Option<Vec<u8>>)> {
-    par_map(files, |(file, format)| {
-        let parsed = book::open(file).ok()?;
-        let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-        let cover = parsed.cover.as_deref().and_then(thumbnail);
-        Some((file.clone(), *format, parsed, size, cover))
-    })
+/// What the library keeps of a book file. The text, the fonts and the full cover go away as soon as the file is read.
+struct Found {
+    format: &'static str,
+    size: u64,
+    words: usize,
+    meta: Meta,
+    cover: Option<Vec<u8>>,
+}
+
+impl Found {
+    fn read(file: &Path) -> Result<Found, String> {
+        let book = book::open(file)?;
+        Ok(Found {
+            format: book::format_of(file).unwrap_or_default(),
+            size: size_of(file),
+            words: book.words(),
+            cover: book.cover.as_deref().and_then(thumbnail),
+            meta: book.meta,
+        })
+    }
+}
+
+/// A book that lost its file gets this one and keeps its row, with the highlights and the place.
+fn record(db: &Db, path: &str, found: &Found, lost: Option<BookId>, now: i64) -> rusqlite::Result<BookId> {
+    let (about, cover) = ((found.size, found.words), found.cover.as_deref());
+    match lost {
+        Some(id) => db.set_file(id, path, about, cover).map(|()| id),
+        None => db.add_book(path, found.format, &found.meta, about, cover, now),
+    }
+}
+
+fn size_of(file: &Path) -> u64 {
+    fs::metadata(file).map_or(0, |m| m.len())
 }
 
 fn file_stem(meta: &Meta) -> String {
