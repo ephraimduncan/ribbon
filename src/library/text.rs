@@ -119,9 +119,9 @@ impl TextIndex {
             }
         }
         let mut head = self.conn.prepare_cached("INSERT INTO heads (book, chapter, block, title) VALUES (?1, ?2, ?3, ?4)")?;
-        for entry in &book.toc {
+        for (entry, named) in book.toc.iter().zip(crate::reader::numbered_toc(&book.toc)) {
             let block = heading_above(book, entry.chapter, entry.block);
-            head.execute(params![listed.id, entry.chapter as i64, block as i64, crate::reader::label(&crate::reader::numbered(&entry.title))])?;
+            head.execute(params![listed.id, entry.chapter as i64, block as i64, crate::reader::label(&named)])?;
         }
         self.conn.prepare_cached("INSERT INTO books (id, size) VALUES (?1, ?2)")?.execute(params![listed.id, listed.size as i64])?;
         tx.commit()

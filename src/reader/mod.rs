@@ -3,7 +3,7 @@ pub mod lines;
 pub mod view;
 
 use crate::bible::{self, Bible};
-use crate::book::{Book, Kind, roman};
+use crate::book::{Book, Kind, TocEntry, roman};
 use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
@@ -387,7 +387,7 @@ impl Reader {
             block_byte_prefix.push(b_bytes);
             chapter_words_after.push(b_words);
         }
-        let toc_parsed: Vec<(Option<u32>, String)> = book.toc.iter().map(|entry| numbered(&entry.title)).collect();
+        let toc_parsed: Vec<(Option<u32>, String)> = numbered_toc(&book.toc);
         let toc_has_numbers = toc_parsed.iter().any(|(n, _)| n.is_some());
         let toc_labels: Vec<String> = toc_parsed.iter().map(label).collect();
         let toc_sorted = book.toc.windows(2).all(|w| (w[0].chapter, w[0].block) <= (w[1].chapter, w[1].block));
@@ -1175,15 +1175,37 @@ pub fn label((number, name): &(Option<u32>, String)) -> String {
     }
 }
 
-pub fn numbered(title: &str) -> (Option<u32>, String) {
+/// The number and the name of each entry. One roman letter (`C. Auguste Dupin`) or a year is the number of a chapter
+/// only after the number before it.
+pub fn numbered_toc(toc: &[TocEntry]) -> Vec<(Option<u32>, String)> {
+    let mut parsed: Vec<(Option<u32>, String)> = Vec::with_capacity(toc.len());
+    for TocEntry { title, .. } in toc {
+        let head = title.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+        let (number, name) = numbered(title);
+        let unsure = |n: u32| matches!(head, "V" | "X" | "L" | "C" | "v" | "x" | "l" | "c") || n >= 1000 && !head.eq_ignore_ascii_case("chapter");
+        let kept = number.is_none_or(|n| !unsure(n) || parsed.iter().any(|(before, _)| *before == Some(n - 1)));
+        parsed.push(if kept { (number, name) } else { (None, title.clone()) });
+    }
+    parsed
+}
+
+fn numbered(title: &str) -> (Option<u32>, String) {
     let lower = title.to_lowercase();
     let rest = lower.strip_prefix("chapter ").map_or(title, |_| &title[8..]);
     let end = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
     let (head, tail) = rest.split_at(end);
     let number = head.parse::<u32>().ok().or_else(|| roman(head));
     let named = lower.starts_with("chapter ") || tail.trim_start().starts_with(['.', ':', '—', '–']) || (tail.is_empty() && head.parse::<u32>().is_ok());
+    // `1.1 Introduction`, `3:10 to Yuma`, `1914–1918`
+    let section = tail.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) && !tail.starts_with(char::is_whitespace);
+    // `C. S. Lewis`
+    let initials = head.len() == 1 && roman(head).is_some() && matches!(tail.strip_prefix('.').map(|name| name.trim_start().as_bytes()), Some([b'A'..=b'Z', b'.', ..]));
     match number {
-        Some(n) if named => (Some(n), tail.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string()),
+        Some(n) if named && !section && !initials => {
+            let name = tail.find(|c: char| !c.is_whitespace() && !".,:;)]|/•·-‐‑‒–—―".contains(c)).unwrap_or(tail.len());
+            let dots = tail[..name].find("...").filter(|&at| at > 0);
+            (Some(n), tail[dots.unwrap_or(name)..].to_string())
+        }
         _ => (None, title.to_string()),
     }
 }
@@ -1200,6 +1222,36 @@ mod tests {
         assert_eq!(numbered("Loomings"), (None, "Loomings".into()));
         assert_eq!(numbered("I Have a Dream"), (None, "I Have a Dream".into()));
         assert_eq!(numbered("Etymology"), (None, "Etymology".into()));
+        for (title, number, name) in [
+            ("4. “Call Me Ishmael”", 4, "“Call Me Ishmael”"),
+            ("Chapter 5: ‘Tis the Season", 5, "‘Tis the Season"),
+            ("Chapter 3: (Untitled)", 3, "(Untitled)"),
+            ("3. ¿Qué pasa?", 3, "¿Qué pasa?"),
+            ("1. $100", 1, "$100"),
+            ("3. ...And Then", 3, "...And Then"),
+            ("CHAPTER I.—Down the Hole", 1, "Down the Hole"),
+            ("Chapter 1 - Name", 1, "Name"),
+            ("Chapter 1, Name", 1, "Name"),
+            ("1. 2001: A Space Odyssey", 1, "2001: A Space Odyssey"),
+        ] {
+            assert_eq!(numbered(title), (Some(number), name.into()));
+        }
+        for title in ["1.1 Introduction", "2.10 Ownership", "Chapter 1.2 Types", "3:10 to Yuma", "1914–1918", "C. S. Lewis", "C.S. Lewis", "I. B. Singer"] {
+            assert_eq!(numbered(title), (None, title.into()));
+        }
+    }
+
+    #[test]
+    fn a_letter_or_a_year_is_a_chapter_number_only_after_the_one_before() {
+        let labels = |titles: &[&str]| -> Vec<String> {
+            let toc: Vec<TocEntry> = titles.iter().map(|title| TocEntry { title: title.to_string(), chapter: 0, block: 0, depth: 0 }).collect();
+            numbered_toc(&toc).iter().map(label).collect()
+        };
+        for titles in [&["L. Frank Baum", "C. Auguste Dupin", "V. Woolf"][..], &["1984", "1985", "1776: The War"]] {
+            assert_eq!(labels(titles), titles);
+        }
+        assert_eq!(labels(&["I. One", "XLIX. The Hyena", "L. The Boat"]), ["Chapter 1, One", "Chapter 49, The Hyena", "Chapter 50, The Boat"]);
+        assert_eq!(labels(&["999", "1000", "1001", "Chapter 1984"]), ["Chapter 999", "Chapter 1000", "Chapter 1001", "Chapter 1984"]);
     }
 
     #[test]
