@@ -16,7 +16,7 @@ pub struct Tag<'a> {
     pub empty: bool,
     pub at: usize,
     attrs: &'a str,
-    body: &'a str,
+    pub body: &'a str,
 }
 
 impl<'a> Tag<'a> {

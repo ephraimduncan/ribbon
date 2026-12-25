@@ -366,8 +366,8 @@ pub fn open(path: &Path) -> Result<Book, String> {
 }
 
 /// Reads the parts of a book on all cores. A part that panics its reader gives None, so the others keep their places.
-fn read_parts<T: Sync, U: Send>(parts: &[T], read: impl Fn(&T) -> U + Sync) -> Vec<Option<U>> {
-    let read = |part: &T| catch_unwind(AssertUnwindSafe(|| read(part))).ok();
+fn read_parts<'a, T: Sync, U: Send>(parts: &'a [T], read: impl Fn(&'a T) -> U + Sync) -> Vec<Option<U>> {
+    let read = |part: &'a T| catch_unwind(AssertUnwindSafe(|| read(part))).ok();
     if parts.len() < 4 {
         return parts.iter().map(read).collect();
     }

@@ -22,12 +22,22 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut book = Book { meta: package.meta.clone(), ..Book::default() };
     let mut placed: FastMap<String, (usize, usize, HashMap<String, usize>)> = FastMap::default();
     let mut files = Vec::new();
-    let css: String = package.styles.iter().filter_map(|path| text(&mut zip, path)).collect::<Vec<_>>().join("\n");
-    let base_styles = html::Styles::parse(&css);
-    let pages: Vec<(&String, String)> =
-        read_parts(&package.spine, |path| text(&mut zip.clone(), path)).into_iter().zip(&package.spine).filter_map(|(source, path)| Some((path, source??))).collect();
-    let parsed = read_parts(&pages, |(_, source)| html::read_with_embedded(source, &base_styles));
-    let read: Vec<(&String, html::Parsed)> = pages.iter().zip(parsed).map(|((path, _), parsed)| (*path, parsed.unwrap_or_else(unread))).collect();
+    let pages = read_parts(&package.spine, |path| {
+        let source = text(&mut zip.clone(), path)?;
+        let sheets = linked_sheets(&source, path);
+        Some((path, source, sheets))
+    });
+    let pages: Vec<(&String, String, Vec<String>)> = pages.into_iter().flatten().flatten().collect();
+    let mut styles: FastMap<&[String], html::Styles> = FastMap::default();
+    for (_, _, sheets) in &pages {
+        styles.entry(sheets).or_insert_with(|| {
+            let (mut css, mut seen) = (String::new(), Vec::new());
+            sheets.iter().for_each(|path| add_sheet(&mut zip, path, &mut css, &mut seen));
+            html::Styles::parse(&css)
+        });
+    }
+    let parsed = read_parts(&pages, |(_, source, sheets)| html::read_with_embedded(source, &styles[sheets.as_slice()]));
+    let read: Vec<(&String, html::Parsed)> = pages.iter().zip(parsed).map(|((path, ..), parsed)| (*path, parsed.unwrap_or_else(unread))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
     let mut notes = false;
@@ -87,6 +97,59 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     Ok(book)
 }
 
+/// The style sheets that a page links in its head, in order.
+fn linked_sheets(source: &str, path: &str) -> Vec<String> {
+    let head = &source[..html::find_ascii_ci(source.as_bytes(), b"<body").unwrap_or(source.len())];
+    // An XML page can also name a sheet in an instruction before its markup.
+    let head = head.replace("<?xml-stylesheet", "<link rel=\"stylesheet\"");
+    let mut sheets = Vec::new();
+    for token in html::tokens(&head) {
+        let Token::Tag(tag) = token else { continue };
+        if tag.name == "style" {
+            sheets.extend(imports(tag.body, path));
+        } else if tag.name == "link" {
+            let rel = tag.attr("rel").unwrap_or_default().to_ascii_lowercase();
+            if rel.split_whitespace().any(|word| word == "stylesheet") && !rel.contains("alternate") {
+                sheets.extend(tag.attr("href").map(|href| join(path, &href)));
+            }
+        }
+    }
+    sheets
+}
+
+/// Adds the text of a style sheet to `css`, after the sheets that it imports.
+fn add_sheet(zip: &mut Zip, path: &str, css: &mut String, seen: &mut Vec<String>) {
+    if seen.iter().any(|known| known == path) {
+        return;
+    }
+    seen.push(path.to_string());
+    let Some(sheet) = text(zip, path) else { return };
+    imports(&sheet, path).iter().for_each(|import| add_sheet(zip, import, css, seen));
+    css.push_str(&sheet);
+    css.push('\n');
+}
+
+/// The sheets that the `@import` rules at the start of a style sheet name.
+fn imports(css: &str, path: &str) -> Vec<String> {
+    let mut sheets = Vec::new();
+    let mut rest = css.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after).trim_start();
+            continue;
+        }
+        let Some((rule, after)) = rest.split_once(';') else { return sheets };
+        if let Some(import) = rule.strip_prefix("@import") {
+            let import = import.trim_start();
+            let import = import.strip_prefix("url(").unwrap_or(import).trim_start().trim_start_matches(['"', '\'']);
+            sheets.extend(import.split(['"', '\'', ')']).next().map(|href| join(path, href.trim_end())));
+        } else if !rule.starts_with("@charset") {
+            return sheets;
+        }
+        rest = after.trim_start();
+    }
+}
+
 fn is_note(blocks: &[Block]) -> bool {
     let marked = |block: &Block| block.links.first().is_some_and(|link| link.range.start == 0 && link.range.len() <= 4);
     blocks.len() <= 4 && blocks.first().is_some_and(marked) && blocks.iter().all(|block| matches!(block.kind, Kind::Para | Kind::Quote))
@@ -99,7 +162,6 @@ struct Package {
     toc_path: Option<String>,
     cover: Option<String>,
     fonts: Vec<String>,
-    styles: Vec<String>,
 }
 
 impl Package {
@@ -199,7 +261,6 @@ impl Package {
         let by_meta = cover_id.and_then(|id| pictures().find(|(item, _)| **item == id));
         let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
         let by_name = || pictures().filter(|(id, item)| named(id) || named(&item.0)).min_by_key(|(_, item)| (item.0.len(), &item.0));
-        p.styles = manifest.values().filter(|item| item.1 == "text/css" || item.0.ends_with(".css")).map(|item| item.0.clone()).collect();
         p.fonts = manifest
             .values()
             .map(|item| &item.0)
@@ -445,6 +506,33 @@ mod tests {
         assert_eq!(book.meta.series_index, 0.0);
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
         assert_eq!(book.chapters[0].blocks[0].links[1].to, None);
+    }
+
+    #[test]
+    fn a_page_gets_only_the_style_sheets_it_links() {
+        let opf = r#"<package><manifest>
+            <item id="a" href="0/a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="1/b.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c" href="1/c.xhtml" media-type="application/xhtml+xml"/>
+            <item id="d" href="1/d.xhtml" media-type="application/xhtml+xml"/>
+            <item id="s0" href="0/s.css" media-type="text/css"/><item id="s1" href="1/s.css" media-type="text/css"/><item id="s2" href="1/all.css" media-type="text/css"/>
+            </manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="d"/></spine></package>"#;
+        let body = "<body><p class='x'>One</p><p class='y'>Two</p></body>";
+        let linked = |href: &str| format!("<html><head><link href='{href}' rel='stylesheet'/></head>{body}</html>");
+        let book = read(&epub(&[
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/0/s.css", ".x { font-style: italic }"),
+            ("OEBPS/1/s.css", ".x { text-align: center } .y { display: none }"),
+            ("OEBPS/1/all.css", "@charset 'utf-8'; /* both */ @import url(\"../0/s.css\");\n@import 's.css'; @import 'all.css'; .y { display: block }"),
+            ("OEBPS/0/a.xhtml", &linked("s.css")),
+            ("OEBPS/1/b.xhtml", &linked("s.css")),
+            ("OEBPS/1/c.xhtml", &linked("all.css")),
+            ("OEBPS/1/d.xhtml", &format!("<?xml-stylesheet href='../0/s.css' type='text/css'?><html>{body}</html>")),
+        ]))
+        .unwrap();
+        let looks: Vec<_> = book.chapters.iter().map(|c| (c.blocks.len(), !c.blocks[0].marks.is_empty(), c.blocks[0].align == html::Align::Center)).collect();
+        assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, true, false)]);
     }
 
     #[test]
