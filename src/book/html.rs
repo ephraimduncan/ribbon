@@ -1399,7 +1399,7 @@ impl<'a, 's> Builder<'a, 's> {
                     }
                     let c = s[i..].chars().next().unwrap();
                     i += c.len_utf8();
-                    if c == '\u{ad}' {
+                    if unseen(c) {
                         continue;
                     }
                     if self.text.as_bytes().last().is_some_and(|&l| l.is_ascii_uppercase() || l >= 0x80) {
@@ -1429,6 +1429,10 @@ impl<'a, 's> Builder<'a, 's> {
                     while i < len && bytes[i].is_ascii_whitespace() {
                         i += 1;
                     }
+                    continue;
+                }
+                if unseen(b as char) {
+                    i += 1;
                     continue;
                 }
                 if b >= 0x80 {
@@ -1480,7 +1484,7 @@ impl<'a, 's> Builder<'a, 's> {
                                 }
                                 break;
                             }
-                            if cur.is_ascii_whitespace() {
+                            if cur.is_ascii_whitespace() || unseen(cur as char) {
                                 break;
                             }
                             i += 1;
@@ -1566,7 +1570,7 @@ impl<'a, 's> Builder<'a, 's> {
         if trimmed_len > 0 {
             self.record_size(style.scale(), trimmed_len);
         }
-        for c in s.chars().filter(|c| *c != '\u{ad}') {
+        for c in s.chars().filter(|&c| !unseen(c)) {
             if self.text.as_bytes().last().is_some_and(|&last| last.is_ascii_uppercase() || last >= 0x80) {
                 self.mend(c);
             }
@@ -1771,6 +1775,11 @@ fn glued(text: &str) -> Option<usize> {
     ((1..=3).contains(&digits) && after.starts_with(|c: char| c.is_alphabetic() || matches!(c, '“' | '‘' | '"'))).then_some(digits + 1)
 }
 
+/// Soft hyphens and control characters. The text index puts control characters around the words that it finds.
+fn unseen(c: char) -> bool {
+    c == '\u{ad}' || (c < ' ' && !c.is_whitespace())
+}
+
 pub fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1791,6 +1800,13 @@ mod tests {
             Mark { range: 13..18, italic: false, bold: true },
         ]);
         assert_eq!(p.anchors["c1"], 0);
+    }
+
+    #[test]
+    fn control_characters_are_not_text() {
+        let p = blocks("<p>\u{2}“a\u{1}b \u{1} <i>fa\u{1f}ith</i>\u{1} too”</p><p style=\"text-transform: uppercase\">c\u{1}d</p><p>\u{1}</p>");
+        assert_eq!(p.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["“ab faith too”", "CD"]);
+        assert_eq!(p.blocks[0].marks[0].range, 6..11);
     }
 
     #[test]

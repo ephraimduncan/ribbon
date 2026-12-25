@@ -211,7 +211,8 @@ impl Passage {
         format!("{} {}", if book.code == "PSA" { "Psalm" } else { book.name }, self.chapter)
     }
 
-    pub fn label(&self) -> String {
+    /// The first and the last verse of each unbroken part of the verses.
+    pub fn runs(&self) -> Vec<(u16, u16)> {
         let mut runs: Vec<(u16, u16)> = Vec::new();
         for &verse in &self.verses {
             match runs.last_mut() {
@@ -219,6 +220,11 @@ impl Passage {
                 _ => runs.push((verse, verse)),
             }
         }
+        runs
+    }
+
+    pub fn label(&self) -> String {
+        let runs = self.runs();
         if runs.is_empty() {
             return self.chapter_label();
         }
