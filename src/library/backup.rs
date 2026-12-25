@@ -14,7 +14,9 @@ use std::fs;
 use std::hash::Hash;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 pub const RECORDS: &str = "library.json";
 const COVERS: &str = ".ribbon/covers";
@@ -24,6 +26,9 @@ const ABOUT_A_BOOK: [&str; 8] = ["path", "title", "author", "series", "series_in
 const LARGEST: u64 = 95_000_000;
 /// Most disks take no file name longer than 255 bytes.
 const LONGEST_NAME: usize = 255;
+const SIGN_IN: &str = "Sign in to GitHub first: run gh auth login in a terminal.";
+/// A slow connection must have the time to send the first backup.
+const LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 const DB_FILES: [&str; 4] = [DB_NAME, "library.db-journal", "library.db-wal", "library.db-shm"];
 
 fn fail(e: impl ToString) -> String {
@@ -820,14 +825,31 @@ fn waits(book: &ImportRow, path: &str) -> bool {
 }
 
 fn run(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+    run_within(LIMIT, root, program, args)
+}
+
+fn run_within(limit: Duration, root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new(program);
-    command.args(args).current_dir(root);
+    command.args(args).current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // An app that starts from Finder does not get the folders of Homebrew.
     let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     if let Ok(path) = env::join_paths(env::split_paths(&path).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))) {
         command.env("PATH", path);
     }
-    let done = command.output().map_err(|e| format!("Could not run {program}: {e}"))?;
+    // The user does not see a question in the terminal, so git and ssh must fail and not ask.
+    command.env("GIT_TERMINAL_PROMPT", "0").env("SSH_ASKPASS", "/usr/bin/false").env("SSH_ASKPASS_REQUIRE", "force");
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let child = command.spawn().map_err(|e| format!("Could not run {program}: {e}"))?;
+    let group = format!("-{}", child.id());
+    let (send, done) = mpsc::channel();
+    std::thread::spawn(move || send.send(child.wait_with_output()));
+    let Ok(done) = done.recv_timeout(limit) else {
+        // Git starts other programs, and they must stop too.
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+        return Err(format!("{program} {}: it did not finish in {} minutes, so Ribbon stopped it. Examine the connection and try again.", args[0], limit.as_secs() / 60));
+    };
+    let done = done.map_err(|e| format!("Could not run {program}: {e}"))?;
     if done.status.success() {
         return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
     }
@@ -914,7 +936,7 @@ pub fn last(root: &Path) -> Option<i64> {
 
 pub fn save(lib: &Library, now: i64) -> Result<(), String> {
     commit(lib)?;
-    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"])?;
+    run(&lib.root, "git", &["push", "-q", "origin", "HEAD"]).map_err(|why| if why.contains("could not read Username") { SIGN_IN.to_string() } else { why })?;
     write_if_changed(&lib.root.join(LAST), now.to_string().as_bytes())
 }
 
@@ -923,7 +945,7 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
     if has_origin(root) && !is_on(root) {
         return Err("The library folder is a git repository that Ribbon did not make, so Ribbon does not push to it. To make a backup, run git remote remove origin in that folder, then try again.".into());
     }
-    run(root, "gh", &["auth", "status"]).map_err(|e| if e.starts_with("Could not run") { "Ribbon uses the GitHub tool, gh, for the backup. Install it from cli.github.com.".to_string() } else { "Sign in to GitHub first: run gh auth login in a terminal.".to_string() })?;
+    run(root, "gh", &["auth", "status"]).map_err(|e| if e.starts_with("Could not run") { "Ribbon uses the GitHub tool, gh, for the backup. Install it from cli.github.com.".to_string() } else { SIGN_IN.to_string() })?;
     if !root.join(".git").exists() {
         run(root, "git", &["init", "-q", "-b", "main"])?;
     }
@@ -1158,6 +1180,21 @@ mod tests {
         run(&scratch, "git", &["init", "-q", "-b", "main"]).unwrap();
         commit(&lib).unwrap();
         assert_eq!(run(&scratch, "git", &["ls-files", "*.fb2"]).unwrap(), "");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_waits_is_stopped_with_its_children() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-limit-{}", std::process::id()));
+        fs::create_dir_all(&scratch).unwrap();
+        assert!(run_within(Duration::from_millis(500), &scratch, "sh", &["-c", "sleep 60 & echo $! > child; wait"]).is_err());
+        let child = fs::read_to_string(scratch.join("child")).unwrap();
+        let stopped = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            run(&scratch, "kill", &["-0", child.trim()]).is_err()
+        });
+        assert!(stopped);
         let _ = fs::remove_dir_all(&scratch);
     }
 
