@@ -1531,11 +1531,12 @@ fn framed(shape: Shape, shown: f32, air: f32, line: f32) -> Laid {
 }
 
 fn link_target(link: &crate::book::html::Link) -> Option<String> {
-    match link.to {
-        Some((chapter, block)) => Some(format!("to:{chapter}:{block}")),
-        None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => Some(format!("web:{}", link.href)),
-        None => None,
+    if let Some((chapter, block)) = link.to {
+        return Some(format!("to:{chapter}:{block}"));
     }
+    let href = link.href.trim();
+    let web = ["http://", "https://", "mailto:"].iter().any(|scheme| href.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
+    web.then(|| format!("web:{href}"))
 }
 
 fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mut TextSystem, fonts: &mut FastMap<FaceKey, FontMetrics>) -> Vec<f32> {
@@ -2284,6 +2285,17 @@ mod tests {
         for (size, shown) in [((1400.0, 1.0), (652.0, 1.0)), ((1.0, 1400.0), (1.0, 609.0))] {
             let column = Flow::new(ty, &book).column(&book, 0, &mut |_| Some(size));
             assert_eq!(column.blocks[0].shape, Shape::Picture { name: "rule.png".into(), width: shown.0, height: shown.1 });
+        }
+    }
+
+    #[test]
+    fn web_links_open_in_any_letter_case() {
+        let target = |href: &str| link_target(&crate::book::html::Link { range: 0..1, href: href.into(), to: None });
+        assert_eq!(target("HTTP://www.example.com/A").as_deref(), Some("web:HTTP://www.example.com/A"));
+        assert_eq!(target(" https://example.com\n").as_deref(), Some("web:https://example.com"));
+        assert_eq!(target("Mailto:a@b.com").as_deref(), Some("web:Mailto:a@b.com"));
+        for other in ["javascript:x", "http:x", "é", "ch2.xhtml"] {
+            assert_eq!(target(other), None);
         }
     }
 
