@@ -1,10 +1,14 @@
 use crate::book::Meta;
 use crate::book::html::{self, Token};
 use crate::library::db::BookRow;
+use crate::library::search::fold;
 use crate::state::{App, decode};
 use crate::theme::{self, Palette, RADIUS_COVER, RADIUS_SHEET, face, italic, tabular};
 use crate::ui;
 use crate::views;
+use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use rune::{El, Key, KeyEvent, Pixels, ScrollSpec, Waker, col, el, row, text};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -428,7 +432,7 @@ fn ask_goodreads(title: &str, author: &str) -> Result<Vec<Match>, String> {
 fn ask_open_library(title: &str, author: &str) -> Result<Vec<Match>, String> {
     let words = query(&format!("{title} {author}"));
     let found = json(&format!("https://openlibrary.org/search.json?q={words}&lang=en&limit=5&fields=key,title,author_name,first_publish_year,subject,cover_i,editions,editions.title"))?;
-    Ok(nearest(title, author, open_library(&found)).into_iter().map(|(mut m, (work, cover))| {
+    Ok(nearest(title, author, open_library(&found, title)).into_iter().map(|(mut m, (work, cover))| {
         m.description = json(&format!("https://openlibrary.org{work}.json")).map(|w| description(&w)).unwrap_or_default();
         m.cover = cover.and_then(|id| get(&format!("https://covers.openlibrary.org/b/id/{id}-L.jpg")).ok());
         m
@@ -451,21 +455,34 @@ fn ask_libgen(title: &str, author: &str) -> Result<Vec<Match>, String> {
 }
 
 fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, T)> {
-    let words = |text: &str| -> BTreeSet<String> { text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
-    let (asked, by) = (words(title), words(author));
+    let (asked, by) = (word_set(title), word_set(author));
     let mut near: Vec<(usize, (Match, T))> = found.into_iter().filter_map(|(m, rest)| {
-        let (got, written) = (words(&m.title), words(&m.author));
-        let titles = !got.is_empty() && (asked.is_subset(&got) || got.is_subset(&asked));
+        let (got, written) = (word_set(&m.title), word_set(&m.author));
         let authors = by.is_empty() || written.is_empty() || !by.is_disjoint(&written);
-        (titles && authors).then(|| (asked.symmetric_difference(&got).count(), (m, rest)))
+        (agree(&asked, &got) && authors).then(|| (asked.symmetric_difference(&got).count(), (m, rest)))
     }).collect();
     near.sort_by_key(|(apart, _)| *apart);
     near.into_iter().take(2).map(|(_, found)| found).collect()
 }
 
-pub(crate) fn query(words: &str) -> String {
-    let plain: String = words.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-    plain.split_whitespace().map(|w| w.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("+")
+fn agree(asked: &BTreeSet<String>, got: &BTreeSet<String>) -> bool {
+    !got.is_empty() && (asked.is_subset(got) || got.is_subset(asked))
+}
+
+fn word_set(text: &str) -> BTreeSet<String> {
+    words(&fold(text)).map(String::from).collect()
+}
+
+/// Thai and Hindi words have marks that are not letters.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let kinds = CodePointMapData::<GeneralCategory>::new();
+    text.split(move |c: char| !c.is_alphanumeric() && !GeneralCategoryGroup::Mark.contains(kinds.get(c))).filter(|word| !word.is_empty())
+}
+
+pub(crate) fn query(text: &str) -> String {
+    let text = ComposingNormalizerBorrowed::new_nfc().normalize(text);
+    let escape = |word: &str| word.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    words(&text).map(escape).collect::<Vec<_>>().join("+")
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -571,16 +588,18 @@ fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
     out
 }
 
-fn open_library(found: &Value) -> Vec<(Match, (String, Option<u64>))> {
+fn open_library(found: &Value, asked: &str) -> Vec<(Match, (String, Option<u64>))> {
+    let asked = word_set(asked);
     found["docs"].as_array().into_iter().flatten().map(|doc| {
         let mut tags = strings(&doc["subject"]);
         // Open Library lists dozens of subjects; the short plain ones read as tags.
         tags.retain(|t| t.len() <= 24 && !t.contains(':') && !t.contains('/') && !t.contains('_'));
         tags.truncate(4);
+        // A work has its first title. The edition can have the title of the book, or one in some other language.
+        let edition = doc["editions"]["docs"][0]["title"].as_str().filter(|title| agree(&asked, &word_set(title)));
         let m = Match {
             source: OPEN_LIBRARY,
-            // A work is filed under its first title; the edition in the asked language has the one to show.
-            title: doc["editions"]["docs"][0]["title"].as_str().or(doc["title"].as_str()).unwrap_or_default().to_string(),
+            title: edition.or(doc["title"].as_str()).unwrap_or_default().to_string(),
             author: strings(&doc["author_name"]).join(", "),
             published: doc["first_publish_year"].as_u64().map(|y| y.to_string()).unwrap_or_default(),
             tags,
@@ -603,10 +622,11 @@ mod tests {
     #[test]
     fn reads_an_open_library_answer() {
         let answer: Value = serde_json::from_str(r#"{"docs":[{"author_name":["Leo Tolstoy"],"cover_i":2560652,"first_publish_year":1876,"key":"/works/OL267096W","title":"Анна Каренина","editions":{"docs":[{"title":"Anna Karenina"}]},"subject":["Fiction","Adultery","nyt:paperback=2010","FICTION / Classics","Russia","Love stories","Drama"]}]}"#).unwrap();
-        let (m, (work, cover)) = open_library(&answer).remove(0);
+        let (m, (work, cover)) = open_library(&answer, "Anna Karenina").remove(0);
         assert_eq!((m.title.as_str(), m.author.as_str(), m.published.as_str()), ("Anna Karenina", "Leo Tolstoy", "1876"));
         assert_eq!(m.tags, ["Fiction", "Adultery", "Russia", "Love stories"]);
         assert_eq!((work.as_str(), cover), ("/works/OL267096W", Some(2560652)));
+        assert_eq!(open_library(&answer, "Анна Каренина")[0].0.title, "Анна Каренина");
         assert_eq!(description(&serde_json::json!({"description": {"type": "/type/text", "value": "*A married* woman.\n----------\nSee also"}})), "A married woman.");
         assert_eq!(description(&serde_json::json!({"description": "Plain."})), "Plain.");
     }
@@ -663,6 +683,10 @@ mod tests {
         let near: Vec<String> = nearest("The Art of Shepherding", "Dag Heward-Mills", found).into_iter().map(|(m, ())| m.title).collect();
         assert_eq!(near, ["The Art Of Shepherding", "The Art of Shepherding: A Manual"]);
         assert_eq!(nearest("Moby-Dick; or, The Whale", "", vec![book("Moby Dick", "Herman Melville")]).len(), 1);
+        for (title, author, other) in [("Les Miserables", "Victor Hugo", "Les Misérables"), ("Les Mise\u{301}rables", "Victor Hugo", "Les Misérables"), ("Wuthering Heights", "Bronte", "Wuthering Heights")] {
+            assert_eq!(nearest(title, author, vec![book(other, "Victor Hugo"), book(other, "Emily Brontë")]).len(), 1, "{title}");
+        }
+        assert_eq!(nearest("ข้างหลังภาพ", "", vec![book("ข้าง", "")]).len(), 0);
     }
 
     #[test]
@@ -805,5 +829,9 @@ mod tests {
     fn queries_keep_letters_of_any_script() {
         assert_eq!(query("Anna Karenina: Tolstoy, Leo"), "Anna+Karenina+Tolstoy+Leo");
         assert_eq!(query("Brontë"), "Bront%C3%AB");
+        assert_eq!(query("Bronte\u{308}"), "Bront%C3%AB");
+        for title in ["ข้างหลังภาพ", "เด็ก", "सत्य के प्रयोग"] {
+            assert_eq!(query(title).split('+').count(), title.split(' ').count(), "{title}");
+        }
     }
 }

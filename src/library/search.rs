@@ -1,5 +1,6 @@
 use super::db::{BookRow, Status};
 use crate::book::html::{find_ascii_ci, find_byte, find_byte2};
+use icu_normalizer::DecomposingNormalizerBorrowed;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
@@ -307,6 +308,27 @@ fn contains_ci_prepared(haystack: &str, needle: &str, needle_ascii: bool, has_i:
         return false;
     }
     haystack.to_lowercase().contains(needle)
+}
+
+/// The form of a text that each search compares: `’` finds `'`, and `e` finds `ë`.
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        fold_char(c, &mut out);
+    }
+    out
+}
+
+/// Adds the folded form of one character, which can be longer or shorter than the character, or empty.
+pub fn fold_char(c: char, out: &mut String) {
+    const PARTS: DecomposingNormalizerBorrowed = DecomposingNormalizerBorrowed::new_nfd();
+    match c {
+        '‘' | '’' | 'ʼ' => out.push('\''),
+        '“' | '”' | '„' => out.push('"'),
+        c if c.is_whitespace() => out.push(' '),
+        c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+        c => out.extend(PARTS.normalize_iter(c.to_lowercase()).filter(|c| !matches!(c, '\u{300}'..='\u{36f}')).map(|c| if c == 'ς' { 'σ' } else { c })),
+    }
 }
 
 pub fn contains_ci(haystack: &str, needle: &str, needle_ascii: bool) -> bool {

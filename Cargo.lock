@@ -2867,6 +2867,8 @@ dependencies = [
  "flate2",
  "html-escape",
  "hyphenation",
+ "icu_normalizer",
+ "icu_properties",
  "image",
  "rune",
  "rusqlite",
