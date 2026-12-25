@@ -215,6 +215,11 @@ fn empty(s: &App, p: &Palette) -> El {
         .child(col().w(520.0).h(264.0).gap(24.0).justify_center().child(words).child(buttons))
 }
 
+/// Other books need a new key, so that the list starts at its top.
+fn list_key(s: &App) -> String {
+    format!("books-{:?}-{:?}-{}", s.nav, s.shelf, s.search.text)
+}
+
 fn cover_cols(width: f32) -> usize {
     ((width + 32.0) / (156.0 + 32.0)).floor().max(1.0) as usize
 }
@@ -260,7 +265,7 @@ fn covers(s: &App, p: &Palette) -> El {
             |s: &App, i| cover_virtual_row(s, i),
         );
     let scroll = col()
-        .key("covers-scroll")
+        .key(list_key(s))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -463,7 +468,7 @@ fn table(s: &App, p: &Palette) -> El {
         );
     let mut page = main("table", 24.0)
         .child(toolbar(s, p, "Search, or try author:eliot tag:sea", 360.0, layout_and_add(s)))
-        .child(col().grow(1.0).min_h(0.0).child(header).child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec::default())));
+        .child(col().grow(1.0).min_h(0.0).child(header).child(col().key(list_key(s)).w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec::default())));
     if !s.selected.is_empty() {
         page = page.child(row().pin(Some(0.0), None, Some(0.0), Some(44.0)).justify_center().child(bulk_bar(s)));
     }
@@ -570,7 +575,7 @@ fn highlights(s: &App, p: &Palette) -> El {
     let search = ui::search_field("search", &s.highlight_search, "Search highlights and notes", 320.0, |s| &mut s.highlight_search);
     main("highlights", 28.0)
         .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
-        .child(col().grow(1.0).min_h(0.0).child(head).child(col().w_full().grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
+        .child(col().grow(1.0).min_h(0.0).child(head).child(col().key(format!("highlight-list-{}", s.highlight_search.text)).w_full().grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
 }
 
 fn quote(h: &Highlight, p: &Palette) -> El {

@@ -30,7 +30,8 @@ pub(super) fn page(s: &App, p: &Palette) -> El {
         None => el(),
         Some(found) => results(s, t, found, p),
     };
-    super::library::main("text", 28.0).child(toolbar).child(col().key("text-results").w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
+    let key = format!("text-results-{:?}-{}", t.shelf, t.answered);
+    super::library::main("text", 28.0).child(toolbar).child(col().key(key).w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
 }
 
 fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {

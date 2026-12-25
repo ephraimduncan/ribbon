@@ -28,6 +28,8 @@ pub struct TextSearch {
     pub words: TextEdit,
     pub shelf: Option<String>,
     pub found: Option<Found>,
+    /// The words that `found` answers.
+    pub answered: String,
     /// Books that show each place in the order of the book, not only the best three.
     pub all: FastMap<BookId, Vec<Hit>>,
     pub open: BTreeSet<BookId>,
@@ -73,6 +75,7 @@ impl TextSearch {
             words: TextEdit::new(""),
             shelf: None,
             found: None,
+            answered: String::new(),
             all: FastMap::default(),
             open: BTreeSet::new(),
             progress,
@@ -144,6 +147,7 @@ pub fn poll(s: &mut App) -> bool {
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
             t.found = found;
+            t.answered = t.asked.clone();
             changed = true;
         }
     }

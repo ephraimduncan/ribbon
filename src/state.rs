@@ -27,7 +27,7 @@ pub enum Screen {
     States,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Nav {
     All,
     Reading,
