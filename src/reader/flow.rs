@@ -60,7 +60,7 @@ impl Type {
         TextStyle { line_height: (size * 48.0 / 44.0).round(), tracking: size * -0.02, ..TextStyle::new(size, 500.0) }.family(Family::Named(self.family))
     }
 
-    fn small(&self) -> Type {
+    pub fn small(&self) -> Type {
         Type { size: (self.size * 0.8).round(), line: (self.line * 0.8).round(), ..*self }
     }
 
@@ -1622,7 +1622,7 @@ fn lay_text_block(
     let small = block.small && !heading;
     let bty = if small { small_ty } else { ty };
     let quote = shape == Shape::Text { quote: true };
-    let width = bty.column - hang - if quote { 2.0 * bty.indent() } else { 0.0 };
+    let width = ty.column - hang - if quote { 2.0 * ty.indent() } else { 0.0 };
     let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
     let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
     let base_style = if heading { ty.heading() } else { bty.body() };
@@ -2216,7 +2216,7 @@ mod tests {
             "“But I never meant to—” she began, and he said—“go away”—to her. It was “that\u{2060}—” or “—never!” and no more.",
             "See the note.[12] and the (first).(second) at x/y or a café–bar, and a well-known half-brother—not re-elected.",
         ];
-        let blocks: Vec<Block> = texts.iter().map(|text| Block { text: text.to_string(), ..Block::default() }).collect();
+        let blocks = [false, true].into_iter().flat_map(|quote| texts.map(|text| Block { kind: if quote { Kind::Quote } else { Kind::Para }, small: quote, text: text.into(), ..Block::default() })).collect();
         let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
         let mut window = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
         for column in 200..500 {
@@ -2225,8 +2225,11 @@ mod tests {
             for (laid, block) in laid.blocks.iter().zip(&book.chapters[0].blocks) {
                 let shown = laid.composed(block);
                 let planned: Vec<usize> = laid.lines.iter().map(|line| shown.display_at(line.start())).collect();
-                let drawn: Vec<usize> = window.layout_rich(&shown.display, &[], ty.body(), 1.0, Some(ty.column)).lines().map(|line| line.text_range().start).collect();
+                let (font, width) = if laid.small { (ty.caption(), ty.column - 2.0 * ty.indent()) } else { (ty.body(), ty.column) };
+                let layout = window.layout_rich(&shown.display, &[], font, 1.0, Some(width));
+                let drawn: Vec<usize> = layout.lines().map(|line| line.text_range().start).collect();
                 assert_eq!(planned, drawn, "{column} {:?}", shown.display);
+                assert!(layout.width() <= width + 0.5, "{column} {:?} is {} wide", shown.display, layout.width());
             }
         }
     }
