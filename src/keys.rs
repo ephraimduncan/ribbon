@@ -49,8 +49,20 @@ fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(r) = &mut s.reader else { return false };
+    let space = matches!(&event.key, Key::Text(t) if t == " ");
+    // Nothing moves or changes behind an open picture.
+    if r.zoomed.is_some() {
+        match &event.key {
+            Key::Escape => r.zoomed = None,
+            Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
+            Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Home | Key::End => {}
+            _ if space => {}
+            _ => return false,
+        }
+        return true;
+    }
     if matches!(event.key, Key::Up | Key::Down) && event.mods == Default::default() {
-        if r.note.is_some() || r.zoomed.is_some() {
+        if r.note.is_some() {
             return false;
         }
         let down = matches!(event.key, Key::Down);
@@ -64,7 +76,6 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    let space = matches!(&event.key, Key::Text(t) if t == " ");
     if r.look.layout == Layout::AutoScroll && (r.auto || space) {
         r.auto = space && !r.auto;
         tx.request_poll();
@@ -72,7 +83,6 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let paged = r.look.pages();
     match &event.key {
-        Key::Escape if r.zoomed.take().is_some() => {}
         Key::Escape if r.note.take().is_some() || r.picked.take().is_some() || r.marked.take().is_some() || r.bible.picked.take().is_some() => tx.clear_text_selection(),
         Key::Escape if r.bible.index.take().is_some() => {}
         Key::Escape if r.appearance => r.appearance = false,
@@ -151,5 +161,22 @@ mod tests {
         press(&mut rt, Key::Command('z'), true);
         assert_eq!(open(&mut rt).highlights.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_do_not_move_the_book_behind_an_open_picture() {
+        for layout in [Layout::Pages, Layout::Scroll] {
+            let (dir, mut rt) = reading("picture", layout);
+            open(&mut rt).zoomed = Some("picture".into());
+            let before = (open(&mut rt).place, open(&mut rt).scroll.get());
+            for key in [Key::Right, Key::PageDown, Key::Down, Key::End, Key::Text(" ".into()), Key::Left, Key::Home] {
+                press(&mut rt, key, false);
+                assert_eq!((open(&mut rt).place, open(&mut rt).scroll.get()), before);
+            }
+            press(&mut rt, Key::Escape, false);
+            assert!(open(&mut rt).zoomed.is_none());
+            assert!(rt.state.screen == Screen::Reader);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
