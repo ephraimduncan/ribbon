@@ -761,10 +761,8 @@ impl App {
             if sort.down { order.reverse() } else { order }
         });
         let hero = if self.search.text.trim().is_empty() && matches!(self.nav, Nav::All | Nav::Reading) {
-            indices.iter().copied().enumerate().find(|&(_, i)| {
-                let b = &books[i];
-                b.status == Status::Reading && b.opened.is_some()
-            })
+            let started = indices.iter().copied().enumerate().filter(|&(_, i)| books[i].status == Status::Reading && books[i].opened.is_some());
+            started.max_by(|a, b| compare(&books[a.1], &books[b.1], SortBy::Opened))
         } else {
             None
         };
@@ -1330,6 +1328,31 @@ mod tests {
         assert!(app.cover(&book).is_none() && app.data_rev > rev);
         app.drop_cover(id);
         assert!(app.cover(&book).is_some(), "a new cover gets a new try");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn add(app: &App, path: &str, meta: book::Meta, added: i64) -> BookId {
+        app.lib.as_ref().unwrap().db.add_book(path, "fb2", &meta, (1, 1), None, added).unwrap()
+    }
+
+    #[test]
+    fn the_book_read_last_stands_first_in_each_sort() {
+        let home = scratch("hero");
+        let mut app = app(&home);
+        app.create_library();
+        for (title, added, opened) in [("Zorba", 1, 50), ("Adam Bede", 2, 40), ("Beowulf", 3, 0)] {
+            let id = add(&app, title, book::Meta { title: title.into(), ..book::Meta::default() }, added);
+            if opened > 0 {
+                app.lib.as_ref().unwrap().db.save_place(id, Default::default(), 0.5, &Default::default(), opened).unwrap();
+            }
+        }
+        app.refresh();
+        for (by, down) in [(SortBy::Opened, true), (SortBy::Added, true), (SortBy::Title, false), (SortBy::Author, false)] {
+            app.grid_sort = Sort { by, down };
+            let (shown, _, hero) = app.shown_with_hero();
+            let (at, i) = hero.unwrap();
+            assert_eq!((app.data.books[i].title.as_str(), shown[at]), ("Zorba", i));
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
