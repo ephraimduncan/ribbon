@@ -524,6 +524,7 @@ pub struct Style {
     indent: Option<f32>,
     wide: Option<bool>,
     display: Option<Display>,
+    float: Option<bool>,
     raised: Option<bool>,
     lowered: Option<bool>,
     above: Option<f32>,
@@ -566,6 +567,8 @@ enum Display {
     Inherit,
     Inline,
     Block,
+    /// A block that floats at the start of a paragraph: a drop cap, or a note beside the text.
+    Float,
     None,
 }
 
@@ -584,6 +587,7 @@ impl Style {
             indent: later.indent.or(self.indent.filter(|_| kept(INDENT))),
             wide: later.wide.or(self.wide),
             display: later.display.or(self.display),
+            float: later.float.or(self.float),
             raised: later.raised.or(self.raised),
             lowered: later.lowered.or(self.lowered),
             above: later.above.or(self.above),
@@ -957,6 +961,7 @@ fn declared(body: &str) -> Declared {
             "width" => style.wide = Some(value == "100%"),
             "height" => style.height = length_or_auto(value).map(|ems| if value.ends_with('%') { ems * (PAGE_HEIGHT / PAGE_WIDTH) } else { ems }).or(style.height),
             "vertical-align" => (style.raised, style.lowered) = (Some(value == "super"), Some(value == "sub")),
+            "float" => style.float = Some(matches!(value, "left" | "right" | "inline-start" | "inline-end")),
             "display" => {
                 style.display = match value {
                     "none" => Some(Display::None),
@@ -1446,6 +1451,9 @@ impl<'a, 's> Builder<'a, 's> {
             if style.display == Some(Display::Inherit) {
                 style.display = self.open.last().and_then(|outer| outer.display.or(is_block(&outer.name).then_some(Display::Block)));
             }
+            if style.display == Some(Display::Block) && style.float == Some(true) && !self.text.contains(char::is_alphanumeric) {
+                style.display = Some(Display::Float);
+            }
             match style.display {
                 Some(Display::None) => self.hidden += 1,
                 Some(Display::Block) if !is_block(name) => self.push_raw('\n'),
@@ -1523,6 +1531,7 @@ impl<'a, 's> Builder<'a, 's> {
             match closed.display {
                 Some(Display::None) => self.hidden = self.hidden.saturating_sub(1),
                 Some(Display::Block) if !is_block(&closed.name) => breaks += 1,
+                Some(Display::Float) if !is_block(&closed.name) && !self.starts_a_word() => breaks += 1,
                 _ => {}
             }
             match closed.name.as_ref() {
@@ -1555,6 +1564,11 @@ impl<'a, 's> Builder<'a, 's> {
         if mark_changed {
             self.open_mark();
         }
+    }
+
+    /// Whether the paragraph so far is a drop cap, with perhaps a quotation mark before it.
+    fn starts_a_word(&self) -> bool {
+        self.text.ends_with(char::is_alphabetic) && self.text.chars().count() <= 3
     }
 
     #[inline]
@@ -2260,6 +2274,20 @@ mod tests {
             assert_eq!(read(display, page), "She read\nthe word\ntwice.", "{display}");
         }
         assert_eq!(read("inherit", r#"<p><i>She read <span class="k">the word</span> twice.</i></p>"#), "She read the word twice.");
+    }
+
+    #[test]
+    fn a_drop_cap_stays_with_its_word() {
+        let read = |css: &str, page: &str| blocks_with(page, &Styles::parse(css), |name| name).blocks[0].text.clone();
+        let cap = r#"<p>“<span class="cap"><b>I</b></span>t was cold.</p>"#;
+        assert_eq!(read(".cap { display: block; float: left }", cap), "“It was cold.");
+        assert_eq!(read("span.cap { float: left } .cap { display: block }", cap), "“It was cold.");
+        assert_eq!(read(".cap { display: block; float: left } span.cap { float: none }", cap), "“\nI\nt was cold.");
+        let floats = ".cap { display: block; float: left }";
+        assert_eq!(read(floats, r#"<p><span class="cap">A</span> man came.</p>"#), "A man came.");
+        assert_eq!(read(floats, r#"<p><span class="cap">12</span>In those days</p>"#), "12\nIn those days");
+        assert_eq!(read(floats, r#"<p><span class="cap">A note</span>The text</p>"#), "A note\nThe text");
+        assert_eq!(read(floats, r#"<p>The text<span class="cap">b</span>goes on</p>"#), "The text\nb\ngoes on");
     }
 
     #[test]
