@@ -892,6 +892,47 @@ mod tests {
     }
 
     #[test]
+    fn a_press_opens_the_link_or_the_smallest_mark_under_it() {
+        let (dir, mut rt) = reading("press", Layout::Scroll);
+        let link = |range| crate::book::html::Link { range, href: String::new(), to: Some((0, 150)) };
+        let blocks = &mut std::rc::Rc::make_mut(&mut open(&mut rt).book).chapters[0].blocks;
+        (blocks[0].kind, blocks[0].links) = (Kind::Heading(2), vec![link(8..18)]);
+        blocks[1].links = vec![link(20..22)];
+        rewrite(&mut rt, |i| ["Chapter 1\nLoomings", "The whale was white.12 Ahab knew it well."].get(i).unwrap_or(&"The whale was white.").to_string());
+        let place = |block, offset| Place { block, offset, ..Place::default() };
+        open(&mut rt).go(Place::default());
+        settle(&mut rt);
+        for (start, end) in [(place(1, 4), place(1, 9)), (place(1, 0), place(1, 41)), (place(1, 0), place(3, 20)), (place(3, 0), place(3, 20))] {
+            show_mark(&mut rt, start, end, false);
+        }
+        let style = open(&mut rt).flow.borrow().ty.body();
+        let after = |words: &str| (rune::text::measure(words, &[], style, None).0 + 6.0, 10.0);
+        let mut opens = |block: usize, (dx, dy): (f32, f32)| {
+            let r = open(&mut rt);
+            r.go(Place::default());
+            r.marked = None;
+            rt.invalidate();
+            settle(&mut rt);
+            let [x, y, ..] = rect(&rt, &format!("text-b0-{block}"));
+            rt.pointer_down(x + dx, y + dy);
+            rt.pointer_up(x + dx, y + dy);
+            rt.frame(0.2);
+            (open(&mut rt).marked, open(&mut rt).place.block)
+        };
+        assert_eq!(opens(1, after("The ")), (Some(1), 0));
+        assert_eq!(opens(1, after("The whale was ")), (Some(2), 0));
+        assert_eq!(opens(1, after("The whale was white.")), (None, 150));
+        assert_eq!(opens(1, after("The whale was white.12 Ahab ")), (Some(2), 0));
+        assert_eq!(opens(2, after("The ")), (Some(3), 0));
+        assert_eq!(opens(3, after("The ")), (Some(4), 0));
+        // The title, the number of the chapter above it, and the word before the number.
+        assert_eq!(opens(0, (30.0, 50.0)), (None, 150));
+        assert_eq!(opens(0, (66.0, 8.0)), (None, 150));
+        assert_eq!(opens(0, (20.0, 8.0)), (None, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_words_that_open_a_chapter_stay_in_the_column() {
         rune::text::add_font(include_bytes!("../assets/fonts/Literata.ttf").to_vec());
         for layout in [Layout::Pages, Layout::Scroll] {

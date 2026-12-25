@@ -14,6 +14,7 @@ use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
 use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Key, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Side as Edge, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
@@ -678,7 +679,10 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 for (range, target) in &composed.links {
                     words = words.link(Link::new(range.clone(), target.clone()).hover(LinkPaint::new().underline(p.ink)));
                 }
-                for (range, mark) in marked.iter().filter(|(range, _)| !composed.links.iter().any(|(link, _)| link.start < range.end && range.start < link.end)) {
+                // A press opens the first of these that is under it: a link of the book, then the smallest highlight.
+                let mut by_size: Vec<_> = marked.iter().collect();
+                by_size.sort_by_key(|(range, mark)| (range.len(), Reverse(mark.start), mark.end, Reverse(mark.id)));
+                for (range, mark) in by_size {
                     words = words.link(Link::new(range.clone(), format!("mark:{}", mark.id)));
                 }
                 if !composed.links.is_empty() || !marked.is_empty() {
