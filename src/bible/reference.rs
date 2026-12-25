@@ -57,7 +57,7 @@ fn passages(text: &str, book: usize, named: &Book) -> Option<Vec<(usize, Passage
         let verse = if scan.mark(style) {
             scan.verse(book, chapter)?
         } else {
-            scan.before_a_verse().then_some(())?;
+            (style != Style::Roman && scan.before_a_verse()).then_some(())?;
             scan.verse_alone(book, chapter)?
         };
         Some((chapter, Some(verse)))
@@ -357,6 +357,7 @@ mod tests {
             ("Isa. lii. 13–liii. 12", &["Isaiah 52:13–15", "Isaiah 53:1–12"]),
             ("Go to John v if you can. 5 men came.", &[]),
             ("Mark I will. 5 things", &[]),
+            ("The Mark I 30 times", &[]),
             ("Is v. 5 for us?", &[]),
             ("Luke vv. 3", &[]),
         ] {
