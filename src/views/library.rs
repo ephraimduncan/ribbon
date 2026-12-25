@@ -90,7 +90,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
                 s.index.series.iter().map(|(series, _)| entry(format!("series-{series}"), series, Nav::Series(series.clone()))).collect()
             }));
         }
-        let summary = if s.data.books.is_empty() { if s.data.unread { "Not read" } else { "Empty" }.to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
+        let summary = if s.data.books.is_empty() { if s.data.unread { "Could not be read" } else { "Empty" }.to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
         let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
         let foot = col().key("folder").px(20.0)
             .child(text(root).font(face(12.0, 400.0, 17.0)).color(p.ink).truncate_middle())

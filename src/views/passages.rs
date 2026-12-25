@@ -132,7 +132,7 @@ fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
 }
 
 fn mend(s: &App, t: &TextSearch) -> String {
-    format!("Quit Ribbon and open it again. If the error stays, delete {}, and Ribbon makes the index again from your books.", s.tilde(&t.file))
+    format!("Quit Ribbon and open it again. If the error stays, quit Ribbon, delete {} and open Ribbon again. It then makes the index again from your books.", s.tilde(&t.file))
 }
 
 fn nothing(title: &str, more: &str, p: &Palette) -> El {
