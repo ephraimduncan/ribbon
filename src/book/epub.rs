@@ -234,7 +234,7 @@ impl Package {
                         }
                     }
                     "dc:description" => p.meta.description = html::squash(&html::blocks(&value).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
-                    "dc:date" if !year(&value).is_empty() => dates.push((about.unwrap_or_default(), year(&value))),
+                    "dc:date" => dates.push((about.unwrap_or_default().to_lowercase(), year(&value))),
                     "dc:language" if p.meta.language.is_empty() => p.meta.language = value,
                     "dc:subject" => p.meta.tags.push(value),
                     "belongs-to-collection" => collections.push((about.unwrap_or_default(), value)),
@@ -283,6 +283,7 @@ impl Package {
                 _ => {}
             }
         }
+        dates.retain(|(_, year)| !year.is_empty());
         let published = dates.iter().find(|(event, _)| event.contains("publication")).or_else(|| dates.iter().find(|(event, _)| !matches!(event.as_str(), "modification" | "conversion")));
         p.meta.published = published.map(|(_, year)| year.clone()).unwrap_or_default();
         for creator in creators.iter_mut().filter(|creator| !creator.id.is_empty()) {
@@ -554,6 +555,8 @@ mod tests {
             (date("c1997"), "1997"),
             (date("19/05/2004"), "2004"),
             (date("20040519"), "2004"),
+            (date("200405"), "2004"),
+            (date("D:20040519120000Z"), "2004"),
             (date("0101-01-01T00:00:00+00:00"), ""),
             (date("0100-12-31T17:00:00+00:00"), ""),
             (date("spring") + &date("1999"), "1999"),
@@ -561,7 +564,7 @@ mod tests {
             (event("modification", "2016-08-18") + &date("2003"), "2003"),
             (event("creation", "2001") + &event("publication", "2003"), "2003"),
             (event("creation", "2001"), "2001"),
-            (event("modification", "2016-08-18"), ""),
+            (event("Modification", "2016-08-18"), ""),
         ];
         for (source, year) in cases {
             assert_eq!(meta(&source).published, year, "{source}");
