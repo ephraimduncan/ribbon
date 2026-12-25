@@ -72,7 +72,7 @@ impl Query {
             // Before a plain word, "not" is a word too, as in the title "Why I Am Not a Christian".
             if word.eq_ignore_ascii_case("not")
                 && let Some(next) = words[at + 1..].iter().find(|w| !w.eq_ignore_ascii_case("not"))
-                && (next.starts_with('-') || Term::parse(next, columns).field != Field::Any)
+                && (next.starts_with('-') && next.len() > 1 || named(next).is_some_and(|(_, value)| !value.is_empty() || Term::parse(next, columns).field != Field::Any))
             {
                 negate = !negate;
                 continue;
@@ -105,7 +105,7 @@ impl Query {
 
 impl Term {
     fn parse(word: &str, columns: &[(i64, String)]) -> Term {
-        let (name, rest) = word.split_once(':').filter(|(name, _)| !name.contains('"')).unwrap_or(("", word));
+        let (name, rest) = named(word).unwrap_or(("", word));
         let name = fold(name);
         let columns: Vec<i64> = columns.iter().filter(|(_, column)| *column == name).map(|(id, _)| *id).collect();
         let (exact, value) = asked(rest);
@@ -251,6 +251,11 @@ pub(crate) fn has_special_ascii_lower(hay: &[u8], has_i: bool, has_k: bool) -> b
     false
 }
 
+/// The two sides of a `field:value` term.
+fn named(word: &str) -> Option<(&str, &str)> {
+    word.split_once(':').filter(|(name, _)| !name.is_empty() && !name.contains('"'))
+}
+
 /// Reads `=` and the quotation marks of a value.
 fn asked(value: &str) -> (bool, String) {
     let (exact, value) = value.strip_prefix('=').map_or((false, value), |v| (true, v));
@@ -365,13 +370,14 @@ mod tests {
         assert!(hit("not not tag:sea"));
         assert!(hit("not -tag:sea"));
         assert!(hit("not or tag:sea"));
+        assert!(hit("not lent-to:anna") && finds(&BookRow::default(), "not tag:"));
         assert!(hit("author:tolstoy or author:melville"));
         assert!(!hit("author:tolstoy or tag:poetry"));
     }
 
     #[test]
     fn a_title_finds_its_book_as_it_is_written() {
-        for title in ["Why I Am Not a Christian", "Not Without Laughter", "Sapiens: A Brief History", "Status: Unknown", "Gulliver’s Travels"] {
+        for title in ["Why I Am Not a Christian", "Not Without Laughter", "Love Me Not - A Novel", "Not Yet: A Memoir", "Sapiens: A Brief History", "Status: Unknown", "Gulliver’s Travels"] {
             let book = BookRow { title: title.into(), ..BookRow::default() };
             assert!(finds(&book, title), "{title}");
             assert!(finds(&book, &title.to_lowercase().replace('’', "'")), "{title}");
