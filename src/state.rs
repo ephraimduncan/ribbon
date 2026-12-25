@@ -1289,6 +1289,16 @@ fn cmp_tags(a: &[String], b: &[String]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
+/// Empty cells come first, then the numbers, then the other text. Without groups, 9 < 10 < 1a < 9 is a circle.
+fn cmp_cells(a: &str, b: &str) -> std::cmp::Ordering {
+    let place = |cell: &str| match cell.trim().parse::<f64>() {
+        Ok(number) if number.is_finite() => (1, number),
+        _ => (if cell.trim().is_empty() { 0 } else { 2 }, 0.0),
+    };
+    let (x, y) = (place(a), place(b));
+    x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then_with(|| cmp_ignore_case(a, b))
+}
+
 fn compare(a: &BookRow, b: &BookRow, by: SortBy, pace: &Pace) -> std::cmp::Ordering {
     match by {
         SortBy::Opened => a.opened.cmp(&b.opened).then(a.added.cmp(&b.added)).then(b.id.cmp(&a.id)),
@@ -1300,7 +1310,7 @@ fn compare(a: &BookRow, b: &BookRow, by: SortBy, pace: &Pace) -> std::cmp::Order
         SortBy::Rating => a.rating.cmp(&b.rating),
         SortBy::Format => a.format.cmp(&b.format),
         SortBy::Time => pace.seconds(a).cmp(&pace.seconds(b)),
-        SortBy::Column(id) => cmp_ignore_case(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
+        SortBy::Column(id) => cmp_cells(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
     }
 }
 
@@ -1474,10 +1484,12 @@ mod tests {
         let home = scratch("columns");
         let mut app = app(&home);
         app.create_library();
-        for (title, words) in [("fast", 90_000), ("none", 85_000), ("slow", 80_000), ("blank", 1), ("long", 95_000), ("mixed", 2)] {
+        let column = app.lib.as_ref().unwrap().db.add_column("Pages").unwrap();
+        for (title, words, pages) in [("fast", 90_000, "1000"), ("none", 85_000, "9"), ("slow", 80_000, "about 5"), ("blank", 1, ""), ("long", 95_000, "10"), ("mixed", 2, "1a")] {
             let id = add(&app, title, book::Meta { title: title.into(), ..book::Meta::default() }, 1);
             let db = &app.lib.as_ref().unwrap().db;
             db.set_words(id, words).unwrap();
+            db.set_cell(id, column, pages).unwrap();
             let seconds = match title { "fast" => 3600, "slow" => 7200, _ => continue };
             db.add_reading(Read { book: id, day: 1, seconds, words: if title == "fast" { 18_000 } else { 24_000 } }).unwrap();
         }
@@ -1488,6 +1500,7 @@ mod tests {
             app.shown_indices().0.iter().map(|&i| app.data.books[i].title.clone()).collect::<Vec<_>>()
         };
         assert_eq!(order(SortBy::Time), ["blank", "mixed", "fast", "none", "slow", "long"]);
+        assert_eq!(order(SortBy::Column(column)), ["blank", "none", "long", "fast", "mixed", "slow"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
