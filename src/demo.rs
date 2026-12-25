@@ -37,7 +37,7 @@ pub fn survey(folder: &Path, dump: Option<&str>) {
             count(&|b| b.align == html::Align::Center),
             count(&|b| b.align == html::Align::End),
             count(&bold),
-            count(&|b| b.text.starts_with("• ")),
+            count(&|b| b.marker > 0),
             joined(|a, b, c| a.is_lowercase() && matches!(b, '.' | '!' | '?') && c.is_uppercase()),
             joined(|a, b, c| a.is_lowercase() && b.is_lowercase() && c.is_uppercase()),
             joined(|a, b, c| a.is_alphabetic() && b.is_ascii_digit() && c.is_uppercase()),
