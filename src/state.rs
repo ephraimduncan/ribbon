@@ -613,9 +613,6 @@ impl App {
     /// Takes in what changed in the library folder outside Ribbon.
     pub fn look_again(&mut self) {
         let Some(lib) = &self.lib else { return };
-        if !self.incoming.is_empty() {
-            return;
-        }
         let found = match lib.is_there().and_then(|()| lib.follow()) {
             Ok(found) => found,
             Err(e) => return self.notice = Some(e),
@@ -1090,12 +1087,11 @@ impl App {
         };
         let Some(lib) = &self.lib else { return true };
         let added = if self.strays.contains_key(&path) { lib.take(&path, self.time()) } else { lib.add(&path, &shelf, self.time()) };
-        if added.is_ok() {
-            self.strays.remove(&path);
-        }
         if let Err(e) = added {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.notice = Some(format!("{name}: {e}"));
+        } else {
+            self.strays.remove(&path);
         }
         if self.incoming.is_empty() {
             self.refresh();
@@ -1542,9 +1538,12 @@ mod tests {
 
         let id = app.data.books[0].id;
         std::fs::create_dir(root.join("Russians")).unwrap();
+        std::fs::write(root.join("bad.epub"), "much more than half").unwrap();
+        app.look_again();
         std::fs::rename(root.join("a.fb2"), root.join("Russians/a.fb2")).unwrap();
         crate::actions::open(&mut app, id);
-        assert!(app.reader.take().is_some() && app.notice.is_none());
+        assert!(app.reader.take().is_some() && app.notice.is_none() && app.incoming.len() == 1, "a book that moved opens while others wait");
+        assert_eq!(look(&mut app), (1, true));
         assert_eq!((paths(&app), app.data.shelves.as_slice()), (vec!["Russians/a.fb2".to_string()], ["Russians".to_string()].as_slice()));
 
         let source = home.join("b.fb2");
