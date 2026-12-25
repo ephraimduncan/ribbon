@@ -225,7 +225,7 @@ fn paged(r: &Reader, p: &Palette) -> El {
     let first = r.local_page(r.place);
     let (before, _) = r.page_counts(chapter);
     let two = spread.pages == 2;
-    let name = r.toc_at(r.place).and_then(|i| r.toc_parsed.get(i)).map(|(_, name)| name.as_str()).unwrap_or_default();
+    let name = r.toc_at(r.place).and_then(|i| r.toc_parsed.get(i)).map(|(_, name)| name.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| r.label_at(r.place));
     let mut heads = row().h(HEAD).px(spread.margin).gap(spread.gap).items_end().opacity(if r.bar_shown() || r.zen.get() { 0.0 } else { 1.0 })
         .child(running_head(&r.row.title, p).w(spread.column).truncate());
     let mut numbers = row().grow(1.0).min_h(0.0).px(spread.margin).pt(28.0).gap(spread.gap).opacity(if r.zen.get() { 0.0 } else { 1.0 })
