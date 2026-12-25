@@ -149,8 +149,7 @@ impl Library {
         for (_, path) in &books {
             known.insert(path.as_str());
         }
-        let is_hidden = |path: &str| path.rsplit('/').next().is_some_and(|name| name.starts_with('.'));
-        let mut strays: Vec<&String> = on_disk.iter().filter(|p| !known.contains(p.as_str()) && !is_hidden(p)).collect();
+        let mut strays: Vec<&String> = on_disk.iter().filter(|p| !known.contains(p.as_str()) && !book::is_mac_shadow(p.rsplit('/').next().unwrap_or(p))).collect();
         strays.sort();
         let mut by_name: FastMap<&str, VecDeque<usize>> = FastMap::with_capacity_and_hasher(strays.len(), Default::default());
         for (idx, p) in strays.iter().enumerate() {
@@ -391,9 +390,11 @@ mod tests {
         fs::create_dir_all(lib.root.join("Moved")).unwrap();
         fs::rename(lib.root.join("Heart of Darkness, Joseph Conrad.fb2"), lib.root.join("Moved").join("Heart of Darkness, Joseph Conrad.fb2")).unwrap();
         fs::copy(&source, lib.root.join("new.fb2")).unwrap();
+        fs::copy(&source, lib.root.join(".hack.fb2")).unwrap();
+        fs::write(lib.root.join("._new.fb2"), FB2).unwrap();
         lib.sync(20).unwrap();
         let books = lib.db.books().unwrap();
-        assert_eq!(books.len(), 2);
+        assert_eq!(books.len(), 3);
         let moved = books.iter().find(|b| b.id == id).unwrap();
         assert_eq!(moved.path, "Moved/Heart of Darkness, Joseph Conrad.fb2");
         assert!(books.iter().any(|b| b.path == "new.fb2"));
