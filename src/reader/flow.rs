@@ -553,7 +553,7 @@ fn is_ltr_simple(s: &str) -> bool {
     }
     !s.chars().any(|c| {
         let u = c as u32;
-        (0x0590..=0x08FF).contains(&u) || (0x200E..=0x206F).contains(&u) && u != 0x2060 || (0xFB1D..=0xFEFF).contains(&u)
+        (0x0590..=0x08FF).contains(&u) || (0x200E..=0x206F).contains(&u) && u != 0x2060 || (0xFB1D..=0xFEFF).contains(&u) || (0x10800..=0x10FFF).contains(&u) || (0x1E800..=0x1EFFF).contains(&u)
     })
 }
 
@@ -2190,6 +2190,8 @@ mod tests {
             "\u{301}x",
             "\u{301})",
             "\u{200d}y",
+            "\u{1e922}\u{1e925}\u{1e929}\u{1e92e}",
+            "\u{10900}\u{10901}\u{10902}",
         ];
         let mut ts = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
         for family in ["Literata", "Newsreader", "Inter"] {
