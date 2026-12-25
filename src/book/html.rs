@@ -881,7 +881,7 @@ struct Raw {
 pub struct Usual {
     size: f32,
     inset: f32,
-    above: f32,
+    pub above: f32,
     pub indented: bool,
 }
 
@@ -1068,7 +1068,7 @@ struct List {
 
 #[inline]
 pub(super) fn is_block(name: &str) -> bool {
-    matches!(name, "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol" | "table" | "header" | "footer" | "aside" | "figure" | "figcaption" | "center" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title-info" | "epigraph")
+    matches!(name, "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol" | "table" | "header" | "footer" | "aside" | "figure" | "figcaption" | "center" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title-info" | "epigraph" | "poem" | "stanza")
 }
 
 #[inline]

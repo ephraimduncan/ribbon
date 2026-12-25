@@ -11,17 +11,25 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     }
     let (meta, cover_id) = metadata(&source);
     let secs = sections(&source);
+    let verse = html::Styles::parse("poem, stanza { margin: 1em 0; text-indent: 0 }");
     let parse_section = |section: &&str| {
-        html::blocks_with(section, &html::Styles::default(), |name| match name {
+        let mut parsed = html::read_with(section, &verse, |name| match name {
             "title" => "hgroup",
             "emphasis" => "i",
             "strong" => "b",
             "subtitle" => "h3",
-            "v" | "text-author" | "stanza" | "poem" | "annotation" => "p",
+            "v" | "text-author" | "annotation" => "p",
             "epigraph" | "cite" => "blockquote",
             "empty-line" => "hr",
             name => name,
-        })
+        });
+        let mut usual = html::usual([&parsed]);
+        // In a section of short stanzas, the space between them is not the usual space between lines.
+        if parsed.blocks.iter().any(|block| block.unindented) {
+            usual.above = 0.0;
+        }
+        parsed.settle(&usual);
+        parsed
     };
     let cover = cover_id.and_then(|id| binaries.get(&id).and_then(|&(start, len)| decode_base64(&bytes[start as usize..start as usize + len])));
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
@@ -343,6 +351,19 @@ mod tests {
     fn an_empty_picture_does_not_hide_the_next_one() {
         let xml = BOOK.replace("<binary id", "<binary id=\"none\" content-type=\"image/jpeg\"/><binary id");
         assert_eq!(read(xml.as_bytes()).unwrap().cover.as_deref(), Some(b"hello".as_slice()));
+    }
+
+    #[test]
+    fn stanzas_and_poems_stand_apart() {
+        let looks = |section: &str| {
+            let book = read(format!("<FictionBook><body><section>{section}</section></body></FictionBook>").as_bytes()).unwrap();
+            book.chapters[0].blocks.iter().map(|b| (b.spaced, b.unindented)).collect::<Vec<_>>()
+        };
+        let long = "<p>Prose that is much longer than the lines of the poem in the middle of it.</p>";
+        let poem = "<poem><stanza><v>One</v><v>Two</v></stanza><stanza><v>Three</v></stanza></poem>";
+        assert_eq!(looks(&format!("{long}{poem}{long}{long}")), [(false, false), (true, true), (false, true), (true, true), (true, false), (false, false)]);
+        assert_eq!(looks("<poem><stanza><v>One</v></stanza><stanza><v>Two</v></stanza></poem><p>End</p>"), [(true, true), (true, true), (true, false)]);
+        assert_eq!(looks("<p>One</p><p>&#160;</p><p>Two</p><p>&#160;</p><p>Three</p>"), [(false, false); 3]);
     }
 
     #[test]
