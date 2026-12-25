@@ -1098,4 +1098,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_full_last_page_is_the_end_of_the_book() {
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.db.set_setting("look", &serde_json::to_string(&Look { layout: Layout::Pages, ..Look::default() }).unwrap()).unwrap();
+        lib.db.add_book("full.epub", "epub", &crate::book::Meta::default(), (10, 0), None, 1000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        for (width, pages) in [(700.0, 1), (1440.0, 2)] {
+            let mut r = Reader::new(&lib, row.clone(), Book::default(), Place::default(), None);
+            r.window.set((width, 700.0));
+            let spread = r.spread();
+            assert_eq!(spread.pages, pages);
+            let rows = (spread.height / r.look.line()) as usize * pages * 2;
+            let blocks = vec![
+                crate::book::html::Block { text: vec!["whale"; rows].join("\n"), paragraph: true, ..Default::default() },
+                crate::book::html::Block { kind: Kind::Break, ..Default::default() },
+            ];
+            r = Reader::new(&lib, row.clone(), Book { chapters: vec![crate::book::Chapter { title: String::new(), blocks }], ..Book::default() }, Place::default(), None);
+            r.window.set((width, 700.0));
+            r.retype();
+            assert!(r.reading().0 < 1.0);
+            r.turn(true);
+            assert_eq!(r.local_page(r.place), pages);
+            assert_eq!(r.reading().0, 1.0);
+            assert_eq!(r.page_counts(0).1, pages * 2);
+            r.go(Place { chapter: 0, block: 1, offset: 0 });
+            assert_eq!(r.local_page(r.place), pages);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
