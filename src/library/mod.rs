@@ -30,33 +30,40 @@ impl Library {
 
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
         let format = book::format_of(source).ok_or("Ribbon opens EPUB, MOBI, AZW3 and FB2 files.")?;
+        let parsed = book::open(source)?;
         let books = self.db.books().map_err(|e| e.to_string())?;
         let size = fs::metadata(source).map_or(0, |m| m.len());
         let own = self.own_file(source);
+        let lost = self.lost_book(&books, &parsed, format, size, shelf);
         let known = match own.as_ref().and_then(|file| file.canonicalize().ok()) {
             Some(file) => books.iter().any(|b| self.path_of(b).canonicalize().is_ok_and(|path| path == file)),
-            None => books.iter().any(|b| b.size == size && same_bytes(source, &self.path_of(b))),
+            // A library can have two copies of a book, and the one that lost its file gets it back.
+            None => lost.is_none_or(|b| b.size != size) && books.iter().any(|b| b.size == size && same_bytes(source, &self.path_of(b))),
         };
         if known {
             return Err("This book is already in the library.".into());
         }
-        let parsed = book::open(source)?;
-        let stem = file_stem(&parsed.meta);
-        let name = own.as_ref().and_then(|file| file.file_name()).map_or_else(|| format!("{stem}.{format}"), |name| name.to_string_lossy().into_owned());
-        let lost = books
-            .iter()
-            .filter(|b| b.format == format && (backup::fold(b.file_name()) == backup::fold(&name) || b.size == size && b.title == parsed.meta.title))
-            .filter(|b| !self.path_of(b).exists())
-            .max_by_key(|b| (b.size == size, b.shelf() == shelf));
         let id = lost.map(|b| b.id);
         if let Some(file) = own {
             return self.record(&file, format, &parsed, id, now);
         }
         let shelf = lost.filter(|_| shelf.is_empty()).map_or(shelf, |b| b.shelf());
         let folder = self.folder(shelf).map_err(|e| e.to_string())?;
-        let target = self.free_path(&folder, &stem, format, id)?;
+        let target = self.free_path(&folder, &file_stem(&parsed.meta), format, id)?;
         let copied = fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"));
         copied.and_then(|_| self.record(&target, format, &parsed, id, now)).inspect_err(|_| drop(fs::remove_file(&target)))
+    }
+
+    /// The book that lost this file, or a different edition of it. A file name with no author is too general to find an edition.
+    fn lost_book<'a>(&self, books: &'a [BookRow], parsed: &book::Book, format: &str, size: u64, shelf: &str) -> Option<&'a BookRow> {
+        let name = backup::fold(&format!("{}.{format}", file_stem(&parsed.meta)));
+        let words = parsed.words() as u64;
+        books
+            .iter()
+            .filter(|b| b.format == format)
+            .filter(|b| b.size == size && (b.title == parsed.meta.title || b.words == Some(words)) || !parsed.meta.author.is_empty() && backup::fold(b.file_name()) == name)
+            .filter(|b| !self.path_of(b).exists())
+            .max_by_key(|b| (b.size == size, b.shelf() == shelf))
     }
 
     /// The path in the library of a file that is there already, where `sync` looks for books.
@@ -448,6 +455,35 @@ mod tests {
         fs::remove_file(lib.path_of(&book(ids[0]))).unwrap();
         lib.shelve(&book(ids[1]), "Moor").unwrap();
         assert_eq!(book(ids[1]).path, "Moor/Heart of Darkness, Joseph Conrad 2.fb2", "a lost book keeps its path");
+    }
+
+    #[test]
+    fn a_lost_book_gets_only_its_own_file() {
+        let (lib, source) = library("own");
+        let write = |path: PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let bare = |text: &str| format!("<FictionBook><body><section><p>{text}</p></section></body></FictionBook>");
+        for (path, text) in [("x.fb2", FB2), ("x 2.fb2", FB2), ("Sea/book.fb2", &bare("One."))] {
+            write(lib.root.join(path), text);
+        }
+        lib.sync(10).unwrap();
+        let id_at = |path: &str| lib.db.books().unwrap().iter().find(|b| b.path == path).map(|b| b.id);
+        let (copy, book) = (id_at("x.fb2").unwrap(), id_at("Sea/book.fb2").unwrap());
+        lib.db.set_meta(copy, &Meta { title: "My title".into(), ..Meta::default() }).unwrap();
+        fs::remove_file(lib.root.join("x.fb2")).unwrap();
+        fs::remove_file(lib.root.join("Sea/book.fb2")).unwrap();
+
+        assert_eq!(lib.add(&source, "", 11), Ok(copy), "the other copy and a new title do not hide the lost book");
+        assert!(lib.add(&source, "", 12).is_err());
+
+        let outside = write(source.with_file_name("book.fb2"), &bare("A different book."));
+        assert_ne!(lib.add(&outside, "Sea", 13), Ok(book));
+        let inside = write(lib.root.join("Moor/book.fb2"), &FB2.replace("Heart of Darkness", "Lord Jim"));
+        assert_ne!(lib.add(&inside, "", 14), Ok(book));
+        assert_eq!((id_at("Sea/book.fb2"), lib.files().len()), (Some(book), 4));
     }
 
     #[test]
