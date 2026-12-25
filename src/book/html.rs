@@ -35,10 +35,9 @@ impl<'a> Tag<'a> {
         let mut found = None;
         for_each_attr(self.attrs, |k, v| {
             if k.eq_ignore_ascii_case(name) {
-                found = Some(v);
-                return false;
+                found = v;
             }
-            true
+            found.is_none()
         });
         found
     }
@@ -121,7 +120,7 @@ const BARE_ENTITIES: [&str; 106] = [
 ];
 
 #[inline]
-fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> bool) {
+fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, Option<&'a str>) -> bool) {
     let bytes = attrs.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -133,7 +132,7 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> 
             break;
         }
         let key_start = i;
-        while i < len && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+        while i < len && !matches!(bytes[i], b'=' | b'/') && !bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         let key = &attrs[key_start..i];
@@ -141,6 +140,9 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> 
             i += 1;
         }
         if i >= len || bytes[i] != b'=' {
+            if !visit(key, None) {
+                return;
+            }
             continue;
         }
         i += 1;
@@ -148,7 +150,7 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> 
             i += 1;
         }
         if i >= len {
-            if !visit(key, "") {
+            if !visit(key, Some("")) {
                 return;
             }
             break;
@@ -169,7 +171,7 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> 
                 &attrs[val_start..i]
             }
         };
-        if !visit(key, val) {
+        if !visit(key, Some(val)) {
             return;
         }
     }
@@ -194,6 +196,7 @@ struct TagAttrs<'a> {
     size: Option<&'a str>,
     kind: Option<&'a str>,
     value: Option<&'a str>,
+    hidden: bool,
 }
 
 impl<'a> TagAttrs<'a> {
@@ -203,6 +206,8 @@ impl<'a> TagAttrs<'a> {
             return out;
         }
         for_each_attr(attrs, |k, v| {
+            out.hidden |= k.eq_ignore_ascii_case("hidden");
+            let Some(v) = v else { return true };
             match k.len() {
                 2 if k.eq_ignore_ascii_case("id") => {
                     if out.id.is_none() {
@@ -489,7 +494,7 @@ fn closes_itself(attrs: &str) -> bool {
     }
     let mut last = "";
     for_each_attr(attrs, |_, value| {
-        last = value;
+        last = value.unwrap_or_default();
         true
     });
     last.as_bytes().as_ptr_range().end != attrs.as_bytes().as_ptr_range().end
@@ -785,9 +790,10 @@ impl Step {
 
     fn parse(text: &str, child: bool) -> Option<Step> {
         let text = if text.eq_ignore_ascii_case(":root") { "html" } else { text };
-        if text.contains(['[', ':', '*', '@']) {
+        if text.replace(HIDDEN, "").contains(['[', ':', '*', '@']) {
             return None;
         }
+        let text = text.replace(HIDDEN, &format!(".{HIDDEN}"));
         let mut id = None;
         let mut names = text.split('.').map(|part| {
             let (name, own) = part.split_once('#').map_or((part, None), |(name, own)| (name, Some(own.to_string())));
@@ -825,6 +831,9 @@ fn surrounded(mut outer: &[Step], mut child: bool, mut open: &[Open<'_>]) -> boo
     }
     true
 }
+
+/// The selector for the `hidden` attribute, which stands with the classes of an element.
+const HIDDEN: &str = "[hidden]";
 
 struct Open<'a> {
     name: Cow<'a, str>,
@@ -1584,7 +1593,10 @@ impl<'a, 's> Builder<'a, 's> {
         }
         let attrs = TagAttrs::parse(tag.attrs);
         let id = attrs.id.and_then(decode_attr).unwrap_or_default();
-        let classes = attrs.class.and_then(decode_attr).unwrap_or_default();
+        let mut classes = attrs.class.and_then(decode_attr).unwrap_or_default();
+        if attrs.hidden {
+            classes = format!("{classes} {HIDDEN}").into();
+        }
         let align = attrs.align.and_then(|align| match align.trim().to_ascii_lowercase().as_str() {
             "center" => Some(Align::Center),
             // On a table, a side is the place of the table and not of its text.
@@ -1619,6 +1631,9 @@ impl<'a, 's> Builder<'a, 's> {
         if self.styles.mobi7 && is_block(name) && !matches!(name, "table" | "tr" | "td" | "th") {
             (own.above, own.indent) = (attrs.height.and_then(attr_length), attrs.width.and_then(attr_length));
             own.margin = own.indent.filter(|indent| *indent < 0.0).map(|indent| -indent);
+        }
+        if attrs.hidden {
+            own.display = Some(Display::None);
         }
         let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
         let sheet = self.styles.of(name, &id, &classes, &self.open, &mut self.scratch);
@@ -3125,6 +3140,19 @@ mod tests {
         }
         let p = blocks("<title>Bob&#146;s</title><p>Wait&#133;what</p><p>&nbsp</p><p>x</p>");
         assert_eq!((p.title.as_deref(), p.blocks.len(), p.blocks[0].text.as_str()), (Some("Bob’s"), 2, "Wait…what"));
+    }
+
+    #[test]
+    fn a_hidden_element_does_not_show() {
+        let read = |css: &str, page: &str| blocks_with(page, &Styles::parse(css), |name| name).blocks.into_iter().map(|b| b.text).collect::<Vec<_>>();
+        for attr in ["hidden", "hidden=''", "class='x' HIDDEN='hidden'"] {
+            let page = format!("<p>a</p><nav {attr}><h2>Pages</h2><ol><li>1</li></ol></nav><p>b<span {attr}>c</span><img src='x' {attr}/></p><hr {attr}/><ol><li {attr}>d</li><li>e</li></ol>");
+            assert_eq!(read("", &page), ["a", "b", "1. e"], "{attr}");
+        }
+        let nav = "<nav hidden><p>a</p></nav><p>b</p>";
+        assert_eq!(read("nav { display: block }", nav), ["a", "b"]);
+        assert_eq!(read("nav[hidden] { display: none } nav { display: block }", nav), ["b"]);
+        assert_eq!(read("[hidden] { display: none } nav { display: block }", "<nav class='x' hidden/><nav><p>a</p></nav><p>b</p>"), ["a", "b"]);
     }
 
     #[test]
