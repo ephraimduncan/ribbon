@@ -293,7 +293,7 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
         && i == 0
     {
         let book = &s.data.books[hero_idx];
-        return memo("hero", (s.data_rev, book.id), || col().key("hero").w_full().pb(40.0).child(continue_reading(s, book, &p)));
+        return memo("hero", (s.data_rev, book.id, s.selected.contains(&book.id)), || col().key("hero").w_full().pb(40.0).child(continue_reading(s, book, &p)));
     }
     if i + 1 == header {
         let sort = row().key("sort").h(20.0).gap(6.0).center_y()
@@ -362,7 +362,7 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(titles)
         .child(text(&r.excerpt).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().max_lines(3))
         .child(col().gap(16.0).child(bar).child(stand));
-    row().key("continue-reading").gap(40.0).child(cover(s, book, 176.0, 264.0, true).on_press(move |s: &mut App| actions::open(s, id))).child(details)
+    row().key("continue-reading").gap(40.0).child(ticked_cover(s, book, 176.0, 264.0).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
 }
 
 fn standing(book: &BookRow) -> String {
@@ -382,15 +382,19 @@ fn press_cover(s: &mut App, id: i64, tx: &mut Tx) {
     }
 }
 
+fn ticked_cover(s: &App, book: &BookRow, w: f32, h: f32) -> El {
+    let picture = cover(s, book, w, h, true);
+    if !s.selected.contains(&book.id) {
+        return picture;
+    }
+    // The ring is inside the cover: the edge of the scrolling page cuts off a ring outside it.
+    let ring = rune::Shadow { inset: true, ..theme::ring(3.0, Palette::day().ink) };
+    picture.child(el().absolute(0.0, 0.0).size(w, h).radius(theme::RADIUS_COVER).box_shadow(ring))
+}
+
 fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
-    let on = s.selected.contains(&id);
-    let mut picture = cover(s, book, 156.0, 234.0, true);
-    if on {
-        // The ring is inside the cover: the edge of the scrolling page cuts off a ring outside it.
-        let ring = rune::Shadow { inset: true, ..theme::ring(3.0, p.ink) };
-        picture = picture.child(el().absolute(0.0, 0.0).size(156.0, 234.0).radius(theme::RADIUS_COVER).box_shadow(ring));
-    }
+    let picture = ticked_cover(s, book, 156.0, 234.0);
     let caption = col().gap(2.0)
         .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate())
         .child(row().gap(8.0).justify_between()
