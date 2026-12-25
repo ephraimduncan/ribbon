@@ -159,6 +159,19 @@ struct Package {
     fonts: Vec<String>,
 }
 
+struct Item {
+    id: String,
+    path: String,
+    kind: String,
+    properties: String,
+}
+
+impl Item {
+    fn is(&self, property: &str) -> bool {
+        self.properties.split_whitespace().any(|known| known == property)
+    }
+}
+
 struct Creator {
     id: String,
     roles: String,
@@ -176,7 +189,7 @@ impl Creator {
 impl Package {
     fn parse(opf: &str, opf_path: &str) -> Package {
         let mut p = Package::default();
-        let mut manifest: FastMap<String, (String, String, String)> = FastMap::default();
+        let mut manifest: Vec<Item> = Vec::new();
         let mut spine_ids = Vec::new();
         let mut ncx_id = None;
         let mut cover_id = None;
@@ -231,14 +244,12 @@ impl Package {
                 continue;
             }
             match name {
-                "item" => {
-                    let href = tag.attr("href").unwrap_or_default();
-                    manifest.insert(tag.attr("id").unwrap_or_default(), (
-                        join(opf_path, &href),
-                        tag.attr("media-type").unwrap_or_default(),
-                        tag.attr("properties").unwrap_or_default(),
-                    ));
-                }
+                "item" => manifest.push(Item {
+                    id: tag.attr("id").unwrap_or_default(),
+                    path: join(opf_path, &tag.attr("href").unwrap_or_default()),
+                    kind: tag.attr("media-type").unwrap_or_default(),
+                    properties: tag.attr("properties").unwrap_or_default(),
+                }),
                 "itemref" => spine_ids.extend(tag.attr("idref")),
                 "spine" => ncx_id = tag.attr("toc"),
                 "meta" => {
@@ -290,25 +301,26 @@ impl Package {
         if p.meta.author.is_empty() {
             p.meta.author = names(|c| c.main && !c.has("trl"));
         }
-        p.spine = spine_ids.iter().filter_map(|id| manifest.get(id)).filter(|item| is_page(&item.1)).map(|item| item.0.clone()).collect();
-        let nav = manifest.values().find(|item| item.2.split_whitespace().any(|p| p == "nav"));
-        let ncx = ncx_id.and_then(|id| manifest.get(&id)).or_else(|| manifest.values().find(|item| item.1 == "application/x-dtbncx+xml"));
-        p.toc_path = nav.or(ncx).map(|item| item.0.clone());
-        let pictures = || manifest.iter().filter(|(_, item)| item.1.starts_with("image/"));
-        let by_property = pictures().find(|(_, item)| item.2.split_whitespace().any(|p| p == "cover-image"));
-        let by_meta = cover_id.and_then(|id| pictures().find(|(item, _)| **item == id));
+        let by_id: FastMap<&str, &Item> = manifest.iter().map(|item| (item.id.as_str(), item)).collect();
+        p.spine = spine_ids.iter().filter_map(|id| by_id.get(id.as_str())).filter(|item| is_page(&item.kind)).map(|item| item.path.clone()).collect();
+        let nav = manifest.iter().find(|item| item.is("nav"));
+        let ncx = ncx_id.and_then(|id| by_id.get(id.as_str()).copied()).or_else(|| manifest.iter().find(|item| item.kind == "application/x-dtbncx+xml"));
+        p.toc_path = nav.or(ncx).map(|item| item.path.clone());
+        let pictures = || manifest.iter().filter(|item| item.kind.starts_with("image/"));
+        let by_property = pictures().find(|item| item.is("cover-image"));
+        let by_meta = cover_id.and_then(|id| pictures().find(|item| item.id == id));
         let named = |name: &str| name.rsplit('/').next().is_some_and(|file| file.to_lowercase().contains("cover"));
-        let by_name = || pictures().filter(|(id, item)| named(id) || named(&item.0)).min_by_key(|(_, item)| (item.0.len(), &item.0));
+        let by_name = || pictures().filter(|item| named(&item.id) || named(&item.path)).min_by_key(|item| (item.path.len(), &item.path));
         p.fonts = manifest
-            .values()
-            .map(|item| &item.0)
+            .iter()
+            .map(|item| &item.path)
             .filter(|path| {
                 let b = path.as_bytes();
                 b.len() >= 4 && (b[b.len() - 4..].eq_ignore_ascii_case(b".ttf") || b[b.len() - 4..].eq_ignore_ascii_case(b".otf"))
             })
             .cloned()
             .collect();
-        p.cover = by_property.or(by_meta).or_else(by_name).map(|(_, item)| item.0.clone());
+        p.cover = by_property.or(by_meta).or_else(by_name).map(|item| item.path.clone());
         p
     }
 }
@@ -585,6 +597,14 @@ mod tests {
             let opf = format!("<package><manifest><item id='a' href='a.htm' media-type='{kind}'/></manifest><spine><itemref idref='a'/></spine></package>");
             let book = read(&epub(&[("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &opf), ("OEBPS/a.htm", "<p>Call me Ishmael.</p>")])).unwrap();
             assert_eq!(book.chapters.len(), chapters, "{kind}");
+        }
+    }
+
+    #[test]
+    fn fonts_keep_the_order_of_the_package_file() {
+        for ids in [["base", "css"], ["css", "base"], ["f1", "f2"], ["body", "title"], ["", ""]] {
+            let opf = format!("<package><manifest><item id='{}' href='a.ttf'/><item id='{}' href='b.OTF'/></manifest></package>", ids[0], ids[1]);
+            assert_eq!(Package::parse(&opf, "content.opf").fonts, ["a.ttf", "b.OTF"], "{ids:?}");
         }
     }
 
