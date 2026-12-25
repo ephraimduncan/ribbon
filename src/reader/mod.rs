@@ -14,6 +14,7 @@ use flow::{Column, Flow, Type};
 use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -187,7 +188,7 @@ pub struct Reader {
     pub ended: bool,
     pub zoomed: Option<String>,
     pub zen: bool,
-    pub undo: Vec<i64>,
+    pub undo: Vec<Vec<i64>>,
     pub find: TextEdit,
     pub found: Vec<Found>,
     pub sought: Option<Sought>,
@@ -843,37 +844,58 @@ impl Reader {
         let ends: Vec<(Place, Place)> = ends.collect();
         let (start, end) = (ends.first()?.0, ends.last()?.1);
         let text = self.text_between(start, end);
-        (start.chapter == end.chapter && !text.trim().is_empty()).then_some(Picked { start, end, text })
+        (!text.trim().is_empty()).then_some(Picked { start, end, text })
     }
 
     pub fn text_between(&self, start: Place, end: Place) -> String {
-        let Some(chapter) = self.book.chapters.get(start.chapter) else { return String::new() };
-        let blocks = &chapter.blocks;
-        if blocks.is_empty() {
-            return String::new();
-        }
         let mut out = Vec::new();
-        for block in start.block..=end.block.min(blocks.len().saturating_sub(1)) {
-            let text = &blocks[block].text;
-            let from = if block == start.block { start.offset.min(text.len()) } else { 0 };
-            let to = if block == end.block { end.offset.min(text.len()) } else { text.len() };
-            if from < to && text.is_char_boundary(from) && text.is_char_boundary(to) {
-                out.push(text[from..to].replace('\n', " "));
+        for (chapter, c) in self.book.chapters.iter().enumerate().take(end.chapter + 1).skip(start.chapter) {
+            for (block, b) in c.blocks.iter().enumerate().filter(|(_, b)| b.kind != Kind::Image) {
+                let text = &b.text;
+                let from = match (chapter, block).cmp(&(start.chapter, start.block)) {
+                    Less => continue,
+                    Equal => start.offset.min(text.len()),
+                    Greater => 0,
+                };
+                let to = match (chapter, block).cmp(&(end.chapter, end.block)) {
+                    Less => text.len(),
+                    Equal => end.offset.min(text.len()),
+                    Greater => break,
+                };
+                if from < to && text.is_char_boundary(from) && text.is_char_boundary(to) {
+                    out.push(text[from..to].replace('\n', " "));
+                }
             }
         }
         out.join("\n")
     }
 
+    /// Marks the selected words, and gives the last mark. A mark is in one chapter, so words of two chapters get two.
     pub fn highlight(&mut self, lib: &Library, now: i64) -> rusqlite::Result<Option<i64>> {
-        let Some(picked) = &self.picked else { return Ok(None) };
+        let Some(Picked { start, end, .. }) = self.picked else { return Ok(None) };
         let (tint, stroke) = self.pen;
-        let mark = Highlight { id: 0, book: self.row.id, start: picked.start, end: picked.end, text: picked.text.clone(), note: String::new(), created: now, label: self.label_at(picked.start), page: self.page_number(picked.start) as u32, tint, stroke };
-        let id = lib.db.add_highlight(&mark)?;
+        let mut marks: Vec<Highlight> = Vec::new();
+        for chapter in start.chapter..=end.chapter {
+            let start = start.max(Place { chapter, block: 0, offset: 0 });
+            let end = end.min(self.clamp_place(Place { chapter, block: usize::MAX, offset: usize::MAX }));
+            let text = self.text_between(start, end);
+            if !text.trim().is_empty() {
+                marks.push(Highlight { id: 0, book: self.row.id, start, end, text, note: String::new(), created: now, label: self.label_at(start), page: self.page_number(start) as u32, tint, stroke });
+            }
+        }
+        lib.db.transaction(|db| {
+            for mark in &mut marks {
+                mark.id = db.add_highlight(mark)?;
+            }
+            Ok(())
+        })?;
         self.picked = None;
-        self.highlights.push(Highlight { id, ..mark });
+        let ids: Vec<i64> = marks.iter().map(|mark| mark.id).collect();
+        let last = ids.last().copied();
+        self.highlights.extend(marks);
         self.highlights.sort_by_key(|h| (h.start, h.end));
-        self.undo.push(id);
-        Ok(Some(id))
+        self.undo.push(ids);
+        Ok(last)
     }
 
     pub fn set_pen(&mut self, lib: &Library, pen: Pen) {
@@ -893,12 +915,15 @@ impl Reader {
         lib.db.transaction(|db| ids.iter().try_for_each(|id| db.delete_highlight(*id)))?;
         self.marked = None;
         self.highlights.retain(|h| !ids.contains(&h.id));
-        self.undo.retain(|id| !ids.contains(id));
+        self.undo.retain_mut(|made| {
+            made.retain(|id| !ids.contains(id));
+            !made.is_empty()
+        });
         Ok(())
     }
 
     pub fn undo(&mut self, lib: &Library) -> rusqlite::Result<()> {
-        self.undo.last().copied().map_or(Ok(()), |id| self.remove_highlights(lib, &[id]))
+        self.undo.last().cloned().map_or(Ok(()), |ids| self.remove_highlights(lib, &ids))
     }
 
     pub fn save_note(&mut self, lib: &Library) -> rusqlite::Result<()> {

@@ -348,6 +348,20 @@ mod tests {
     }
 
     #[test]
+    fn words_of_two_chapters_get_the_menu_and_a_mark_in_each() {
+        let (dir, mut rt) = reading("chapters", Layout::Scroll);
+        open(&mut rt).go(Place { block: 198, ..Place::default() });
+        settle(&mut rt);
+        select(&mut rt, "b0-199", "b1-0");
+        tap(&mut rt, "tint-Green");
+        let marks: Vec<_> = open(&mut rt).highlights.iter().map(|h| (h.start.chapter, h.start.block, h.end.chapter, h.end.block)).collect();
+        assert_eq!(marks, [(0, 199, 0, 199), (1, 0, 1, 0)]);
+        press(&mut rt, Key::Command('z'), false);
+        assert!(open(&mut rt).highlights.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn return_in_the_search_panel_keeps_the_places_of_the_library_search() {
         use crate::library::text::{Listed, TextIndex};
         use crate::text_search::{TextSearch, open_place, poll, set_words};

@@ -366,7 +366,7 @@ fn pen_menu(r: &Reader, mark: Option<&Highlight>) -> El {
         .child(bar_rule());
     let Some(mark) = mark else {
         let passage = r.picked.as_ref().filter(|_| r.bible.on).and_then(|picked| bible::reference::find(&picked.text));
-        let under: Vec<i64> = r.picked.iter().flat_map(|picked| r.highlights.iter().filter(move |h| h.start.chapter == picked.start.chapter && h.start < picked.end && picked.start < h.end)).map(|h| h.id).collect();
+        let under: Vec<i64> = r.picked.iter().flat_map(|picked| r.highlights.iter().filter(move |h| h.start < picked.end && picked.start < h.end)).map(|h| h.id).collect();
         return bar.keeps_text_selection()
             .child(ui::bar_item("menu-note", "Add note").on_press_tx(|s: &mut App, tx: &mut Tx| {
                 keep(s, |r, lib, now| {
