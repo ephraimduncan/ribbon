@@ -140,6 +140,13 @@ pub struct Found {
     pub marks: Vec<Range<usize>>,
 }
 
+/// The place that a jump left, and the place where it landed.
+#[derive(Clone, Copy)]
+pub struct Back {
+    pub from: Place,
+    to: Place,
+}
+
 /// The words that a search of the library found in the block where the book opened.
 pub struct Sought {
     pub place: Place,
@@ -193,6 +200,7 @@ pub struct Reader {
     pub window: Cell<(f32, f32)>,
     pub scroll: Rc<Cell<f32>>,
     pub jump: Option<Place>,
+    pub back: Option<Back>,
     pub starts: Vec<usize>,
     total_rows: usize,
     chapter_byte_prefix: Vec<usize>,
@@ -365,6 +373,7 @@ impl Reader {
             window: Cell::new(init_window),
             scroll: Rc::new(Cell::new(0.0)),
             jump: Some(place),
+            back: None,
             starts,
             total_rows,
             chapter_byte_prefix,
@@ -624,6 +633,13 @@ impl Reader {
         self.jump = Some(self.place);
         self.picked = None;
         self.marked = None;
+    }
+
+    /// Goes to a place that the reader chose from a list or a link. Jumps with no reading between them keep the first place left.
+    pub fn leap(&mut self, place: Place) {
+        let from = self.back.filter(|back| back.to == self.place).map_or(self.place, |back| back.from);
+        self.go(place);
+        self.back = (self.page_number(from) != self.page_number(self.place)).then_some(Back { from, to: self.place });
     }
 
     pub fn depth_of(&self, place: Place) -> f32 {
@@ -1074,6 +1090,16 @@ mod tests {
         r.find = TextEdit::new("WHALE");
         r.search();
         assert_eq!(r.found.len(), 300);
+
+        let (left, note, contents, read_on) = (r.place, Place { chapter: 3, block: 90, offset: 0 }, Place { chapter: 1, block: 0, offset: 0 }, Place { chapter: 1, block: 60, offset: 0 });
+        r.leap(note);
+        r.leap(contents);
+        assert_eq!(r.back.unwrap().from, left, "two jumps in a row keep the first place");
+        r.place = read_on;
+        r.leap(note);
+        assert_eq!(r.back.unwrap().from, read_on, "a jump after reading keeps the place of the reading");
+        r.leap(read_on);
+        assert!(r.back.is_none(), "a jump to the place that the reader left needs no way back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

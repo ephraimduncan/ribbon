@@ -122,6 +122,7 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
     let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press_tx(close);
+    let return_to = r.back.map(|back| ui::word("go-back", &format!("Back to page {}", r.page_number(back.from)), false, p).on_press_tx(go_back));
     let toggle = |panel: Panel| move |s: &mut App| {
         if let Some(r) = &mut s.reader {
             r.panel = if r.panel == Some(panel) { None } else { Some(panel) };
@@ -156,7 +157,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         .child(text(&r.row.title).font(face(13.0, 500.0, 16.0)).color(p.ink))
         .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label));
     row().key("toolbar").absolute(0.0, 0.0).w_full().h(BAR_HEIGHT).pl(20.0).pr(12.0).center_y().fill(p.wall).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).window_drag()
-        .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back))
+        .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back).children(return_to))
         .child(title)
         .child(tools)
 }
@@ -698,14 +699,29 @@ pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) 
 
 fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
     move |s: &mut App, tx: &mut Tx| {
-        if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
-            tx.instant();
+        go(s, tx, |r| r.leap(place));
+        if let Some(r) = s.reader.as_mut().filter(|r| r.back.is_some() && !r.zen) {
+            r.show_bar();
+            r.leave_bar(tx.clock(), tx);
         }
-        act(s, |r, lib, now| {
-            r.go(place);
-            r.save(lib, now);
-        });
     }
+}
+
+pub fn go_back(s: &mut App, tx: &mut Tx) {
+    if let Some(back) = s.reader.as_mut().and_then(|r| r.back.take()) {
+        go(s, tx, |r| r.go(back.from));
+        tx.request_poll();
+    }
+}
+
+fn go(s: &mut App, tx: &mut Tx, to: impl FnOnce(&mut Reader)) {
+    if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
+        tx.instant();
+    }
+    act(s, |r, lib, now| {
+        to(r);
+        r.save(lib, now);
+    });
 }
 
 struct Entry<'a> {
