@@ -336,12 +336,34 @@ impl App {
     pub fn launch() -> App {
         let home = rune::dirs::home().unwrap_or_else(|| PathBuf::from("."));
         let mut app = App::blank(home);
-        let saved = config_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        let root = saved.and_then(|v| v["library"].as_str().map(PathBuf::from));
-        if let Some(root) = root.filter(|r| r.join(crate::library::DB_NAME).exists()) {
-            app.open_library(&root);
+        if let Some(config) = config_file() {
+            app.open_saved(&config);
         }
         app
+    }
+
+    fn open_saved(&mut self, config: &Path) {
+        let saved = match std::fs::read(config) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            saved => saved.ok(),
+        };
+        let root = saved.and_then(|s| serde_json::from_slice::<serde_json::Value>(&s).ok()).and_then(|v| v["library"].as_str().map(PathBuf::from));
+        let Some(root) = root else {
+            self.notice = Some(format!("Ribbon could not read {}, so it does not know where your library is. Choose the folder of your library.", self.tilde(config)));
+            return;
+        };
+        if root.join(crate::library::DB_NAME).exists() {
+            self.open_library(&root);
+        } else {
+            self.notice = Some(format!("Ribbon cannot find the library at {}. Connect its disk and start Ribbon again, or choose the folder where the library is now.", self.tilde(&root)));
+        }
+        self.location = root;
+    }
+
+    /// A folder that has a library already is the location. In each other folder, the library gets a folder of its own.
+    pub fn choose_location(&mut self, folder: PathBuf) {
+        let library = folder.join(crate::library::DB_NAME).exists() || folder.join(backup::RECORDS).exists();
+        self.location = if library { folder } else { folder.join("Ribbon") };
     }
 
     pub fn open_library(&mut self, root: &Path) {
@@ -1161,5 +1183,67 @@ mod tests {
                 assert_eq!(cmp_ignore_case(a, b), a.to_lowercase().cmp(&b.to_lowercase()), "{a:?} vs {b:?}");
             }
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ribbon-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn app(home: &Path) -> App {
+        App { demo: true, ..App::blank(home.to_path_buf()) }
+    }
+
+    #[test]
+    fn a_library_that_is_gone_or_a_config_that_does_not_parse_gives_a_notice() {
+        let home = scratch("launch");
+        let (config, root) = (home.join("config.json"), home.join("Disk/Ribbon"));
+        let launch = || {
+            let mut app = app(&home);
+            app.open_saved(&config);
+            app
+        };
+        let first = launch();
+        assert_eq!((first.notice, first.location), (None, home.join("Books/Ribbon")));
+
+        std::fs::write(&config, serde_json::json!({ "library": root }).to_string()).unwrap();
+        let mut gone = launch();
+        assert!(gone.notice.as_ref().is_some_and(|n| n.contains("~/Disk/Ribbon")) && !root.exists());
+        assert_eq!(gone.location, root);
+        gone.create_library();
+        assert_eq!((gone.notice, gone.screen == Screen::Library), (None, true));
+        assert!(launch().lib.is_some());
+
+        std::fs::write(&config, "{\"libr").unwrap();
+        let mut cut = launch();
+        assert!(cut.notice.is_some() && cut.lib.is_none());
+        cut.choose_location(root.clone());
+        assert_eq!(cut.location, root);
+        cut.choose_location(home.clone());
+        assert_eq!(cut.location, home.join("Ribbon"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn nothing_opens_a_library_while_a_restore_runs() {
+        let home = scratch("restoring");
+        let mut app = app(&home);
+        let (send, done) = std::sync::mpsc::channel();
+        app.restoring = Some(done);
+        app.notice = Some("Fetching".into());
+        app.create_library();
+        app.restore("ada/ribbon-library".into(), false);
+        assert!(app.lib.is_none() && !app.location.exists() && !app.finish_restore());
+        assert_eq!(app.notice.as_deref(), Some("Fetching"));
+        send.send(Ok(app.location.clone())).unwrap();
+        assert!(app.finish_restore() && app.lib.is_some() && app.notice.is_none());
+
+        let (send, done) = std::sync::mpsc::channel();
+        app.restoring = Some(done);
+        drop(send);
+        assert!(app.finish_restore() && !app.is_restoring() && app.notice.is_some());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

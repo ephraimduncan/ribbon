@@ -15,8 +15,10 @@ pub fn view(s: &App) -> El {
     let choose = ui::button("choose", "Choose…", s).on_press_tx(|_: &mut App, tx: &mut Tx| {
         let options = FileDialogOptions { title: "Choose where the library goes".into(), ..Default::default() };
         tx.open_folder(options, |s: &mut App, picked, _| {
-            if let Ok(Some(folder)) = picked {
-                s.location = folder.join("Ribbon");
+            match picked {
+                Ok(Some(folder)) => s.choose_location(folder),
+                Ok(None) => {}
+                Err(e) => s.notice = Some(format!("Could not show the folders: {e}")),
             }
         });
     });
