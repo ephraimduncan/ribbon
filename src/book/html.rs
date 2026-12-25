@@ -1387,8 +1387,8 @@ impl<'a, 's> Builder<'a, 's> {
         if tag.close {
             return self.close(name);
         }
-        if name == "p" && self.open.last().is_some_and(|top| top.name == "p") {
-            self.close("p");
+        if let Some(ended) = self.ended_by(name) {
+            self.close(&ended);
         }
         let attrs = TagAttrs::parse(tag.attrs);
         let id = attrs.id.and_then(decode_attr).unwrap_or_default();
@@ -1529,6 +1529,21 @@ impl<'a, 's> Builder<'a, 's> {
                 self.open_mark();
             }
         }
+    }
+
+    /// The open element that a new tag ends, as in a list with no `</li>`.
+    fn ended_by(&self, name: &str) -> Option<Cow<'a, str>> {
+        let (ends, within): (&[&str], &[&str]) = match name {
+            "p" => return self.open.last().filter(|top| top.name == "p").map(|top| top.name.clone()),
+            "li" => (&["li"], &["ul", "ol"]),
+            "dt" | "dd" => (&["dt", "dd"], &["dl"]),
+            "td" | "th" => (&["td", "th"], &["tr", "table"]),
+            "tr" => (&["tr"], &["table"]),
+            "thead" | "tbody" | "tfoot" => (&["thead", "tbody", "tfoot", "tr"], &["table"]),
+            _ => return None,
+        };
+        let from = self.open.iter().rposition(|open| within.contains(&open.name.as_ref())).map_or(0, |at| at + 1);
+        self.open[from..].iter().find(|open| ends.contains(&open.name.as_ref())).map(|open| open.name.clone())
     }
 
     fn close(&mut self, name: &str) {
@@ -2531,6 +2546,22 @@ mod tests {
         assert_eq!(read("li { display: inline }", "<ul><li>a</li> <li>b</li></ul><p>c</p>"), [para("a b"), para("c")]);
     }
 
+    #[test]
+    fn an_element_with_no_close_tag_ends_where_the_next_one_starts() {
+        let styles = Styles::parse("li, td, dd { margin-left: .5em; font-size: .9em } tbody td { font-style: italic }");
+        let body = "<p>A paragraph of ordinary text, which is long enough to be the usual text of the book.</p>";
+        for (open, closed) in [
+            ("<ul><li>a<li>b<li>c</ul>", "<ul><li>a</li><li>b</li><li>c</li></ul>"),
+            ("<ol><li>a<ol><li>b<li>c</ol><li>d</ol>", "<ol><li>a<ol><li>b</li><li>c</li></ol></li><li>d</li></ol>"),
+            ("<dl><dt>a<dd>b<dd>c<dt>d<dd>e</dl>", "<dl><dt>a</dt><dd>b</dd><dd>c</dd><dt>d</dt><dd>e</dd></dl>"),
+            ("<table><tbody><tr><td>a<td>b<tr><td>c<table><tr><td>d</table><td>e<tfoot><tr><td>f</table>", "<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>c<table><tr><td>d</td></tr></table></td><td>e</td></tr></tbody><tfoot><tr><td>f</td></tr></tfoot></table>"),
+        ] {
+            let read = |list: &str| blocks_with(&format!("{body}{list}{body}"), &styles, |name| name).blocks;
+            assert_eq!(read(open), read(closed), "{open}");
+        }
+        let texts: Vec<_> = blocks("<ol><li/><li>x</li><li/></ol><p>y</p>").blocks.into_iter().map(|b| b.text).collect();
+        assert_eq!(texts, ["2. x", "y"]);
+    }
 
     #[test]
     fn broken_markup_still_gives_text() {
