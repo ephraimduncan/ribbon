@@ -83,8 +83,10 @@ pub fn pane(r: &Reader, p: &Palette) -> El {
     let place = ui::word("bible-place", &bible.place.chapter_label(), bible.index.is_some(), p).gap(4.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
         let Some(r) = &mut s.reader else { return };
         r.bible.browsed = r.bible.place.book;
-        r.bible.index = if r.bible.index.is_some() { None } else { Some(Tab::Book) };
-        tx.scroll_key_to(format!("bible-book-{}", r.bible.browsed), 120.0);
+        match r.bible.index {
+            Some(_) => r.bible.index = None,
+            None => list(r, Tab::Book, tx),
+        }
     });
     let version = ui::word("bible-version", VERSIONS[bible.version].short, false, p).gap(4.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
         let Some(r) = &s.reader else { return };
@@ -249,15 +251,29 @@ fn mark(s: &mut App, pen: Option<Pen>, tx: &mut Tx) {
     tx.clear_text_selection();
 }
 
+/// Opens a list of the index with its present book, chapter or verse in view.
+fn list(r: &mut Reader, tab: Tab, tx: &mut Tx) {
+    let bible = &mut r.bible;
+    bible.index = Some(tab);
+    match tab {
+        Tab::Book => tx.scroll_key_to(format!("bible-book-{}", bible.browsed), 120.0),
+        Tab::Chapter if bible.browsed == bible.place.book => tx.scroll_key_to(format!("bible-cell-{}", bible.place.chapter), 300.0),
+        Tab::Chapter => {}
+        Tab::Verse => {
+            if let Some(verse) = bible.place.verses.first() {
+                tx.scroll_key_to(format!("bible-cell-{verse}"), 300.0);
+            }
+        }
+    }
+}
+
 fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     let bible = &r.bible;
     let choice = |key: &'static str, name: &'static str, to: Tab| {
         tab(key, name, open == to, p).on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            let Some(r) = &mut s.reader else { return };
-            if to == Tab::Book && open != to {
-                tx.scroll_key_to(format!("bible-book-{}", r.bible.browsed), 120.0);
+            if let Some(r) = s.reader.as_mut().filter(|_| open != to) {
+                list(r, to, tx);
             }
-            r.bible.index = Some(to);
         })
     };
     let tabs = row().key("bible-tabs").role("tablist").padding(2.0).radius(RADIUS_CONTROL).fill(p.track)
@@ -325,8 +341,7 @@ fn books(r: &Reader, p: &Palette) -> El {
                 let Some(r) = &mut s.reader else { return };
                 r.bible.browsed = i;
                 if BOOKS[i].chapters > 1 {
-                    r.bible.index = Some(Tab::Chapter);
-                    return;
+                    return list(r, Tab::Chapter, tx);
                 }
                 r.bible.index = Some(Tab::Verse);
                 show(s, Passage::chapter(i, 1), tx);
