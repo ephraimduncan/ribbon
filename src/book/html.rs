@@ -1587,7 +1587,7 @@ impl<'a, 's> Builder<'a, 's> {
         if tag.close {
             return self.close(name);
         }
-        if let Some(ended) = self.ended_by(name) {
+        if let Some(ended) = self.ended_by(name, rest) {
             self.close(&ended);
         }
         if self.styles.mobi7 && (name == "hr" || (is_block(name) && !matches!(name, "html" | "body" | "caption" | "tr" | "td" | "th"))) {
@@ -1824,8 +1824,15 @@ impl<'a, 's> Builder<'a, 's> {
         self.close("p");
     }
 
-    /// The open element that a new tag ends, as in a list with no `</li>`.
-    fn ended_by(&self, name: &str) -> Option<Cow<'a, str>> {
+    /// The open element that a new tag ends, as in a list with no `</li>` or a page with no `</head>`.
+    fn ended_by(&self, name: &str, mut rest: Tokens<'a>) -> Option<Cow<'a, str>> {
+        if self.skip > 0
+            && is_block(name)
+            && let Some(head) = self.open.iter().find(|open| open.name == "head")
+            && (name == "body" || !rest.any(|token| matches!(token, Token::Tag(tag) if tag.close && tag.name == "head")))
+        {
+            return Some(head.name.clone());
+        }
         let (ends, within): (&[&str], &[&str]) = match name {
             "p" => return self.open.last().filter(|top| top.name == "p").map(|top| top.name.clone()),
             "li" => (&["li"], &["ul", "ol"]),
@@ -3221,6 +3228,10 @@ mod tests {
         assert_eq!(title_empty.title, None);
 
         assert_eq!(blocks(r#"<html><head><script src="a.js"/></head><body><p>Hello</p></body></html>"#).blocks[0].text, "Hello");
+        for page in ["<head><title>T</title><body><p>Text</p></body>", "<html><head><title>T<body>Text", "<head><title>T</title><p>Text</p>", "<head><title>T</title><noscript><p>No</p></noscript></head><p>Text</p>"] {
+            let p = blocks(page);
+            assert_eq!((p.title.as_deref(), p.blocks.len(), p.blocks[0].text.as_str()), (Some("T"), 1, "Text"), "{page}");
+        }
         assert!(embedded(r#"<style type="text/css"/><p>Hello</p>"#).trim().is_empty());
 
         let shrink = r#"<span style="font-size:0.5em">"#.repeat(160);
