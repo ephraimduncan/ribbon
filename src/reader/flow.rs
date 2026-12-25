@@ -2005,8 +2005,7 @@ fn stack_blocks(mut blocks: Vec<Laid>, ty: Type) -> Column {
     for i in 0..blocks.len() {
         if let Some(page) = ty.page {
             let used = height % page;
-            let whole = matches!(blocks[i].shape, Shape::Picture { .. } | Shape::Missing { .. } | Shape::Opening { .. });
-            if whole && used > 0.5 && used + blocks[i].height > page + 0.5 {
+            if used > 0.5 && used + together(&blocks[i..], ty.line, page) > page + 0.5 {
                 let start = height - used;
                 height = start + page;
                 if last < start - 0.5 {
@@ -2030,6 +2029,30 @@ fn stack_blocks(mut blocks: Vec<Laid>, ty: Type) -> Column {
         height += laid.height;
     }
     Column { blocks, tops, last }
+}
+
+/// The height at the start of `blocks` that a page holds whole: a picture with its caption, or a heading with the first line after it.
+fn together(blocks: &[Laid], line: f32, page: f32) -> f32 {
+    let mut height = 0.0;
+    let mut shown = blocks.iter().filter(|laid| laid.height > 0.0).peekable();
+    while let Some(laid) = shown.next() {
+        let own = match laid.shape {
+            Shape::Heading | Shape::Opening { .. } => laid.height,
+            Shape::Picture { .. } | Shape::Missing { .. } => {
+                let caption = shown.peek().filter(|next| next.small && next.align == Align::Center).map_or(0.0, |next| next.height - line);
+                if height + laid.height + caption > page + 0.5 { laid.height } else { laid.height + caption }
+            }
+            Shape::Text { .. } | Shape::Gap => line,
+        };
+        if height > 0.0 && height + own > page + 0.5 {
+            break;
+        }
+        height += own;
+        if laid.shape != Shape::Heading {
+            break;
+        }
+    }
+    height
 }
 
 pub fn labels_next(book: &Book, chapter: usize) -> bool {
@@ -2400,6 +2423,26 @@ mod tests {
             assert!(column.tops[2] >= last + 23.0 + 29.0);
             let shown: f32 = (0..column.pages(638.0)).filter_map(|page| small.part(page as f32 * 638.0 - column.tops[1], (page + 1) as f32 * 638.0 - column.tops[1], 29.0)).map(|(_, height, _)| height).sum();
             assert_eq!(shown, 60.0 * 23.0);
+        }
+    }
+
+    #[test]
+    fn a_heading_stays_with_the_text_after_it() {
+        let text = |rows: usize| Block { text: vec!["whale"; rows].join("\n"), ..Block::default() };
+        let heading = || Block { kind: Kind::Heading(3), text: "Whales".into(), ..Block::default() };
+        let picture = || Block { kind: Kind::Image, image: Some("map.png".into()), ..Block::default() };
+        let caption = || Block { small: true, align: Align::Center, ..text(1) };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: Some(290.0), tallest: 290.0 };
+        for (blocks, tops) in [
+            (vec![text(7), heading(), text(3)], [0.0, 203.0, 261.0]),
+            (vec![text(8), heading(), text(3)], [0.0, 290.0, 348.0]),
+            (vec![text(6), heading(), heading(), text(3)], [0.0, 290.0, 348.0]),
+            (vec![text(3), heading(), picture()], [0.0, 290.0, 348.0]),
+            (vec![text(5), picture(), caption()], [0.0, 290.0, 435.0]),
+            (vec![text(4), picture(), caption()], [0.0, 116.0, 261.0]),
+        ] {
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], indented: true, ..Book::default() };
+            assert_eq!(Flow::new(ty, &book).column(&book, 0, &mut |_| Some((300.0, 100.0))).tops[..3], tops);
         }
     }
 
