@@ -1167,7 +1167,7 @@ impl<'a, 's> Builder<'a, 's> {
         }
         if name == "hgroup" && !tag.empty {
             self.flush();
-            (self.kind, self.start) = (Some(Kind::Heading(2)), tag.at);
+            (self.kind, self.start) = (Some(Kind::Heading(self.title_level())), tag.at);
         } else if self.grouped && is_block(name) {
             self.push_raw('\n');
         } else if is_block(name) {
@@ -1241,6 +1241,16 @@ impl<'a, 's> Builder<'a, 's> {
             if mark_changed {
                 self.open_mark();
             }
+        }
+    }
+
+    /// A FictionBook has one tag for the title of a section, a poem and a stanza.
+    /// The title of a poem names a part of the book only if the section starts with a poem and has no title.
+    fn title_level(&self) -> u8 {
+        match self.open.as_slice() {
+            [.., around, poem] if poem.name == "poem" && matches!(around.name.as_ref(), "section" | "body") && self.out.blocks.get(around.blocks).is_none_or(|first| first.unindented) => 2,
+            [.., verse] if matches!(verse.name.as_ref(), "poem" | "stanza") => 3,
+            _ => 2,
         }
     }
 

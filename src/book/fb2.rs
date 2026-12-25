@@ -367,6 +367,20 @@ mod tests {
     }
 
     #[test]
+    fn the_title_of_a_poem_is_in_the_contents_only_if_it_names_the_section() {
+        let titles = |body: &str| {
+            let book = read(format!("<FictionBook><body>{body}</body></FictionBook>").as_bytes()).unwrap();
+            book.headings().into_iter().map(|entry| entry.title).collect::<Vec<_>>()
+        };
+        let poem = |name: &str| format!("<poem><title><p>{name}</p><p>1785</p></title><stanza><title><p>I</p></title><v>Line</v></stanza></poem>");
+        let (a, b) = (poem("A"), poem("B"));
+        assert_eq!(titles(&format!("<section><title><p>One</p></title><p>Prose.</p>{a}<p>Prose.</p><section><title><p>Inner</p></title>{b}</section></section>")), ["One", "Inner"]);
+        assert_eq!(titles(&format!("<section><title><p>One</p></title><epigraph>{a}</epigraph></section><section><p>Prose.</p>{b}</section>")), ["One"]);
+        assert_eq!(titles(&format!("<section>{a}{b}</section>")), ["A 1785", "B 1785"]);
+        assert_eq!(titles(&format!("<section><title><p>One</p></title><section>{a}</section></section>")), ["One", "A 1785"]);
+    }
+
+    #[test]
     fn keeps_quoted_gt_in_titles_and_non_ascii_binary_ids_in_windows_1251() {
         let xml = "<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\"><description><title-info><book-title>Т</book-title><coverpage><image l:href=\"#обложка.jpg\"/></coverpage></title-info></description><body><section><title attr=\"a>b\"><p>Глава</p></title><p>Текст</p></section></body><binary id=\"обложка.jpg\">aGVsbG8=</binary></FictionBook>";
         let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(xml);
