@@ -11,7 +11,7 @@ use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, ol
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
-use rune::{Align, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
+use rune::{Align, Current, Cursor, Cx, Drag, El, GrowthSpec, Link, LinkPaint, PopupItem, PopupMenu, ScrollPos, ScrollSpec, Shape as Drawing, Span, SurfaceFit, TextEdit, TextHighlight, Tx, canvas, col, el, rich, row, text};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
@@ -131,23 +131,23 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
     };
     let contents = matches!(r.panel, Some(Panel::Contents | Panel::Bookmarks | Panel::Highlights));
     let tools = row().grow(1.0).justify_end().center_y()
-        .child(ui::word("tool-contents", "Contents", contents, p).on_press(move |s: &mut App| {
+        .child(ui::word("tool-contents", "Contents", contents, p).checked(contents).on_press(move |s: &mut App| {
             if let Some(r) = &mut s.reader {
                 r.panel = if contents { None } else { Some(Panel::Contents) };
                 r.appearance = false;
                 r.retype();
             }
         }))
-        .child(ui::word("tool-search", "Search", r.panel == Some(Panel::Search), p).on_press(toggle(Panel::Search)))
-        .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
-        .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).on_press_tx(bible::view::toggle)))
+        .child(ui::word("tool-search", "Search", r.panel == Some(Panel::Search), p).checked(r.panel == Some(Panel::Search)).on_press(toggle(Panel::Search)))
+        .child(ui::word("tool-bookmark", "Bookmark", r.bookmark_here().is_some(), p).checked(r.bookmark_here().is_some()).on_press(|s: &mut App| act(s, |r, lib, now| r.toggle_bookmark(lib, now))))
+        .children(r.bible.on.then(|| ui::word("tool-bible", "Bible", r.bible.open, p).checked(r.bible.open).on_press_tx(bible::view::toggle)))
         .child(ui::word("tool-stats", "Statistics", false, p).on_press(|s: &mut App| {
             act(s, |r, lib, now| r.save(lib, now));
             s.refresh();
             s.sheet = s.reader.as_ref().map(|r| Sheet::Stats(r.row.id));
         }))
-        .child(ui::word("tool-zen", "Zen", r.zen, p).on_press_tx(toggle_zen))
-        .child(ui::word("tool-look", "Aa", r.appearance, p).on_press(|s: &mut App| {
+        .child(ui::word("tool-zen", "Zen", r.zen, p).checked(r.zen).on_press_tx(toggle_zen))
+        .child(ui::word("tool-look", "Aa", r.appearance, p).checked(r.appearance).on_press(|s: &mut App| {
             if let Some(r) = &mut s.reader {
                 r.appearance = !r.appearance;
             }
@@ -388,7 +388,7 @@ pub(crate) fn tint_dot(tint: Tint, pen: Pen) -> El {
     if tint == pen.0 {
         dot = dot.box_shadow(theme::ring(2.0, day.ink)).box_shadow(theme::ring(3.5, day.wall));
     }
-    ui::pressable(row().key(format!("tint-{}", tint.name())).role("button").label(format!("{} in {}", pen.1.name(), tint.name().to_lowercase())).size(26.0, 28.0).center().radius(5.0).child(dot))
+    ui::pressable(row().key(format!("tint-{}", tint.name())).role("button").label(format!("{} in {}", pen.1.name(), tint.name().to_lowercase())).checked(tint == pen.0).size(26.0, 28.0).center().radius(5.0).child(dot))
 }
 
 pub(crate) fn stroke_letter(stroke: Stroke, pen: Pen) -> El {
@@ -721,7 +721,7 @@ fn contents_row(key: String, entry: Entry, p: &Palette) -> El {
     let figures = tabular(face(12.0, 400.0, 16.0));
     let page = text(entry.page.map(|n| n.to_string()).unwrap_or_default()).font(figures).color(p.label);
     let line = row().role("link").min_h(32.0).px(8.0).py(8.0).gap(8.0).items_start().radius(RADIUS_CONTROL);
-    let line = if entry.here { line.fill(p.plinth) } else { line.hover_fill(p.hover()) };
+    let line = if entry.here { line.fill(p.plinth).current(Current::True) } else { line.hover_fill(p.hover()) };
     let name = entry.name.replace('\n', " ");
     if entry.part {
         let label = text(name).font(small_caps(tracked(face(13.0, 500.0, 16.0), 0.06))).color(p.label).shrink().truncate();

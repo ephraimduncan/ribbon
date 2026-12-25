@@ -1,7 +1,7 @@
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, italic, tabular};
 use rune::shape::{Area, FillRule, Path};
-use rune::{Color, Curve, Easing, El, LineCap, Pixels, Shape, SurfaceFit, TextEdit, Transition, canvas, col, el, row, text, text_input};
+use rune::{Color, Current, Curve, Easing, El, LineCap, Pixels, Shape, SurfaceFit, TextEdit, Transition, canvas, col, el, row, text, text_input};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -125,7 +125,7 @@ pub fn nav_row(key: String, name: &str, count: String, here: bool, p: &Palette) 
         .child(self::name(name, p).truncate())
         .child(leader(p))
         .child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label));
-    let e = if here { theme::raised(false).into_iter().fold(e.fill(p.segment), El::box_shadow).child(tick()) } else { e.hover_fill(p.hover()) };
+    let e = if here { theme::raised(false).into_iter().fold(e.fill(p.segment), El::box_shadow).child(tick()).current(Current::True) } else { e.hover_fill(p.hover()) };
     focusable(e).focus_ring(2.0, -2.0, p.ink)
 }
 
