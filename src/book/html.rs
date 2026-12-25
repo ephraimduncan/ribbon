@@ -910,29 +910,33 @@ fn declared(body: &str) -> Declared {
         match name_cow.as_ref() {
             "font" => {
                 if let Some((italic, bold, size)) = font(value) {
-                    (style.italic, style.bold, style.size) = (Some(italic), Some(bold), size);
+                    (style.italic, style.bold, style.size) = (Some(italic), Some(bold), size.or(style.size));
                 }
             }
-            "font-style" => style.italic = Some(slanted(value)),
-            "font-weight" => style.bold = Some(heavy(value)),
+            "font-style" => style.italic = slanted(value).or(style.italic),
+            "font-weight" => style.bold = heavy(value).or(style.bold),
             "text-align" => {
                 style.align = match value {
                     "center" => Some(Align::Center),
                     "right" | "end" => Some(Align::End),
-                    _ => Some(Align::Start),
+                    "left" | "start" | "justify" | "initial" => Some(Align::Start),
+                    _ => style.align,
                 }
             }
             "text-transform" => style.upper = Some(value == "uppercase"),
-            "font-size" => style.size = font_size(value),
-            "margin-left" => style.margin = length(value),
-            "margin-top" => style.above = length(value),
-            "margin-bottom" => style.below = length(value),
-            "padding-left" => style.padding = length(value),
-            "margin" => (style.above, style.below, style.margin) = (side(value, 0), side(value, 2), side(value, 3)),
-            "padding" => style.padding = side(value, 3),
-            "text-indent" => style.indent = length(value),
+            "font-size" => style.size = font_size(value).or(style.size),
+            "margin-left" => style.margin = length_or_auto(value).or(style.margin),
+            "margin-top" => style.above = length_or_auto(value).or(style.above),
+            "margin-bottom" => style.below = length_or_auto(value).or(style.below),
+            "padding-left" => style.padding = length(value).or(style.padding),
+            "margin" => {
+                let [above, below, left] = [0, 2, 3].map(|at| side(value, at).and_then(length_or_auto));
+                (style.above, style.below, style.margin) = (above.or(style.above), below.or(style.below), left.or(style.margin));
+            }
+            "padding" => style.padding = side(value, 3).and_then(length).or(style.padding),
+            "text-indent" => style.indent = length(value).or(style.indent),
             "width" => style.wide = Some(value == "100%"),
-            "height" => style.height = length(value).map(|ems| if value.ends_with('%') { ems * (PAGE_HEIGHT / PAGE_WIDTH) } else { ems }),
+            "height" => style.height = length_or_auto(value).map(|ems| if value.ends_with('%') { ems * (PAGE_HEIGHT / PAGE_WIDTH) } else { ems }).or(style.height),
             "vertical-align" => (style.raised, style.lowered) = (Some(value == "super"), Some(value == "sub")),
             "display" => {
                 style.display = match value {
@@ -950,24 +954,25 @@ fn declared(body: &str) -> Declared {
 const PAGE_WIDTH: f32 = 30.0;
 const PAGE_HEIGHT: f32 = 42.0;
 
+fn length_or_auto(value: &str) -> Option<f32> {
+    if value == "auto" { Some(0.0) } else { length(value) }
+}
+
 fn length(value: &str) -> Option<f32> {
-    if value == "0" {
+    if matches!(value, "0" | "initial") {
         return Some(0.0);
     }
     let units = [("rem", 1.0), ("em", 1.0), ("px", 1.0 / 16.0), ("pt", 1.0 / 12.0), ("in", 6.0), ("cm", 2.36), ("mm", 0.236), ("%", PAGE_WIDTH / 100.0)];
     units.iter().find_map(|(unit, ems)| Some(value.strip_suffix(unit)?.trim().parse::<f32>().ok()? * ems).filter(|n| n.is_finite()))
 }
 
-fn side(value: &str, side: usize) -> Option<f32> {
+fn side(value: &str, side: usize) -> Option<&str> {
     let mut it = value.split_whitespace();
     let a = it.next()?;
-    let Some(b) = it.next() else { return length(a) };
-    let Some(c) = it.next() else { return length(if side % 2 == 0 { a } else { b }) };
-    let Some(d) = it.next() else { return length([a, b, c, b][side]) };
-    if it.next().is_some() {
-        return None;
-    }
-    length([a, b, c, d][side])
+    let Some(b) = it.next() else { return Some(a) };
+    let Some(c) = it.next() else { return Some(if side % 2 == 0 { a } else { b }) };
+    let Some(d) = it.next() else { return Some([a, b, c, b][side]) };
+    it.next().is_none().then_some([a, b, c, d][side])
 }
 
 /// The size an HTML 3 font step stands for, 1 to 7 or relative to 3, as browsers draw them.
@@ -977,12 +982,19 @@ fn font_step(value: &str) -> Option<f32> {
     Some([0.63, 0.82, 1.0, 1.13, 1.5, 2.0, 3.0][(step.clamp(1, 7) - 1) as usize])
 }
 
-fn slanted(value: &str) -> bool {
-    matches!(value, "italic" | "oblique")
+fn slanted(value: &str) -> Option<bool> {
+    match value {
+        "normal" | "initial" => Some(false),
+        _ => (value == "italic" || value.starts_with("oblique")).then_some(true),
+    }
 }
 
-fn heavy(value: &str) -> bool {
-    matches!(value, "bold" | "bolder") || value.parse::<f32>().is_ok_and(|w| w >= 600.0)
+fn heavy(value: &str) -> Option<bool> {
+    match value {
+        "normal" | "initial" | "lighter" => Some(false),
+        "bold" | "bolder" => Some(true),
+        _ => value.parse::<f32>().ok().map(|weight| weight >= 600.0),
+    }
 }
 
 /// The `font` shorthand: the slant and the weight stand before the size, and both reset if it does not name them.
@@ -993,8 +1005,8 @@ fn font(value: &str) -> Option<(bool, bool, Option<Size>)> {
         if font_size(size).is_some() || length(size).is_some() {
             return Some((italic, bold, font_size(size)));
         }
-        italic |= slanted(word);
-        bold |= heavy(word);
+        italic |= slanted(word) == Some(true);
+        bold |= heavy(word) == Some(true);
     }
     None
 }
@@ -1005,7 +1017,7 @@ fn font_size(value: &str) -> Option<Size> {
         "xx-large" => Size::Fixed(2.0),
         "x-large" => Size::Fixed(1.5),
         "large" => Size::Fixed(1.2),
-        "medium" => Size::Fixed(1.0),
+        "medium" | "initial" => Size::Fixed(1.0),
         "small" => Size::Fixed(0.89),
         "x-small" | "xx-small" => Size::Fixed(0.75),
         "larger" => Size::Times(1.2),
@@ -2018,6 +2030,27 @@ mod tests {
         assert_eq!(read("italic 8em serif"), (Some(true), Some(false), None));
         assert_eq!(read("inherit"), (Some(true), None, None));
         assert_eq!(read("caption"), (Some(true), None, None));
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_leaves_the_one_before_it() {
+        let read = |css: &str| declared(css).plain;
+        assert_eq!(read("font-size: 1.5em; font-size: 6vw; font-size: calc(1rem + 2vw)").size, Some(Size::Times(1.5)));
+        assert_eq!(read("font-size: 1.5em; font: italic 8em serif").size, Some(Size::Times(1.5)));
+        assert_eq!(read("font-style: italic; font-style: var(--slant); font-weight: 700; font-weight: heavy; text-align: right; text-align: middle"), read("font-style: italic; font-weight: bold; text-align: right"));
+        assert_eq!(read("margin: 1em 2em; margin: 0 5vw 3em; margin-bottom: calc(1em + 1vh); padding: 1em; padding: 1vw; text-indent: 1em; text-indent: 3vw; height: 2em; height: 9vh"), read("margin: 0 0 3em 2em; padding: 0 0 0 1em; text-indent: 1em; height: 2em"));
+    }
+
+    #[test]
+    fn auto_takes_a_margin_or_a_height_away() {
+        let read = |css: &str| declared(css).plain;
+        let none = read("margin: 0; height: 0");
+        assert_eq!(read("margin: 1em 2em; height: 3em; margin: auto; height: auto"), none);
+        assert_eq!(read("margin: 1em 2em; margin-left: auto; margin-top: auto; margin-bottom: auto; height: auto"), none);
+        assert_eq!(read("padding: 2em; padding: auto; text-indent: 1em; text-indent: auto"), read("padding: 2em; text-indent: 1em"));
+        let styles = Styles::parse(".note p { margin: 0 3em } .note p.title { margin: 0 auto; text-align: center }");
+        let p = blocks_with(r#"<div class="note"><p class="title">A short title</p></div><p>A paragraph of ordinary text, which is long enough to be the usual text of the book.</p>"#, &styles, |name| name);
+        assert_eq!((p.blocks[0].kind, p.blocks[0].align), (Kind::Para, Align::Center));
     }
 
     #[test]
