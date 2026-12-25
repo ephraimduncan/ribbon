@@ -152,11 +152,16 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
     let mut covers = Vec::new();
     let mut path: Vec<String> = Vec::new();
     let mut person = [String::new(), String::new(), String::new()];
+    let mut nickname = String::new();
     for token in html::tokens(source) {
         match token {
             Token::Tag(tag) if tag.close => {
                 if matches!(tag.name.as_ref(), "author" | "translator") && path.iter().any(|p| p == "title-info") {
-                    let name = person.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+                    let mut name = person.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+                    let nickname = std::mem::take(&mut nickname);
+                    if name.is_empty() {
+                        name = nickname;
+                    }
                     let field = if tag.name == "author" { &mut meta.author } else { &mut meta.translator };
                     if !name.is_empty() {
                         *field = if field.is_empty() { name } else { format!("{field}, {name}") };
@@ -194,6 +199,7 @@ fn metadata(source: &str) -> (Meta, Vec<String>) {
                     (Some("first-name"), Some("author" | "translator")) => person[0] = value,
                     (Some("middle-name"), Some("author" | "translator")) => person[1] = value,
                     (Some("last-name"), Some("author" | "translator")) => person[2] = value,
+                    (Some("nickname"), Some("author" | "translator")) => nickname = value,
                     (Some("genre"), _) => meta.tags.push(value.replace('_', " ")),
                     (Some("lang"), _) => meta.language = value,
                     (Some("date"), _) => meta.published = year(&value),
@@ -414,5 +420,18 @@ mod tests {
             let xml = BOOK.replace("<image l:href=\"#cover.jpg\"/>", pictures).replace("</FictionBook>", "<binary id=\"back\">d29ybGQ=</binary></FictionBook>");
             assert_eq!(read(xml.as_bytes()).unwrap().cover.as_deref(), Some(b"hello".as_slice()), "{pictures}");
         }
+    }
+
+    fn about(info: &str) -> Meta {
+        read(format!("<FictionBook><description><title-info>{info}</title-info></description></FictionBook>").as_bytes()).unwrap().meta
+    }
+
+    #[test]
+    fn a_nickname_stands_in_for_a_missing_name() {
+        let ann = "<first-name>Ann</first-name><last-name>Lee</last-name>";
+        let nick = "<nickname>Foo</nickname>";
+        assert_eq!(about(&format!("<author>{nick}</author><author>{ann}</author>")).author, "Foo, Ann Lee");
+        assert_eq!(about(&format!("<author>{ann}{nick}</author><author><first-name/><last-name></last-name></author>")).author, "Ann Lee");
+        assert_eq!(about(&format!("<translator><first-name></first-name>{nick}</translator>")).translator, "Foo");
     }
 }
