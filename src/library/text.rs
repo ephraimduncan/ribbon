@@ -256,17 +256,15 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
         }
         tx.commit()?;
     }
-    let todo: Vec<&Listed> = books.iter().filter(|b| known.get(&b.id) != Some(&b.size)).collect();
+    let file = |listed: &Listed| listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+    let todo: Vec<&Listed> = books.iter().filter(|b| known.get(&b.id) != Some(&b.size) && file(b).exists()).collect();
     if todo.is_empty() {
         return Ok(());
     }
     let mut progress = Progress { done: 0, total: todo.len() };
     tell(progress);
     for some in todo.chunks(AT_ONCE) {
-        let parsed = par_map(some, |listed| {
-            let file = listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
-            Some((*listed, book::open(&file).unwrap_or_default()))
-        });
+        let parsed = par_map(some, |listed| Some((*listed, book::open(&file(listed)).unwrap_or_default())));
         for (listed, book) in &parsed {
             index.add(listed, book)?;
         }
@@ -566,6 +564,10 @@ mod tests {
         };
         let (a, b) = (write("a.fb2", "The shepherd leads."), write("bb.fb2", "The shepherd feeds."));
         let mut told = std::cell::RefCell::new(Vec::new());
+        std::fs::rename(root.join("bb.fb2"), root.join("away")).unwrap();
+        update(&index, &root, std::slice::from_ref(&b), &|_| {}).unwrap();
+        assert!(index.sizes().unwrap().is_empty(), "a book with no file waits for it");
+        std::fs::rename(root.join("away"), root.join("bb.fb2")).unwrap();
         update(&index, &root, &[a.clone(), b.clone()], &|p| told.borrow_mut().push(p)).unwrap();
         assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2 }));
         assert_eq!(index.search("shepherd", 1).unwrap().len(), 2);
