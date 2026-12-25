@@ -1,6 +1,7 @@
 use super::html::{self, Token};
 use super::{Block, Book, Chapter, Kind, Meta, TocEntry, inline_picture, read_parts, unread};
 use crate::hash::FastMap;
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -100,7 +101,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     });
     let cover = package.cover.clone().or_else(opening);
     book.cover = cover.and_then(|path| inline_picture(&path).or_else(|| bytes_of(&mut zip, &path)));
-    book.fonts = package.fonts.iter().filter_map(|path| bytes_of(&mut zip, path)).collect();
+    book.fonts = package.fonts.iter().filter_map(|path| bytes_of(&mut zip, path)).map(|font| unscramble(font, &package.ids)).collect();
     Ok(book)
 }
 
@@ -111,6 +112,28 @@ fn encrypted_files(list: &str) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Clears the start of a font that the book scrambles with a key from its identifier. The IDPF key is the SHA-1 of the
+/// identifier, the Adobe key its UUID. The key that gives the first bytes of a font is the right one.
+fn unscramble(mut font: Vec<u8>, ids: &[String]) -> Vec<u8> {
+    let opens = |key: &[u8]| {
+        let start: Vec<u8> = font.iter().zip(key).take(4).map(|(byte, key)| byte ^ key).collect();
+        matches!(start.as_slice(), b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf")
+    };
+    if opens(&[0; 4]) {
+        return font;
+    }
+    let keys = ids.iter().flat_map(|id| {
+        let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, id.as_bytes()).as_ref().to_vec();
+        let hex = id.rsplit(':').next().unwrap_or_default().replace('-', "");
+        let uuid = u128::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 32).map(|uuid| uuid.to_be_bytes().to_vec());
+        [Some((hash, 1040)), uuid.map(|uuid| (uuid, 1024))]
+    });
+    if let Some((key, length)) = keys.flatten().find(|(key, _)| opens(key)) {
+        font.iter_mut().take(length).zip(key.iter().cycle()).for_each(|(byte, key)| *byte ^= key);
+    }
+    font
 }
 
 /// The style sheets that a page links in its head, in order.
@@ -182,6 +205,7 @@ fn is_note(blocks: &[Block]) -> bool {
 #[derive(Default)]
 struct Package {
     meta: Meta,
+    ids: Vec<String>,
     spine: Vec<String>,
     toc_path: Option<String>,
     cover: Option<String>,
@@ -241,6 +265,7 @@ impl Package {
                         continue;
                     }
                     match name.as_str() {
+                        "dc:identifier" => p.ids.push(value.split_whitespace().collect()),
                         "dc:title" if p.meta.title.is_empty() => p.meta.title = value,
                         "dc:creator" | "dc:contributor" => {
                             if let Some(last) = creators.last_mut() {
@@ -606,6 +631,18 @@ mod tests {
         .unwrap();
         assert_eq!((book.meta.title.as_str(), book.meta.series.as_str(), book.chapters.len()), ("T", "S", 1));
         assert_eq!(book.toc, [TocEntry { title: "One".into(), chapter: 0, block: 0, depth: 0 }]);
+    }
+
+    #[test]
+    fn scrambled_fonts_come_back() {
+        let font: Vec<u8> = b"OTTO".iter().copied().chain((0..2000).map(|i| i as u8)).collect();
+        let ids = ["other".to_string(), "abc".to_string(), "urn:uuid:00112233-4455-6677-8899-aabbccddeeff".to_string()];
+        let scrambled = |key: &[u8], length: usize| font.iter().enumerate().map(|(i, byte)| if i < length { byte ^ key[i % key.len()] } else { *byte }).collect::<Vec<u8>>();
+        let sha1_of_abc = 0xA999_3E36_4706_816A_BA3E_2571_7850_C26C_u128.to_be_bytes().into_iter().chain(0x9CD0_D89D_u32.to_be_bytes()).collect::<Vec<u8>>();
+        assert!(unscramble(font.clone(), &ids) == font);
+        assert!(unscramble(scrambled(&sha1_of_abc, 1040), &ids) == font);
+        assert!(unscramble(scrambled(&0x0011_2233_4455_6677_8899_AABB_CCDD_EEFF_u128.to_be_bytes(), 1024), &ids) == font);
+        assert!(unscramble(b"none".to_vec(), &ids) == b"none");
     }
 
     #[test]
