@@ -1,6 +1,6 @@
 use super::flow::{Column, LABEL_GAP, LABEL_LINE, Laid, Shape};
 use super::lines::Face;
-use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, parse_key};
+use super::{BAR_HEIGHT, BODY_TOP, Bar, Font, HEAD, Layout, NoteDraft, Panel, Paper, Reader, SCROLL_TOP, SIDE, SIZES, Step, html_between, parse_key, selected, slices_between};
 use crate::bible;
 use crate::book::html::Align as Side;
 use crate::hash::FastHasher;
@@ -306,7 +306,7 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
             frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
         }
     }
-    let mut leaf = selectable(el().key(format!("{prefix}page")).w(spread.column).h(spread.height).child(frame));
+    let mut leaf = selectable(el().key(format!("{prefix}page")).w(spread.column).h(spread.height).child(frame), r);
     if let Some(float) = floating(r, chapter, |block, offset| {
         let y = column.tops.get(block)? + column.blocks.get(block)?.line_top(offset, r.look.line()) - top;
         (0.0..spread.height).contains(&y).then_some(y)
@@ -316,9 +316,13 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
     leaf
 }
 
-fn selectable(e: El) -> El {
+fn selectable(e: El, r: &Reader) -> El {
+    let (book, flow) = (r.book.clone(), r.flow.clone());
+    let (same_book, same_flow) = (book.clone(), flow.clone());
+    // The page shows the first words of a chapter in capitals, so a copy takes the text of the book.
     e.selection_group(true)
-        .selection_copy(|selection| Some(selection.text().replace('\u{a0}', " ").replace(super::flow::JOINER, "")))
+        .selection_copy(move |selection| selected(&book, &flow.borrow(), selection).map(|(start, end)| slices_between(&book, start, end).map(|(b, range)| &b.text[range]).collect::<Vec<_>>().join("\n")))
+        .selection_copy_html(move |selection| selected(&same_book, &same_flow.borrow(), selection).map(|(start, end)| html_between(&same_book, start, end)))
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
             let picked = if change.dragging() { None } else { change.selection().and_then(|sel| r.pick(sel)) };
@@ -586,7 +590,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
             }
             let marks_sig = if mark_count == 0 { 0 } else { hasher.finish() };
             let sought = r.sought.as_ref().filter(|sought| (sought.place.chapter, sought.place.block) == (chapter, index)).map(|sought| &sought.words);
-            memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p, marks_sig, mark_count, sought), || {
+            memo(key.clone(), (r.row.id, flow_rev, *p, marks_sig, mark_count, sought), || {
                 let heading = laid.shape == Shape::Heading;
                 let quote = laid.shape == Shape::Text { quote: true };
                 let src_block = &r.book.chapters[chapter].blocks[index];
@@ -686,7 +690,7 @@ fn follow(s: &mut App, target: &str, tx: &mut Tx) {
 fn scrolled(r: &Reader, p: &Palette) -> El {
     let (offset, end) = (r.scroll.clone(), r.scroll_end.clone());
     let total = r.rows();
-    let rows = selectable(col().key("rows").w_full().growth(GrowthSpec::default()))
+    let rows = selectable(col().key("rows").w_full().growth(GrowthSpec::default()), r)
         .virtual_rows_version(r.row.id)
         .virtual_rows(total + 1, r.look.line() * 4.0, move |s: &App, i| {
             let Some(r) = &s.reader else { return Cow::Owned(block_key("", 0, i)) };
@@ -753,7 +757,7 @@ fn scroll_row(s: &App, i: usize) -> El {
     let column = r.column(chapter);
     let Some(laid) = column.blocks.get(index) else { return el() };
     let width = r.flow.borrow().ty.column;
-    let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
+    let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, block_key("text-", chapter, index)));
     if (chapter, index) == (r.place.chapter, r.place.block) {
         cell = cell.child(el().key("here").absolute(0.0, laid.line_top(r.place.offset, line)));
     }

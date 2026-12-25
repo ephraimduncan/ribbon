@@ -3,7 +3,7 @@ pub mod lines;
 pub mod view;
 
 use crate::bible::{self, Bible};
-use crate::book::{Book, Kind, TocEntry, roman};
+use crate::book::{Block, Book, Kind, TocEntry, roman};
 use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
@@ -11,6 +11,7 @@ use crate::library::search::{fold, fold_char};
 use crate::library::text::clip_to;
 use crate::theme::Palette;
 use flow::{Column, Flow, Type};
+use lines::{Face, faces};
 use rune::{Pixels, TextEdit, TextSelection, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -179,9 +180,9 @@ const SAVE_EVERY: i64 = 60;
 
 pub struct Reader {
     pub row: BookRow,
-    pub book: Book,
+    pub book: Rc<Book>,
     pub look: Look,
-    pub flow: RefCell<Flow>,
+    pub flow: Rc<RefCell<Flow>>,
     pub place: Place,
     pub bar: Bar,
     pub panel: Option<Panel>,
@@ -410,9 +411,9 @@ impl Reader {
             saved: Cell::new(crate::state::now()),
             bookmarks: lib.db.bookmarks(row.id).unwrap_or_default(),
             bible,
-            flow: RefCell::new(Flow::with_chapter_bytes(init_ty, &book, chapter_bytes)),
+            flow: Rc::new(RefCell::new(Flow::with_chapter_bytes(init_ty, &book, chapter_bytes))),
             row,
-            book,
+            book: Rc::new(book),
             look,
             place,
             bar: Bar::Hidden,
@@ -876,41 +877,13 @@ impl Reader {
     }
 
     pub fn pick(&self, selection: &TextSelection) -> Option<Picked> {
-        let ends = selection.texts().iter().filter(|t| t.is_selected()).filter_map(|t| {
-            let (chapter, block) = view::block_in(t.path())?;
-            let column = self.flow.borrow().laid(chapter)?;
-            let laid = column.blocks.get(block)?;
-            let src_block = self.book.chapters.get(chapter)?.blocks.get(block)?;
-            let composed = laid.composed(src_block);
-            Some((Place { chapter, block, offset: composed.source_at(t.range().start) }, Place { chapter, block, offset: composed.source_at(t.range().end) }))
-        });
-        let ends: Vec<(Place, Place)> = ends.collect();
-        let (start, end) = (ends.first()?.0, ends.last()?.1);
+        let (start, end) = selected(&self.book, &self.flow.borrow(), selection)?;
         let text = self.text_between(start, end);
         (!text.trim().is_empty()).then_some(Picked { start, end, text })
     }
 
     pub fn text_between(&self, start: Place, end: Place) -> String {
-        let mut out = Vec::new();
-        for (chapter, c) in self.book.chapters.iter().enumerate().take(end.chapter + 1).skip(start.chapter) {
-            for (block, b) in c.blocks.iter().enumerate().filter(|(_, b)| b.kind != Kind::Image) {
-                let text = &b.text;
-                let from = match (chapter, block).cmp(&(start.chapter, start.block)) {
-                    Less => continue,
-                    Equal => start.offset.min(text.len()),
-                    Greater => 0,
-                };
-                let to = match (chapter, block).cmp(&(end.chapter, end.block)) {
-                    Less => text.len(),
-                    Equal => end.offset.min(text.len()),
-                    Greater => break,
-                };
-                if from < to && text.is_char_boundary(from) && text.is_char_boundary(to) {
-                    out.push(text[from..to].replace('\n', " "));
-                }
-            }
-        }
-        out.join("\n")
+        slices_between(&self.book, start, end).map(|(b, range)| b.text[range].replace('\n', " ")).collect::<Vec<_>>().join("\n")
     }
 
     /// Marks the selected words, and gives the last mark. A mark is in one chapter, so words of two chapters get two.
@@ -1114,6 +1087,58 @@ impl Reader {
 }
 
 const AUTO_SPEED: f32 = 14.0;
+
+/// The places in the book where a selection on the screen starts and ends.
+pub fn selected(book: &Book, flow: &Flow, selection: &TextSelection) -> Option<(Place, Place)> {
+    let mut ends = selection.texts().iter().filter(|t| t.is_selected()).filter_map(|t| {
+        let (chapter, block) = view::block_in(t.path())?;
+        let column = flow.laid(chapter)?;
+        let composed = column.blocks.get(block)?.composed(book.chapters.get(chapter)?.blocks.get(block)?);
+        Some([t.range().start, t.range().end].map(|at| Place { chapter, block, offset: composed.source_at(at) }))
+    });
+    let first = ends.next()?;
+    Some((first[0], ends.next_back().unwrap_or(first)[1]))
+}
+
+/// The part of each block between two places.
+pub fn slices_between(book: &Book, start: Place, end: Place) -> impl Iterator<Item = (&Block, Range<usize>)> {
+    let chapters = book.chapters.iter().enumerate().take(end.chapter + 1).skip(start.chapter);
+    chapters.flat_map(|(chapter, c)| c.blocks.iter().enumerate().map(move |(block, b)| ((chapter, block), b))).filter_map(move |(at, b)| {
+        let from = match at.cmp(&(start.chapter, start.block)) {
+            Less => return None,
+            Equal => start.offset,
+            Greater => 0,
+        };
+        let to = match at.cmp(&(end.chapter, end.block)) {
+            Less => b.text.len(),
+            Equal => end.offset.min(b.text.len()),
+            Greater => return None,
+        };
+        (b.kind != Kind::Image && from < to && b.text.is_char_boundary(from) && b.text.is_char_boundary(to)).then_some((b, from..to))
+    })
+}
+
+pub fn html_between(book: &Book, start: Place, end: Place) -> String {
+    let mut out = String::new();
+    for (block, range) in slices_between(book, start, end) {
+        out.push_str("<p>");
+        for (part, face) in faces(&block.text, &block.marks, 0) {
+            let part = part.start.max(range.start)..part.end.min(range.end);
+            if part.is_empty() {
+                continue;
+            }
+            let words = block.text[part].replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>");
+            out.push_str(&match face {
+                Face::Italic => format!("<em>{words}</em>"),
+                Face::Bold => format!("<strong>{words}</strong>"),
+                Face::BoldItalic => format!("<strong><em>{words}</em></strong>"),
+                Face::Regular | Face::Caps => words,
+            });
+        }
+        out.push_str("</p>");
+    }
+    out
+}
 
 fn spread_for(look: &Look, (width, height): (f32, f32), has_panel: bool, bible_width: f32) -> Spread {
     let room = width - if has_panel { SIDE } else { 0.0 } - bible_width;
@@ -1347,9 +1372,9 @@ mod tests {
         r.retype();
         let mut words = 5;
         loop {
-            r.book.chapters[0].blocks[0].text = "hello ".repeat(words).trim().to_string();
+            Rc::make_mut(&mut r.book).chapters[0].blocks[0].text = "hello ".repeat(words).trim().to_string();
             let ty = r.flow.borrow().ty;
-            r.flow = RefCell::new(Flow::new(ty, &r.book));
+            r.flow = Rc::new(RefCell::new(Flow::new(ty, &r.book)));
             if r.column(0).blocks[0].line_count() == 4 {
                 break;
             }
@@ -1434,7 +1459,7 @@ mod tests {
         let (dir, lib, mut r) = open("opens", prose(&[&[paragraph.trim(); 200]]), None);
         let mut opens = |block: usize| {
             let row = lib.db.books().unwrap().remove(0);
-            r = Reader::new(&lib, row, std::mem::take(&mut r.book), Place { block, ..Place::default() }, None);
+            r = Reader::new(&lib, row, Book::clone(&r.book), Place { block, ..Place::default() }, None);
             r.look.layout = Layout::Pages;
             r.retype();
             r.save(&lib, r.moved.get().time + 60).unwrap();

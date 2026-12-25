@@ -363,14 +363,9 @@ mod tests {
     #[test]
     fn a_jump_shows_the_line_of_the_place() {
         let (dir, mut rt) = reading("line", Layout::Scroll);
-        let r = open(&mut rt);
         let long = "a whale is a large fish ".repeat(200);
         // The rows around the place are also much higher than Rune expects.
-        for block in r.book.chapters.iter_mut().flat_map(|c| &mut c.blocks) {
-            block.text = long.trim().into();
-        }
-        let ty = r.flow.borrow().ty;
-        r.flow = std::cell::RefCell::new(crate::reader::flow::Flow::new(ty, &r.book));
+        rewrite(&mut rt, |_| long.trim().into());
         let shows = |rt: &mut Runtime<App>, place: Place| {
             settle(rt);
             settle(rt);
@@ -626,6 +621,74 @@ mod tests {
         tap(&mut rt, "tool-stats");
         assert!(rt.state.sheet.is_some());
         assert!(!open(&mut rt).auto);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gives the paragraphs of the book a different text.
+    fn rewrite(rt: &mut Runtime<App>, text: impl Fn(usize) -> String) {
+        let r = open(rt);
+        let blocks = std::rc::Rc::make_mut(&mut r.book).chapters.iter_mut().flat_map(|c| &mut c.blocks);
+        blocks.enumerate().for_each(|(i, block)| block.text = text(i));
+        let mut flow = r.flow.borrow_mut();
+        let rev = flow.rev + 1;
+        *flow = crate::reader::flow::Flow::new(flow.ty, &r.book);
+        flow.rev = rev;
+        drop(flow);
+        rt.invalidate();
+        rt.frame(0.2);
+    }
+
+    /// The point at 150 in a line of a block.
+    fn line(rt: &Runtime<App>, key: &str, line: usize) -> (f32, f32) {
+        let [x, y, _, _] = rect(rt, key);
+        (x + 150.0, y + 29.0 * (line as f32 + 0.5))
+    }
+
+    fn rect(rt: &Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
+    }
+
+    /// Drags through some points in steps, with a frame for each step, as a mouse does.
+    fn drag(rt: &mut Runtime<App>, points: &[(f32, f32)]) {
+        rt.pointer_down(points[0].0, points[0].1);
+        for pair in points.windows(2) {
+            for step in 1..=8 {
+                let part = step as f32 / 8.0;
+                rt.pointer_move(pair[0].0 + (pair[1].0 - pair[0].0) * part, pair[0].1 + (pair[1].1 - pair[0].1) * part);
+                rt.frame(0.016);
+            }
+        }
+        let last = points[points.len() - 1];
+        rt.pointer_up(last.0, last.1);
+        rt.frame(0.2);
+        rt.frame(0.2);
+    }
+
+    fn copy(rt: &mut Runtime<App>) -> rune::ClipboardContent {
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+        rt.frame(0.02);
+        clipboard.content().unwrap()
+    }
+
+    #[test]
+    fn a_copy_has_the_words_as_the_book_has_them() {
+        let (dir, mut rt) = reading("copy", Layout::Scroll);
+        let book = std::rc::Rc::make_mut(&mut open(&mut rt).book);
+        book.indented = true;
+        book.chapters[0].blocks[0].kind = Kind::Heading(1);
+        let text = ["Loomings", "Call me Ishmael. Some years ago", "a < b & c\nin verse"];
+        book.chapters[0].blocks[2].marks = vec![crate::book::Mark { range: 13..15, italic: true, bold: false }];
+        rewrite(&mut rt, |i| text.get(i).unwrap_or(&"more").to_string());
+        open(&mut rt).go(Place::default());
+        settle(&mut rt);
+        let (from, to) = (line(&rt, "text-b0-1", 0), line(&rt, "text-b0-2", 1));
+        drag(&mut rt, &[(from.0 - 150.0, from.1), (to.0 + 300.0, to.1)]);
+        assert!(rt.selected_text().unwrap().starts_with("CALL\u{a0}ME"));
+        let copied = copy(&mut rt);
+        assert_eq!(copied.text(), "Call me Ishmael. Some years ago\na < b & c\nin verse");
+        assert_eq!(copied.html(), Some("<p>Call me Ishmael. Some years ago</p><p>a &lt; b &amp; c<br>in <em>ve</em>rse</p>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
