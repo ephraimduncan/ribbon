@@ -523,7 +523,7 @@ impl Reader {
         let limit = (width * 2.0) as u32;
         let mut pictures = self.pictures.borrow_mut();
         let round = pictures.round;
-        let load = match pictures.shown.iter().position(|s| s.limit == limit && s.name == name) {
+        let load = match pictures.shown.iter().position(|s| s.name == name && (s.limit == limit || s.load.failed())) {
             Some(at) => {
                 let kept = pictures.shown.remove(at);
                 let load = kept.load.clone();
@@ -561,7 +561,7 @@ impl Reader {
                 }
                 None => load.failed.store(true, Ordering::Relaxed),
             }
-            landed.store(true, Ordering::Relaxed);
+            landed.store(true, Ordering::Release);
             if let Some(waker) = waker {
                 waker();
             }
@@ -1025,7 +1025,7 @@ impl Reader {
             self.bar = Bar::Hidden;
             changed = true;
         }
-        changed |= self.pictures.borrow().landed.swap(false, Ordering::Relaxed);
+        changed |= self.pictures.borrow().landed.swap(false, Ordering::Acquire);
         let (has_more, laid_visible) = self.lay_more();
         if has_more {
             tx.wake_after(std::time::Duration::from_millis(1));
@@ -1359,6 +1359,7 @@ mod tests {
         while r.picture("broken.png", 50.0).is_some() {
             wait();
         }
+        assert!(r.picture("broken.png", 51.0).is_none());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&file);
     }
