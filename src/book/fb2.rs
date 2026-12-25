@@ -19,6 +19,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
             "title" => "hgroup",
             "emphasis" => "i",
             "strong" => "b",
+            "strikethrough" => "s",
             "subtitle" => "h3",
             "v" | "text-author" | "stanza" | "poem" | "annotation" => "p",
             "epigraph" | "cite" => "blockquote",

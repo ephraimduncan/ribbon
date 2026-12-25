@@ -75,7 +75,7 @@ pub const TITLE_FOOT: f32 = 38.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    Opening { label: String, title: String, italic: Vec<Range<usize>>, hang: f32 },
+    Opening { label: String, title: String, italic: Vec<Range<usize>>, struck: Vec<Range<usize>>, hang: f32 },
     Heading,
     Text { quote: bool },
     Gap,
@@ -1724,13 +1724,10 @@ fn lay_opening_cached(
         ((label_height + title_height + TITLE_FOOT) / line).ceil() * line
     };
     let start = from.text.len().saturating_sub(title.len());
-    let italic = from
-        .marks
-        .iter()
-        .filter(|mark| mark.italic && mark.range.end > start)
-        .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
-        .collect();
-    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
+    let within = |range: &Range<usize>| (range.end > start).then(|| range.start.max(start) - start..range.end - start);
+    let italic = from.marks.iter().filter(|mark| mark.italic).filter_map(|mark| within(&mark.range)).collect();
+    let struck = from.struck.iter().filter_map(within).collect();
+    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, struck, hang }, height)
 }
 
 fn all_spaces_regular(text: &str, skip: usize, block_faces: &[(Range<usize>, Face)]) -> bool {

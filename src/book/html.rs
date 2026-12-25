@@ -509,6 +509,7 @@ pub struct Block {
     pub kind: Kind,
     pub text: String,
     pub marks: Vec<Mark>,
+    pub struck: Vec<Range<usize>>,
     pub links: Vec<Link>,
     pub align: Align,
     pub paragraph: bool,
@@ -555,6 +556,7 @@ pub struct Style {
     height: Option<f32>,
     list: Option<Marker>,
     quotes: Option<bool>,
+    struck: Option<bool>,
     inherit: u8,
 }
 
@@ -638,6 +640,7 @@ impl Style {
             height: later.height.or(self.height),
             list: later.list.or(self.list.filter(|_| kept(LIST))),
             quotes: later.quotes.or(self.quotes.filter(|_| kept(QUOTES))),
+            struck: later.struck.or(self.struck),
             inherit: self.inherit | later.inherit,
         }
     }
@@ -659,6 +662,8 @@ impl Style {
             above: self.above,
             below: self.below,
             height: self.height,
+            // A line through an element goes through all that stands in it.
+            struck: outer.struck.filter(|struck| *struck).or(self.struck),
             ..outer.over(Style { inherit: 0, ..self })
         }
     }
@@ -1037,6 +1042,7 @@ fn declared(body: &str) -> Declared {
                 style.list = if plain { Some(Marker::Bullet) } else { known.or(style.list) };
             }
             "quotes" => style.quotes = Some(value != "none"),
+            "text-decoration" | "text-decoration-line" => style.struck = Some(value.contains("line-through")),
             _ => {}
         }
     }
@@ -1398,6 +1404,7 @@ struct Builder<'a, 's> {
     out: Parsed,
     text: String,
     marks: Vec<Mark>,
+    struck: Vec<Range<usize>>,
     kind: Option<Kind>,
     /// Where the tag that is read now stands.
     at: usize,
@@ -1456,6 +1463,7 @@ impl<'a, 's> Builder<'a, 's> {
             out: Parsed::default(),
             text: String::new(),
             marks: Vec::new(),
+            struck: Vec::new(),
             kind: None,
             at: 0,
             start: 0,
@@ -1515,6 +1523,7 @@ impl<'a, 's> Builder<'a, 's> {
             "sub" => Style { lowered: Some(true), ..Style::default() },
             "small" => Style { size: Some(Size::Times(0.83)), ..Style::default() },
             "big" => Style { size: Some(Size::Times(1.2)), ..Style::default() },
+            "del" | "s" | "strike" => Style { struck: Some(true), ..Style::default() },
             "center" => Style { align: Some(Align::Center), ..Style::default() },
             "math" if tag.attr_raw("display").is_some_and(|display| display.eq_ignore_ascii_case("block")) => Style { display: Some(Display::Block), align: Some(Align::Center), ..Style::default() },
             // Old Mobipocket files size their headings with `<font size="5">`.
@@ -1654,8 +1663,12 @@ impl<'a, 's> Builder<'a, 's> {
             let computed = style.inside(outer);
             let quote = if name == "q" && shown && self.skip == 0 && !self.in_title && computed.quotes != Some(false) { self.quote_marks(rest) } else { None };
             let mark_changed = (outer.italic == Some(true), outer.bold == Some(true)) != (computed.italic == Some(true), computed.bold == Some(true));
+            let struck_changed = (outer.struck == Some(true)) != (computed.struck == Some(true));
             if mark_changed {
                 self.close_mark();
+            }
+            if struck_changed {
+                self.close_struck();
             }
             self.open.push(Open {
                 name: name_cow,
@@ -1671,6 +1684,9 @@ impl<'a, 's> Builder<'a, 's> {
             });
             if mark_changed {
                 self.open_mark();
+            }
+            if struck_changed {
+                self.open_struck();
             }
             if let Some((start, _)) = quote {
                 self.text(start, true);
@@ -1776,11 +1792,18 @@ impl<'a, 's> Builder<'a, 's> {
         if mark_changed {
             self.close_mark();
         }
+        let struck_changed = (old.struck == Some(true)) != (next.struck == Some(true));
+        if struck_changed {
+            self.close_struck();
+        }
         for _ in 0..breaks {
             self.push_raw('\n');
         }
         if mark_changed {
             self.open_mark();
+        }
+        if struck_changed {
+            self.open_struck();
         }
     }
 
@@ -1817,6 +1840,24 @@ impl<'a, 's> Builder<'a, 's> {
                 mark.range.end = at;
             } else {
                 self.marks.pop();
+            }
+        }
+    }
+
+    #[inline]
+    fn open_struck(&mut self) {
+        if self.style().struck == Some(true) {
+            self.struck.push(self.text.len()..self.text.len());
+        }
+    }
+
+    #[inline]
+    fn close_struck(&mut self) {
+        let at = self.text.len();
+        if let Some(range) = self.struck.last_mut().filter(|range| range.start == range.end) {
+            range.end = at;
+            if range.start == at {
+                self.struck.pop();
             }
         }
     }
@@ -2115,6 +2156,7 @@ impl<'a, 's> Builder<'a, 's> {
             }
         };
         self.marks.iter_mut().for_each(|mark| moved(&mut mark.range));
+        self.struck.iter_mut().for_each(moved);
         self.links.iter_mut().for_each(|link| moved(&mut link.range));
         if let Some((start, _)) = &mut self.href
             && *start >= at
@@ -2149,6 +2191,7 @@ impl<'a, 's> Builder<'a, 's> {
             return;
         }
         self.close_mark();
+        self.close_struck();
         let href = self.close_link();
         let end = self.text.trim_end().len();
         self.text.truncate(end);
@@ -2159,12 +2202,14 @@ impl<'a, 's> Builder<'a, 's> {
             self.size_single = None;
             self.sizes.clear();
             self.marks.clear();
+            self.struck.clear();
             self.links.clear();
         } else {
             self.emit();
             self.start = self.at;
         }
         self.open_mark();
+        self.open_struck();
         self.href = href.map(|href| (0, href));
     }
 
@@ -2187,6 +2232,7 @@ impl<'a, 's> Builder<'a, 's> {
                 .filter(|m| m.range.start < m.range.end)
                 .collect()
         };
+        let struck = std::mem::take(&mut self.struck).into_iter().map(|range| range.start..range.end.min(end)).filter(|range| range.start < range.end).collect();
         let bold_line = marks.len() == 1 && marks[0].bold && !marks[0].italic && marks[0].range == (0..end) && text.split_whitespace().count() <= 12 && !text.ends_with('.') && style.align != Some(Align::End);
         let heading = self.open.iter().rev().find(|open| is_heading(&open.name)).map_or(0.0, |open| open.computed.scale());
         let block_size = match self.size_single.take() {
@@ -2206,7 +2252,7 @@ impl<'a, 's> Builder<'a, 's> {
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
         let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
         let unindented = style.indent.is_some_and(|indent| indent.abs() <= 0.2);
-        self.place(Block { kind, text, marks, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
+        self.place(Block { kind, text, marks, struck, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
     }
 
     fn keep_own_markers(&mut self, items: &[usize]) {
@@ -2221,6 +2267,7 @@ impl<'a, 's> Builder<'a, 's> {
             block.marker = kept;
             let back = |range: &mut Range<usize>| *range = range.start.saturating_sub(cut)..range.end.saturating_sub(cut);
             block.marks.iter_mut().for_each(|mark| back(&mut mark.range));
+            block.struck.iter_mut().for_each(back);
             block.links.iter_mut().for_each(|link| back(&mut link.range));
         }
     }
@@ -2723,8 +2770,9 @@ mod tests {
         assert_eq!(read("", "<ol><li value='4294967295'>One</li><li>Two</li></ol>"), ["4294967295. One", "4294967295. Two"]);
         let spaced = |css: &str| blocks_with("<p>One</p><ul><li>Two</li><li>Three</li></ul><p>Four</p>", &Styles::parse(css), |name| name).blocks.iter().map(|b| b.spaced).collect::<Vec<_>>();
         assert_eq!((spaced("ul { list-style: none }"), spaced("ul { list-style: none; margin: 0 }")), (vec![false, true, false, true], vec![false; 4]));
-        let own = blocks("<ol style='list-style: none'><li>i. One</li><li>ii. Two</li></ol>").blocks;
+        let own = blocks("<ol style='list-style: none'><li>i. <s>One</s></li><li>ii. Two</li></ol>").blocks;
         assert_eq!(own.iter().map(|b| (b.text.as_str(), b.marker)).collect::<Vec<_>>(), [("i. One", 3), ("ii. Two", 4)]);
+        assert_eq!((own[0].struck.len(), &own[0].text[own[0].struck[0].clone()]), (1, "One"));
     }
 
     #[test]
@@ -2745,6 +2793,20 @@ mod tests {
         }
         assert_eq!(blocks("<title><q>T</q></title><p>x</p>").title.as_deref(), Some("T"));
         assert_eq!(blocks("<p>So <q><i>it</i> is</q> <i>now</i></p>").blocks[0].marks, [Mark { range: 6..8, italic: true, bold: false }, Mark { range: 15..18, italic: true, bold: false }]);
+    }
+
+    #[test]
+    fn struck_text_is_marked() {
+        let read = |page: &str| {
+            let block = blocks_with(page, &Styles::parse(".cut { text-decoration: underline line-through red } .none { text-decoration: none }"), |name| name).blocks.remove(0);
+            block.struck.iter().map(|range| block.text[range.clone()].to_string()).collect::<Vec<_>>()
+        };
+        for page in ["<p>We <del>love</del> <s>hate</s> <strike>loathe</strike> it</p>", "<p>We <span class='cut'>love</span> <i style='text-decoration-line: line-through'>hate</i> <s><b class='none'>loathe</b></s> it</p>"] {
+            assert_eq!(read(page), ["love", "hate", "loathe"], "{page}");
+        }
+        assert_eq!(read("<p>We <s></s><s class='none'>love</s> it</p>"), [""; 0]);
+        assert_eq!(read("<ul><li><del>One.A <i>two</i></del></li></ul>"), ["One. A two"]);
+        assert_eq!(blocks("<div><s><p>One</p><p>Two</p></s>x</div>").blocks.iter().map(|b| b.struck.iter().map(|range| range.len()).sum()).collect::<Vec<usize>>(), [3, 3, 0]);
     }
 
     #[test]
