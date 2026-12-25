@@ -2,6 +2,7 @@ pub mod epub;
 pub mod fb2;
 pub mod html;
 pub mod mobi;
+mod sheets;
 
 pub use html::{Block, Kind, Mark};
 use crate::hash::FastMap;

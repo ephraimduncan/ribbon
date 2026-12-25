@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Block, Book, Chapter, Kind, Meta, TocEntry, inline_picture, read_parts, unread};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry, inline_picture, read_parts, sheets, unread};
 use crate::hash::FastMap;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::borrow::Cow;
@@ -30,19 +30,12 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut files = Vec::new();
     let pages = read_parts(&package.spine, |path| {
         let source = text(&mut zip.clone(), path)?;
-        let sheets = linked_sheets(&source, path);
-        Some((path, source, sheets))
+        let linked = sheets::linked(&source, path, join);
+        Some((path, source, linked))
     });
     let pages: Vec<(&String, String, Vec<String>)> = pages.into_iter().flatten().flatten().collect();
-    let mut styles: FastMap<&[String], html::Styles> = FastMap::default();
-    for (_, _, sheets) in &pages {
-        styles.entry(sheets).or_insert_with(|| {
-            let (mut css, mut seen) = (String::new(), Vec::new());
-            sheets.iter().for_each(|path| add_sheet(&mut zip, path, &mut css, &mut seen));
-            html::Styles::parse(&css)
-        });
-    }
-    let parsed = read_parts(&pages, |(_, source, sheets)| html::read_with_embedded(source, &styles[sheets.as_slice()]));
+    let styles = sheets::styles(pages.iter().map(|(.., linked)| linked.as_slice()), join, |path| text(&mut zip, path));
+    let parsed = read_parts(&pages, |(_, source, linked)| html::read_with_embedded(source, &styles[linked.as_slice()]));
     let read: Vec<(&String, html::Parsed)> = pages.iter().zip(parsed).map(|((path, ..), parsed)| (*path, parsed.unwrap_or_else(unread))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     book.indented = usual.indented;
@@ -134,59 +127,6 @@ fn unscramble(mut font: Vec<u8>, ids: &[String]) -> Vec<u8> {
         font.iter_mut().take(length).zip(key.iter().cycle()).for_each(|(byte, key)| *byte ^= key);
     }
     font
-}
-
-/// The style sheets that a page links in its head, in order.
-fn linked_sheets(source: &str, path: &str) -> Vec<String> {
-    let head = &source[..html::find_ascii_ci(source.as_bytes(), b"<body").unwrap_or(source.len())];
-    // An XML page can also name a sheet in an instruction before its markup.
-    let head = head.replace("<?xml-stylesheet", "<link rel=\"stylesheet\"");
-    let mut sheets = Vec::new();
-    for token in html::tokens(&head) {
-        let Token::Tag(tag) = token else { continue };
-        if tag.name == "style" {
-            sheets.extend(imports(tag.body, path));
-        } else if tag.name == "link" {
-            let rel = tag.attr("rel").unwrap_or_default().to_ascii_lowercase();
-            if rel.split_whitespace().any(|word| word == "stylesheet") && !rel.contains("alternate") {
-                sheets.extend(tag.attr("href").map(|href| join(path, &href)));
-            }
-        }
-    }
-    sheets
-}
-
-/// Adds the text of a style sheet to `css`, after the sheets that it imports.
-fn add_sheet(zip: &mut Zip, path: &str, css: &mut String, seen: &mut Vec<String>) {
-    if seen.iter().any(|known| known == path) {
-        return;
-    }
-    seen.push(path.to_string());
-    let Some(sheet) = text(zip, path) else { return };
-    imports(&sheet, path).iter().for_each(|import| add_sheet(zip, import, css, seen));
-    css.push_str(&sheet);
-    css.push('\n');
-}
-
-/// The sheets that the `@import` rules at the start of a style sheet name.
-fn imports(css: &str, path: &str) -> Vec<String> {
-    let mut sheets = Vec::new();
-    let mut rest = css.trim_start();
-    loop {
-        if let Some(comment) = rest.strip_prefix("/*") {
-            rest = comment.split_once("*/").map_or("", |(_, after)| after).trim_start();
-            continue;
-        }
-        let Some((rule, after)) = rest.split_once(';') else { return sheets };
-        if let Some(import) = rule.strip_prefix("@import") {
-            let import = import.trim_start();
-            let import = import.strip_prefix("url(").unwrap_or(import).trim_start().trim_start_matches(['"', '\'']);
-            sheets.extend(import.split(['"', '\'', ')']).next().map(|href| join(path, href.trim_end())));
-        } else if !rule.starts_with("@charset") {
-            return sheets;
-        }
-        rest = after.trim_start();
-    }
 }
 
 /// The name of a tag without its namespace prefix. A `dc:` name keeps it, apart from the package's own tags.
@@ -569,10 +509,12 @@ mod tests {
             <item id="s0" href="0/s.css" media-type="text/css"/><item id="s1" href="1/s.css" media-type="text/css"/><item id="s2" href="1/all.css" media-type="text/css"/>
             </manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="d"/></spine></package>"#;
         let body = "<body><p class='x'>One</p><p class='y'>Two</p></body>";
-        let linked = |href: &str| format!("<html><head><link href='{href}' rel='stylesheet'/></head>{body}</html>");
+        let template = "<!-- <body> --><link href='t.xpgt' rel='stylesheet' type='application/vnd.adobe-page-template+xml'/>";
+        let linked = |href: &str| format!("<html><head>{template}<link href='{href}' rel='stylesheet'/></head>{body}</html>");
         let book = read(&epub(&[
             ("META-INF/container.xml", CONTAINER),
             ("OEBPS/content.opf", opf),
+            ("OEBPS/0/t.xpgt", "<ade:template></ade:template>"),
             ("OEBPS/0/s.css", ".x { font-style: italic }"),
             ("OEBPS/1/s.css", ".x { text-align: center } .y { display: none }"),
             ("OEBPS/1/all.css", "@charset 'utf-8'; /* both */ @import url(\"../0/s.css\");\n@import 's.css'; @import 'all.css'; .y { display: block }"),

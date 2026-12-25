@@ -2,7 +2,7 @@
 //! whose next records hold one long run of HTML, compressed a record at a time.
 
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta, TocEntry, read_parts, unread};
+use super::{Book, Chapter, ImageStore, Meta, TocEntry, read_parts, sheets, unread};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -266,13 +266,17 @@ impl Huff {
 pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let file = File::parse(&bytes)?;
     let raw = file.text()?;
-    // In a KF8 file the style sheets follow the text in the same stream; a table says where.
-    let flow = (0..file.starts.len()).filter_map(|i| file.record(i)).find(|r| r.starts_with(b"FDST")).and_then(|fdst| be32(fdst, be32(fdst, 4)? + 4));
-    let kf8 = flow.is_some();
-    let (body, sheets) = raw.split_at(flow.unwrap_or(raw.len()).min(raw.len()));
+    // In a KF8 file the style sheets follow the text in the same stream; a table says where each one is.
+    let table = (0..file.starts.len()).filter_map(|i| file.record(i)).find(|r| r.starts_with(b"FDST"));
+    let flow = |number: u32| {
+        let at = be32(table?, 4)? + 8 * number as usize;
+        Some((be32(table?, at)?, be32(table?, at + 4)?))
+    };
+    let end = flow(0).map(|(_, end)| end);
+    let kf8 = end.is_some();
+    let body = &raw[..end.unwrap_or(raw.len()).min(raw.len())];
     let text = decode_bytes(body, file.utf8);
     let valid_utf8 = file.utf8 && matches!(text, Cow::Borrowed(_));
-    let styles = if sheets.is_empty() { html::Styles::default() } else { html::Styles::parse(&decode_bytes(sheets, file.utf8)) };
     let first = |kind: u32| file.exth(kind).next().unwrap_or_default();
     let meta = Meta {
         title: Some(first(EXTH_TITLE)).filter(|t| !t.is_empty()).unwrap_or_else(|| file.name.clone()),
@@ -284,12 +288,17 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         ..Meta::default()
     };
     let cover = file.exth.iter().find(|(kind, _)| *kind == EXTH_COVER).and_then(|(_, value)| be32(value, 0)).and_then(|at| file.record(file.first_image.checked_add(at)?));
-    let ranges = parts(&text, kf8);
-    let read: Vec<(usize, html::Parsed)> = read_parts(&ranges, |&(from, to)| html::read_with(&text[from..to], &styles, |name| name))
+    let sheet_named: fn(&str, &str) -> String = |_, address| address.to_string();
+    let pages: Vec<(usize, &str, Vec<String>)> = parts(&text, kf8)
         .into_iter()
-        .zip(&ranges)
-        .map(|(parsed, &(from, _))| (from, parsed.unwrap_or_else(unread)))
+        .map(|(from, to)| (from, &text[from..to], if kf8 { sheets::linked(&text[from..to], "", sheet_named) } else { Vec::new() }))
         .collect();
+    let styles = sheets::styles(pages.iter().map(|(.., linked)| linked.as_slice()), sheet_named, |name| {
+        let (from, to) = flow(u32::from_str_radix(name.strip_prefix("kindle:flow:")?.split('?').next()?, 32).ok()?)?;
+        Some(decode_bytes(raw.get(from..to)?, file.utf8).into_owned())
+    });
+    let parsed = read_parts(&pages, |(_, page, linked)| html::read_with(page, &styles[linked.as_slice()], |name| name));
+    let read: Vec<(usize, html::Parsed)> = pages.iter().zip(parsed).map(|((from, ..), parsed)| (*from, parsed.unwrap_or_else(unread))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     let images = ImageStore::mobi(file.first_image, file.starts.iter().map(|&s| s as u64).collect(), bytes.len() as u64);
     // An old file has no style sheet and indents its paragraphs, as Mobipocket did.
@@ -580,6 +589,28 @@ mod tests {
         let kf8 = "<?xml?><html><body></body></html><p>one</p><html><body></body></html><p>two</p>";
         let cut: Vec<_> = parts(kf8, true).into_iter().map(|(a, b)| &kf8[a..b]).collect();
         assert_eq!(cut, ["<?xml?>", "<html><body></body></html><p>one</p>", "<html><body></body></html><p>two</p>"]);
+    }
+
+    #[test]
+    fn a_kf8_page_gets_only_the_style_sheets_it_links() {
+        let page = |sheets: &str| format!("<html><head>{sheets}</head><body></body></html><p class='x'>One</p><p class='y'>Two</p>");
+        let link = |number: usize| format!("<link href='kindle:flow:000{number}?mime=text/css' rel='stylesheet' type='text/css'/>");
+        let text = [page(&link(1)), page(&link(2)), page(&link(3)), page("")].concat();
+        let flows = [text.as_str(), ".x { font-style: italic }", ".x { text-align: center } .y { display: none }", "@import url(kindle:flow:0001?mime=text/css); .x { text-align: center }"];
+        let mut table = [b"FDST".as_slice(), &12u32.to_be_bytes(), &4u32.to_be_bytes()].concat();
+        let mut at = 0;
+        for flow in flows {
+            table.extend((at as u32).to_be_bytes());
+            at += flow.len();
+            table.extend((at as u32).to_be_bytes());
+        }
+        let mut file = mobi(&[flows.concat().as_bytes(), &table], 0, 65001);
+        // The table is not a record of the text.
+        let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
+        file[head + 9] = 1;
+        let book = read(file).unwrap();
+        let looks: Vec<_> = book.chapters.iter().map(|c| (c.blocks.len(), !c.blocks[0].marks.is_empty(), c.blocks[0].align == html::Align::Center)).collect();
+        assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, false, false)]);
     }
 
     #[test]
