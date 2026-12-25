@@ -225,7 +225,7 @@ pub fn view(s: &App) -> Option<El> {
             .gap(4.0)
             .children(found.iter().map(|book| result(find, book, &p)))
             .scroll(ScrollSpec::default())
-            .grow(1.0)
+            .shrink()
             .min_h(0.0),
     };
     let head = row().gap(12.0).center_y().child(field).child(search);
