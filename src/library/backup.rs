@@ -838,7 +838,7 @@ fn run_within(limit: Duration, root: &Path, program: &str, args: &[&str]) -> Res
         command.env("PATH", path);
     }
     // The user does not see a question in the terminal, so git and ssh must fail and not ask.
-    command.env("GIT_TERMINAL_PROMPT", "0").env("SSH_ASKPASS", "/usr/bin/false").env("SSH_ASKPASS_REQUIRE", "force");
+    command.env("LANGUAGE", "en").env("GIT_TERMINAL_PROMPT", "0").env("SSH_ASKPASS", "/usr/bin/false").env("SSH_ASKPASS_REQUIRE", "force");
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let child = command.spawn().map_err(|e| format!("Could not run {program}: {e}"))?;
