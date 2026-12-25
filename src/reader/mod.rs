@@ -1127,6 +1127,13 @@ mod tests {
             assert_eq!(r.page_counts(0).1, pages * 2);
             r.go(Place { chapter: 0, block: 1, offset: 0 });
             assert_eq!(r.local_page(r.place), pages);
+
+            let rows = (spread.height * pages as f32 / (r.look.line() * 0.8).round()) as usize + 1;
+            let blocks = vec![crate::book::html::Block { text: vec!["whale"; rows].join("\n"), small: true, ..Default::default() }];
+            r = Reader::new(&lib, row.clone(), Book { chapters: vec![crate::book::Chapter { title: String::new(), blocks }], ..Book::default() }, Place::default(), None);
+            r.window.set((width, 700.0));
+            r.retype();
+            assert_eq!(r.reading().0, 1.0);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

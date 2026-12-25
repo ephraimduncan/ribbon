@@ -234,8 +234,8 @@ impl Laid {
 pub struct Column {
     pub blocks: Vec<Laid>,
     pub tops: Vec<f32>,
-    /// Where the last words or picture end, without the space below them.
-    pub height: f32,
+    /// The top of the last line or picture. The space after it holds nothing to turn to.
+    pub last: f32,
 }
 
 impl Column {
@@ -243,7 +243,7 @@ impl Column {
         if page <= 0.0 || !page.is_finite() {
             return 1;
         }
-        ((self.height / page).ceil() as usize).max(1)
+        ((self.last + 0.5) / page) as usize + 1
     }
 
     pub fn page_of(&self, block: usize, offset: usize, line: f32, page: f32) -> usize {
@@ -251,7 +251,7 @@ impl Column {
             return 0;
         }
         let Some(laid) = self.blocks.get(block) else { return 0 };
-        (((self.tops[block] + laid.line_top(offset, line) + 0.5) / page).max(0.0) as usize).min(self.pages(page) - 1)
+        (((self.tops[block] + laid.line_top(offset, line)).min(self.last) + 0.5) / page).max(0.0) as usize
     }
 
     pub fn at(&self, y: f32, line: f32) -> (usize, usize) {
@@ -1117,7 +1117,6 @@ impl Flow {
             let grid = ty.line;
             let small_line = ty.small().line;
             let apart_space = self.space();
-            let page = ty.page;
             for (ch, slot) in self.columns.iter_mut().enumerate() {
                 let Some(col_rc) = slot else { continue };
                 let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. } | Shape::Missing { .. }));
@@ -1162,7 +1161,7 @@ impl Flow {
                     }
                     apply_spacing(chapter_blocks, &mut blocks, self.indented, apart_space);
                 }
-                *slot = Some(Rc::new(stack_blocks(blocks, page)));
+                *slot = Some(Rc::new(stack_blocks(blocks, ty)));
             }
             return;
         }
@@ -1207,7 +1206,7 @@ impl Flow {
             let label = &book.chapters[chapter].blocks[0];
             blocks[0] = with_cache(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
         }
-        let column = Rc::new(stack_blocks(blocks, self.ty.page));
+        let column = Rc::new(stack_blocks(blocks, self.ty));
         if let Some(slot) = self.columns.get_mut(chapter) {
             *slot = Some(column.clone());
             self.page_prefix.clear();
@@ -1509,7 +1508,7 @@ impl Flow {
         let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
         let scale = widest.min((ty.tallest - air).max(1.0) / height).clamp(0.0, 2.0);
         let (width, height) = ((width * scale).round().max(1.0), (height * scale).round().max(1.0));
-        framed(Shape::Picture { name: name.to_string(), width, height }, height, air, ty.line)
+        Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + air)
     }
 
     fn missing_picture(&self, alt: &str, caption: bool, ts: &mut TextSystem) -> Laid {
@@ -1520,14 +1519,9 @@ impl Flow {
             words.push_str(word);
         }
         let height = ts.layout_rich(&words, &[], ty.caption(), 1.0, Some(ty.column)).height();
-        framed(Shape::Missing { words }, height, if caption { ty.line } else { 2.0 * ty.line }, ty.line)
+        let air = if caption { ty.line } else { 2.0 * ty.line };
+        Laid::bare(Shape::Missing { words }, (height / ty.line).ceil() * ty.line + air)
     }
-}
-
-/// A block with one line of space above what it shows, and the rest of `air` below.
-fn framed(shape: Shape, shown: f32, air: f32, line: f32) -> Laid {
-    let height = (shown / line).ceil() * line + air;
-    Laid { air: height - line - shown, ..Laid::bare(shape, height) }
 }
 
 fn link_target(link: &crate::book::html::Link) -> Option<String> {
@@ -1731,11 +1725,11 @@ fn lay_opening_cached(
 ) -> Laid {
     let hang = (from.hang * style.size).min(column / 3.0);
     let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
-    let (height, air) = if title.is_empty() {
+    let height = if title.is_empty() {
         if let Some(blocks) = out_blocks {
             blocks.push(MeasuredBlock::Other);
         }
-        (label_height, 0.0)
+        label_height
     } else {
         let avail = column - hang;
         let title_height = match cached {
@@ -1754,8 +1748,7 @@ fn lay_opening_cached(
                 h
             }
         };
-        let height = ((label_height + title_height + TITLE_FOOT) / line).ceil() * line;
-        (height, height - label_height - title_height)
+        ((label_height + title_height + TITLE_FOOT) / line).ceil() * line
     };
     let start = from.text.len().saturating_sub(title.len());
     let italic = from
@@ -1764,7 +1757,7 @@ fn lay_opening_cached(
         .filter(|mark| mark.italic && mark.range.end > start)
         .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
         .collect();
-    Laid { air, ..Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height) }
+    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
 }
 
 fn all_spaces_regular(text: &str, skip: usize, block_faces: &[(Range<usize>, Face)]) -> bool {
@@ -1958,25 +1951,25 @@ fn break_multi_from_words(
     lines
 }
 
-fn stack_blocks(blocks: Vec<Laid>, page: Option<f32>) -> Column {
+fn stack_blocks(blocks: Vec<Laid>, ty: Type) -> Column {
     let mut tops = Vec::with_capacity(blocks.len());
-    let mut top: f32 = 0.0;
     let mut height: f32 = 0.0;
+    let mut last: f32 = 0.0;
     for laid in &blocks {
         let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Missing { .. } | Shape::Opening { .. });
-        if let Some(page) = page {
-            let used = top % page;
+        if let Some(page) = ty.page {
+            let used = height % page;
             if whole && used > 0.5 && used + laid.height > page + 0.5 {
-                top += page - used;
+                height += page - used;
             }
         }
-        tops.push(top);
-        top += laid.height;
+        tops.push(height);
         if laid.shape != Shape::Gap {
-            height = top - laid.air;
+            last = height + laid.line_top(laid.last_line_start(), ty.line);
         }
+        height += laid.height;
     }
-    Column { blocks, tops, height }
+    Column { blocks, tops, last }
 }
 
 pub fn labels_next(book: &Book, chapter: usize) -> bool {
@@ -2355,7 +2348,7 @@ mod tests {
             let a = reused.column(&book, 0, &mut |_| None);
             let b = fresh.column(&book, 0, &mut |_| None);
             assert_eq!(a.tops, b.tops);
-            assert_eq!(a.height, b.height);
+            assert_eq!(a.last, b.last);
             assert_eq!(a.blocks.len(), b.blocks.len());
             for (i, (la, lb)) in a.blocks.iter().zip(&b.blocks).enumerate() {
                 assert_eq!(la.lines, lb.lines);
