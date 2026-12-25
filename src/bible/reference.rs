@@ -46,7 +46,8 @@ enum Style {
 fn passages(text: &str, book: usize, named: &Book) -> Option<Vec<(usize, Passage)>> {
     let mut scan = Scan(text);
     scan.name(named)?;
-    let full = text[..text.len() - scan.0.len()].rsplit(' ').next().is_some_and(|name| named.name.ends_with(name));
+    let last_word = named.name.rsplit(' ').next().unwrap_or(named.name).to_ascii_lowercase();
+    let full = text[..text.len() - scan.0.len()].to_ascii_lowercase().ends_with(&last_word);
     let point = scan.eat(&["."]);
     let ends_sentence = scan.spaces() && point && full;
     let mut style = if scan.0.starts_with(|c: char| c.is_ascii_digit()) { Style::Colon } else { Style::Roman };
@@ -64,8 +65,8 @@ fn passages(text: &str, book: usize, named: &Book) -> Option<Vec<(usize, Passage
         Some((chapter, Some(verse)))
     });
     let (chapter, verse) = with_verse.or_else(|| {
+        (!ends_sentence).then_some(())?;
         if named.chapters == 1 {
-            (!ends_sentence).then_some(())?;
             scan.verse_word();
             return Some((1, Some(scan.verse_alone(book, 1)?)));
         }
@@ -402,6 +403,12 @@ mod tests {
             ("Read Acts 2.\n3. Who spoke first?", &["Acts 2"]),
             ("John 3:16, 17. 3 more", &["John 3:16–17"]),
             ("Read Jude. 3 men came.", &[]),
+            ("Read JUDE. 3 men came.", &[]),
+            ("Read 2 John. 3 men came.", &[]),
+            ("Read 2\u{a0}John. 3 men came.", &[]),
+            ("Read Mark. 5 men came.", &[]),
+            ("Mark. 5:30", &["Mark 5:30"]),
+            ("Rom. 8", &["Romans 8"]),
             ("Phlm. 6", &["Philemon 1:6"]),
             ("John 3 .16", &["John 3:16"]),
         ] {
