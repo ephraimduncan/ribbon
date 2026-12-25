@@ -2,7 +2,7 @@
 //! whose next records hold one long run of HTML, compressed a record at a time.
 
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta, TocEntry, read_parts, sheets, unread};
+use super::{Book, Chapter, ImageStore, Meta, TocEntry, read_parts, sheets, unread, year};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -282,7 +282,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         title: Some(first(EXTH_TITLE)).filter(|t| !t.is_empty()).unwrap_or_else(|| file.name.clone()),
         author: file.exth(EXTH_AUTHOR).collect::<Vec<_>>().join(", "),
         description: html::squash(&html::blocks(&first(EXTH_DESCRIPTION)).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
-        published: first(EXTH_DATE).chars().take(4).collect(),
+        published: year(&first(EXTH_DATE)),
         language: first(EXTH_LANGUAGE),
         tags: file.exth(EXTH_SUBJECT).collect(),
         ..Meta::default()

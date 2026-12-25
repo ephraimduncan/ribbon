@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Block, Book, Chapter, Kind, Meta, TocEntry, UNREAD, inline_picture, read_parts, sheets, unread};
+use super::{Block, Book, Chapter, Kind, Meta, TocEntry, UNREAD, inline_picture, read_parts, sheets, unread, year};
 use crate::hash::FastMap;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::borrow::Cow;
@@ -169,6 +169,7 @@ impl Package {
         let mut field: Option<(String, Option<String>, String)> = None;
         let mut creators: Vec<(String, String, String)> = Vec::new();
         let mut roles: FastMap<String, String> = FastMap::default();
+        let mut dates: Vec<(String, String)> = Vec::new();
         for token in html::tokens(opf) {
             let tag = match token {
                 Token::Tag(tag) => tag,
@@ -190,7 +191,7 @@ impl Package {
                 }
                 continue;
             }
-            if let Some((field, refines, text)) = field.take() {
+            if let Some((field, about, text)) = field.take() {
                 let value = html::squash(&text);
                 match field.as_str() {
                     _ if value.is_empty() => {}
@@ -205,11 +206,11 @@ impl Package {
                         }
                     }
                     "dc:description" => p.meta.description = html::squash(&html::blocks(&value).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
-                    "dc:date" if p.meta.published.is_empty() => p.meta.published = value.chars().take(4).collect(),
+                    "dc:date" if !year(&value).is_empty() => dates.push((about.unwrap_or_default(), year(&value))),
                     "dc:language" if p.meta.language.is_empty() => p.meta.language = value,
                     "dc:subject" => p.meta.tags.push(value),
                     "role" => {
-                        if let Some(target) = refines.filter(|r| !r.is_empty()) {
+                        if let Some(target) = about.filter(|r| !r.is_empty()) {
                             roles.insert(target, value);
                         }
                     }
@@ -251,12 +252,15 @@ impl Package {
                         creators.push((id.clone().unwrap_or_default(), role.clone().unwrap_or_default(), String::new()));
                     }
                     if !tag.empty {
-                        field = Some((name.to_string(), id, String::new()));
+                        let about = if name == "dc:date" { tag.attr("opf:event").or_else(|| tag.attr("event")) } else { id };
+                        field = Some((name.to_string(), about, String::new()));
                     }
                 }
                 _ => {}
             }
         }
+        let published = dates.iter().find(|(event, _)| event.contains("publication")).or_else(|| dates.iter().find(|(event, _)| !matches!(event.as_str(), "modification" | "conversion")));
+        p.meta.published = published.map(|(_, year)| year.clone()).unwrap_or_default();
         for (id, role, _) in &mut creators {
             if !id.is_empty()
                 && let Some(refined) = roles.get(id.as_str())
@@ -490,6 +494,29 @@ mod tests {
     #[test]
     fn the_first_language_is_that_of_the_book() {
         assert_eq!(meta("<dc:language>en</dc:language><dc:language>la</dc:language>").language, "en");
+    }
+
+    #[test]
+    fn the_year_is_that_of_the_publication() {
+        let date = |date: &str| format!("<dc:date>{date}</dc:date>");
+        let event = |event: &str, date: &str| format!("<dc:date opf:event='{event}'>{date}</dc:date>");
+        let cases = [
+            (date("1851-10-18"), "1851"),
+            (date("c1997"), "1997"),
+            (date("19/05/2004"), "2004"),
+            (date("20040519"), "2004"),
+            (date("0101-01-01T00:00:00+00:00"), ""),
+            (date("0100-12-31T17:00:00+00:00"), ""),
+            (date("spring") + &date("1999"), "1999"),
+            (event("modification", "2016-08-18") + &event("publication", "2003-07-01"), "2003"),
+            (event("modification", "2016-08-18") + &date("2003"), "2003"),
+            (event("creation", "2001") + &event("publication", "2003"), "2003"),
+            (event("creation", "2001"), "2001"),
+            (event("modification", "2016-08-18"), ""),
+        ];
+        for (source, year) in cases {
+            assert_eq!(meta(&source).published, year, "{source}");
+        }
     }
 
     #[test]

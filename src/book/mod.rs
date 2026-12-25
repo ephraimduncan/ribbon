@@ -318,6 +318,12 @@ fn dimensions_from_reader<R: Read>(reader: &mut R, hint: usize) -> Option<(f32, 
     dimensions_from_bytes(&buf)
 }
 
+/// The year in a date of any form. Calibre writes the year 101 for a book without a date, which a time zone can move to 100.
+fn year(date: &str) -> String {
+    let digits = date.split(|c: char| !c.is_ascii_digit()).find(|run| matches!(run.len(), 4 | 8));
+    digits.map(|run| &run[..4]).filter(|year| !matches!(*year, "0000" | "0100" | "0101")).unwrap_or_default().to_string()
+}
+
 pub fn label_of(heading: &str) -> (&str, &str) {
     match heading.split_once('\n') {
         Some((first, name)) if numbers_a_part(first) => (first, name),

@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta, read_parts, unread};
+use super::{Book, Chapter, ImageStore, Meta, read_parts, unread, year};
 use crate::hash::FastMap;
 use base64::Engine;
 use std::borrow::Cow;
@@ -151,7 +151,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                     (Some("last-name"), Some("author" | "translator")) => person[2] = value,
                     (Some("genre"), _) => meta.tags.push(value.replace('_', " ")),
                     (Some("lang"), _) => meta.language = value,
-                    (Some("date"), _) => meta.published = value.chars().filter(char::is_ascii_digit).take(4).collect(),
+                    (Some("date"), _) => meta.published = year(&value),
                     _ if path.iter().any(|p| p == "annotation") => {
                         if !meta.description.is_empty() {
                             meta.description.push(' ');
