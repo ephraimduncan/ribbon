@@ -132,6 +132,7 @@ struct TagAttrs<'a> {
     alt: Option<&'a str>,
     width: Option<&'a str>,
     size: Option<&'a str>,
+    kind: Option<&'a str>,
     value: Option<&'a str>,
 }
 
@@ -162,6 +163,8 @@ impl<'a> TagAttrs<'a> {
                         out.name = Some(v);
                     } else if k.eq_ignore_ascii_case("size") && out.size.is_none() {
                         out.size = Some(v);
+                    } else if k.eq_ignore_ascii_case("type") && out.kind.is_none() {
+                        out.kind = Some(v);
                     }
                 }
                 5 => {
@@ -550,7 +553,21 @@ pub struct Style {
     above: Option<f32>,
     below: Option<f32>,
     height: Option<f32>,
+    list: Option<Marker>,
     inherit: u8,
+}
+
+/// What stands before an item of a list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Marker {
+    None,
+    Bullet,
+    Number,
+    Letter,
+    Capital,
+    Greek,
+    Roman,
+    RomanCapital,
 }
 
 /// The properties that a rule can take from the element around, against the rules before it.
@@ -559,6 +576,7 @@ const BOLD: u8 = 2;
 const ALIGN: u8 = 4;
 const UPPER: u8 = 8;
 const INDENT: u8 = 16;
+const LIST: u8 = 32;
 
 /// What a rule or a `style` attribute declares, with the `!important` part of it on its own.
 #[derive(Clone, Copy, Default)]
@@ -588,6 +606,8 @@ enum Display {
     Inline,
     InlineBlock,
     Block,
+    /// A block with the marker of a list item.
+    Item,
     /// A block that floats at the start of a paragraph: a drop cap, or a note beside the text.
     Float,
     None,
@@ -614,6 +634,7 @@ impl Style {
             above: later.above.or(self.above),
             below: later.below.or(self.below),
             height: later.height.or(self.height),
+            list: later.list.or(self.list.filter(|_| kept(LIST))),
             inherit: self.inherit | later.inherit,
         }
     }
@@ -998,15 +1019,82 @@ fn declared(body: &str) -> Declared {
                     "inherit" => Some(Display::Inherit),
                     "inline" | "initial" | "unset" | "contents" => Some(Display::Inline),
                     value if value.contains("inline") => Some(Display::InlineBlock),
+                    value if value.contains("list-item") => Some(Display::Item),
                     value if value.starts_with("ruby") => Some(Display::Inline),
                     value if BLOCKS.iter().any(|kind| value.starts_with(kind)) => Some(Display::Block),
                     _ => style.display,
                 }
             }
+            "list-style-type" => style.list = marker(value).or(style.list),
+            "list-style" => {
+                let known = value.split_whitespace().filter_map(marker).reduce(|one, other| if one == Marker::None { other } else { one });
+                let plain = value.contains("url(") || value.split_whitespace().all(|word| matches!(word, "inside" | "outside"));
+                style.list = if plain { Some(Marker::Bullet) } else { known.or(style.list) };
+            }
             _ => {}
         }
     }
     all
+}
+
+fn marker(value: &str) -> Option<Marker> {
+    Some(match value {
+        "none" => Marker::None,
+        "disc" | "circle" | "square" | "initial" => Marker::Bullet,
+        "decimal" | "decimal-leading-zero" => Marker::Number,
+        "lower-alpha" | "lower-latin" => Marker::Letter,
+        "upper-alpha" | "upper-latin" => Marker::Capital,
+        "lower-greek" => Marker::Greek,
+        "lower-roman" => Marker::Roman,
+        "upper-roman" => Marker::RomanCapital,
+        _ => return None,
+    })
+}
+
+/// The `type` attribute of a list or an item, where `a` and `A` are not the same.
+fn marker_type(value: &str) -> Option<Marker> {
+    match value.trim() {
+        "1" => Some(Marker::Number),
+        "a" => marker("lower-alpha"),
+        "A" => marker("upper-alpha"),
+        "i" => marker("lower-roman"),
+        "I" => marker("upper-roman"),
+        value => marker(&value.to_ascii_lowercase()),
+    }
+}
+
+impl Marker {
+    fn write(self, number: u32) -> String {
+        match self {
+            Marker::None => String::new(),
+            Marker::Bullet => "• ".into(),
+            Marker::Letter | Marker::Capital | Marker::Greek if number > 0 => {
+                let alphabet = match self {
+                    Marker::Letter => "abcdefghijklmnopqrstuvwxyz",
+                    Marker::Capital => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                    _ => "αβγδεζηθικλμνξοπρστυφχψω",
+                };
+                let count = alphabet.chars().count() as u32;
+                let (mut letters, mut left) = (Vec::new(), number);
+                while left > 0 {
+                    letters.extend(alphabet.chars().nth(((left - 1) % count) as usize));
+                    left = (left - 1) / count;
+                }
+                format!("{}. ", letters.iter().rev().collect::<String>())
+            }
+            Marker::Roman | Marker::RomanCapital if (1..4000).contains(&number) => {
+                let (mut roman, mut left) = (String::new(), number);
+                for (worth, sign) in [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")] {
+                    while left >= worth {
+                        roman += sign;
+                        left -= worth;
+                    }
+                }
+                format!("{}. ", if self == Marker::Roman { roman } else { roman.to_uppercase() })
+            }
+            _ => format!("{number}. "),
+        }
+    }
 }
 
 /// The style that takes a property from the element around, if CSS passes that property down.
@@ -1019,6 +1107,7 @@ fn inherited(name: &str) -> Option<Style> {
         "text-align" => (ALIGN, None),
         "text-transform" => (UPPER, None),
         "text-indent" => (INDENT, None),
+        "list-style" | "list-style-type" => (LIST, None),
         _ => return None,
     };
     Some(Style { inherit, size, ..Style::default() })
@@ -1028,7 +1117,7 @@ const PAGE_WIDTH: f32 = 30.0;
 const PAGE_HEIGHT: f32 = 42.0;
 const SIZES: Range<f32> = 0.3..6.0;
 /// How the block kinds of `display` start. The last one is for the names of a single browser.
-const BLOCKS: [&str; 7] = ["block", "flow", "list-item", "table", "flex", "grid", "-"];
+const BLOCKS: [&str; 6] = ["block", "flow", "table", "flex", "grid", "-"];
 
 fn length_or_auto(value: &str) -> Option<f32> {
     if value == "auto" { Some(0.0) } else { length(value) }
@@ -1320,6 +1409,8 @@ struct Builder<'a, 's> {
     lists: Vec<List>,
     marker: String,
     marked: usize,
+    /// Whether the next block starts an item of the innermost list.
+    item: bool,
     margin: f32,
     spacer: f32,
     padded: bool,
@@ -1329,7 +1420,7 @@ struct Builder<'a, 's> {
 
 #[derive(Default)]
 struct List {
-    number: Option<u32>,
+    number: u32,
     items: Vec<usize>,
 }
 
@@ -1374,6 +1465,7 @@ impl<'a, 's> Builder<'a, 's> {
             lists: Vec::new(),
             marker: String::new(),
             marked: 0,
+            item: false,
             margin: 0.0,
             spacer: 0.0,
             padded: false,
@@ -1421,6 +1513,14 @@ impl<'a, 's> Builder<'a, 's> {
             // Old Mobipocket files size their headings with `<font size="5">`.
             "font" => Style { size: attrs.size.and_then(decode_attr).and_then(|size| font_step(&size)).map(Size::Fixed), ..Style::default() },
             "img" | "image" => Style { wide: Some(attrs.width == Some("100%")), ..Style::default() },
+            "ul" | "ol" | "li" => {
+                let usual = match name {
+                    "ul" => Some(Marker::Bullet),
+                    "ol" => Some(Marker::Number),
+                    _ => None,
+                };
+                Style { list: attrs.kind.and_then(marker_type).or(usual), align, ..Style::default() }
+            }
             _ => Style { align, ..Style::default() },
         };
         let inline = attrs.style.and_then(decode_attr).map_or_else(Declared::default, |s| declared(&s));
@@ -1428,6 +1528,10 @@ impl<'a, 's> Builder<'a, 's> {
         let mut style = own.over(sheet.plain).over(inline.plain).over(sheet.important).over(inline.important);
         if style.display == Some(Display::Inherit) {
             style.display = self.open.last().map(|outer| outer.display.unwrap_or(if outer.block { Display::Block } else { Display::Inline }));
+        }
+        let item = matches!(style.display, None | Some(Display::Item));
+        if style.display == Some(Display::Item) {
+            style.display = Some(Display::Block);
         }
         // A sheet that sets terms in a line ends the line with `dd:after`, which is not read here.
         let in_line = style.display == Some(Display::Inline) && style.float != Some(true) && !matches!(name, "dt" | "dd");
@@ -1477,15 +1581,16 @@ impl<'a, 's> Builder<'a, 's> {
                 match name.as_bytes() {
                     [b'h', level @ b'1'..=b'6'] if !tag.empty => self.kind = Some(Kind::Heading(level - b'0')),
                     b"li" => {
-                        self.marker = match self.lists.last_mut().and_then(|list| list.number.as_mut()) {
-                            Some(number) => {
-                                *number = attrs.value.and_then(|value| value.trim().parse().ok()).unwrap_or(*number + 1);
-                                format!("{number}. ")
-                            }
-                            None => "• ".to_string(),
-                        };
-                        if tag.empty {
-                            self.marker.clear();
+                        let kind = if item { style.list.or(self.style().list).unwrap_or(Marker::Bullet) } else { Marker::None };
+                        let mut number = 1;
+                        if let Some(list) = self.lists.last_mut().filter(|_| item) {
+                            list.number = attrs.value.and_then(|value| value.trim().parse().ok()).unwrap_or(list.number.saturating_add(1));
+                            number = list.number;
+                        }
+                        self.item = !tag.empty;
+                        self.marker = if tag.empty { String::new() } else { kind.write(number) };
+                        if kind == Marker::None {
+                            style.indent = style.indent.or(self.style().indent).or(Some(0.0));
                         }
                     }
                     _ => {}
@@ -1518,6 +1623,10 @@ impl<'a, 's> Builder<'a, 's> {
                 Some(Display::Block) if !block => self.push_raw('\n'),
                 _ => {}
             }
+            // A list with no markers stands apart from the text only by the space that a browser gives each list.
+            if matches!(name, "ul" | "ol") && self.lists.is_empty() && style.list.or(self.style().list) == Some(Marker::None) {
+                (style.above, style.below) = (style.above.or(Some(1.0)), style.below.or(Some(1.0)));
+            }
             match name {
                 "math" => {
                     self.text(&formula(tag, rest), true);
@@ -1528,8 +1637,7 @@ impl<'a, 's> Builder<'a, 's> {
                 "title" => self.in_title = true,
                 "blockquote" => self.quote += 1,
                 "hgroup" => self.grouped = true,
-                "ul" => self.lists.push(List::default()),
-                "ol" => self.lists.push(List { number: Some(0), ..List::default() }),
+                "ul" | "ol" => self.lists.push(List::default()),
                 _ => {}
             }
             if block {
@@ -1594,6 +1702,7 @@ impl<'a, 's> Builder<'a, 's> {
         }
         if name == "li" {
             self.marker.clear();
+            self.item = false;
         }
         if let Some((_, _, below)) = closed {
             self.margin = self.margin.max(below);
@@ -2049,7 +2158,9 @@ impl<'a, 's> Builder<'a, 's> {
         let links = std::mem::take(&mut self.links);
         let paragraph = self.in_para;
         let marked = std::mem::take(&mut self.marked);
-        if let Some(list) = self.lists.last_mut().filter(|_| marked > 0) {
+        if std::mem::take(&mut self.item)
+            && let Some(list) = self.lists.last_mut()
+        {
             list.items.push(self.out.blocks.len());
         }
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
@@ -2549,6 +2660,31 @@ mod tests {
         let items: Vec<_> = p.blocks.iter().map(|b| (b.text.as_str(), b.marker)).collect();
         assert_eq!(items, [("i. Rudy wins.", 3), ("ii. Kelly wins.", 4), ("3. Third", 3), ("4. Fourth", 3), ("• A. is a letter", 4), ("• Plain", 4)]);
         assert_eq!(p.blocks[0].marks, vec![Mark { range: 8..12, italic: true, bold: false }]);
+    }
+
+    #[test]
+    fn a_list_has_the_markers_of_its_style() {
+        let read = |css: &str, page: &str| blocks_with(page, &Styles::parse(css), |name| name).blocks.into_iter().map(|b| b.text).collect::<Vec<_>>();
+        let items = "<li>One</li><li>Two</li>";
+        for (tag, first, second) in [
+            ("ol", "1. ", "2. "), ("ul", "• ", "• "), ("ol type='a'", "a. ", "b. "), ("ol type='A'", "A. ", "B. "), ("ol type='i'", "i. ", "ii. "), ("ol type='I'", "I. ", "II. "), ("ul type='Square'", "• ", "• "),
+            ("ol style='list-style-type: lower-latin'", "a. ", "b. "), ("ol type='a' style='list-style: upper-roman inside'", "I. ", "II. "), ("ol style='list-style-type: lower-greek'", "α. ", "β. "), ("ul style='list-style: decimal'", "1. ", "2. "),
+            ("ol style='list-style: inside'", "• ", "• "), ("ol style='list-style-type: hebrew'", "1. ", "2. "), ("ul style='list-style: none url(dot.png)'", "• ", "• "), ("ol style='list-style: none square'", "• ", "• "),
+            ("ol style='list-style-type: none'", "", ""), ("ul style='list-style: none outside none'", "", ""), ("ul class='x'", "", ""), ("ul class='y'", "", ""), ("ul class='z'", "• ", "• "),
+        ] {
+            let name = &tag[..2];
+            let css = ".x { list-style: none } .y li { display: block } .z li { display: block } ul.z li { display: list-item }";
+            assert_eq!(read(css, &format!("<{tag}>{items}</{name}>")), [format!("{first}One"), format!("{second}Two")], "{tag}");
+        }
+        assert_eq!(read("ol, ul { list-style: none } ul ul { list-style: inherit }", "<ol><li>1 The Start<ul><li>a<ul><li>b</li></ul></li></ul></li><li>2 The Middle</li></ol>"), ["1 The Start", "a", "b", "2 The Middle"]);
+        assert_eq!(read("ol.x { list-style: none }", "<ol class='x'><li>One<ol><li>a</li></ol></li></ol>"), ["One", "1. a"]);
+        assert_eq!(read("", "<ol type='a'><li value='26'>One</li><li>Two</li><li value='703'>Three</li><li value='0'>Four</li></ol>"), ["z. One", "aa. Two", "aaa. Three", "0. Four"]);
+        assert_eq!(read("", "<ol type='i'><li value='1994'>One</li><li type='1'>Two</li><li value='4000'>Three</li></ol>"), ["mcmxciv. One", "1995. Two", "4000. Three"]);
+        assert_eq!(read("", "<ol><li value='4294967295'>One</li><li>Two</li></ol>"), ["4294967295. One", "4294967295. Two"]);
+        let spaced = |css: &str| blocks_with("<p>One</p><ul><li>Two</li><li>Three</li></ul><p>Four</p>", &Styles::parse(css), |name| name).blocks.iter().map(|b| b.spaced).collect::<Vec<_>>();
+        assert_eq!((spaced("ul { list-style: none }"), spaced("ul { list-style: none; margin: 0 }")), (vec![false, true, false, true], vec![false; 4]));
+        let own = blocks("<ol style='list-style: none'><li>i. One</li><li>ii. Two</li></ol>").blocks;
+        assert_eq!(own.iter().map(|b| (b.text.as_str(), b.marker)).collect::<Vec<_>>(), [("i. One", 3), ("ii. Two", 4)]);
     }
 
     #[test]
