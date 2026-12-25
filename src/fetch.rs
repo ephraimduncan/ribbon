@@ -518,12 +518,12 @@ fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
                 }
                 _ => {}
             },
-            Token::Text(text) if in_cell && aside == 0 => {
+            Token::Text(text) | Token::Literal(text) if in_cell && aside == 0 => {
                 if let Some(cell) = cells.last_mut() {
                     cell.push_str(&html_escape::decode_html_entities(text));
                 }
             }
-            Token::Text(_) => {}
+            Token::Text(_) | Token::Literal(_) => {}
         }
     }
     out

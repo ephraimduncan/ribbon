@@ -79,7 +79,7 @@ pub const TITLE_FOOT: f32 = 38.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    Opening { label: String, title: String, italic: Vec<Range<usize>>, hang: f32 },
+    Opening { label: String, title: String, italic: Vec<Range<usize>>, struck: Vec<Range<usize>>, hang: f32 },
     Heading,
     Text { quote: bool },
     Gap,
@@ -1583,7 +1583,7 @@ fn link_target(link: &crate::book::html::Link) -> Option<String> {
 }
 
 fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mut TextSystem, fonts: &mut FastMap<FaceKey, FontMetrics>) -> Vec<f32> {
-    let item = |block: &Block| block.marker > 0 && matches!(block.kind, Kind::Para | Kind::Quote);
+    let item = |block: &Block| (block.marker > 0 || block.continues) && matches!(block.kind, Kind::Para | Kind::Quote);
     let mut hangs: Vec<f32> = blocks
         .iter()
         .map(|block| {
@@ -1595,16 +1595,21 @@ fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mu
             metrics.measure(ts, block.text[..block.marker].trim_end()) + bty.marker_gap()
         })
         .collect();
-    let mut at = 0;
+    let (mut at, mut hung) = (0, Vec::new());
     for list in blocks.chunk_by(|a, b| item(a) == item(b)) {
         let slice = &mut hangs[at..at + list.len()];
         if item(&list[0]) {
             let mut widest = vec![0.0f32; list.iter().map(|block| block.level + 1).max().unwrap_or(0)];
-            for (block, hang) in list.iter().zip(slice.iter()) {
+            for (block, hang) in list.iter().zip(slice.iter()).filter(|(block, _)| block.marker > 0) {
                 widest[block.level] = widest[block.level].max(*hang);
             }
+            // After a picture in an item, the text goes on where it stood before.
+            hung.resize(hung.len().max(widest.len()), 0.0);
+            for (hung, widest) in hung.iter_mut().zip(widest).filter(|(_, widest)| *widest > 0.0) {
+                *hung = widest;
+            }
             for (block, hang) in list.iter().zip(slice) {
-                *hang = widest[block.level];
+                *hang = hung[block.level];
             }
         }
         at += list.len();
@@ -1664,7 +1669,7 @@ fn lay_text_block(
     let left = if heading { 0.0 } else { (block.level as f32 * ty.indent()).min(ty.column / 4.0) };
     let width = ty.column - left - hang - if quote { 2.0 * ty.indent() } else { 0.0 };
     let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
-    let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
+    let indent = if hang > 0.0 { if skip > 0 || block.continues { 0.0 } else { -hang } } else { indent };
     let base_style = if heading { ty.heading() } else { bty.body() };
     let base_key = FaceKey::of(base_style, bty.family, epoch);
     let has_marks = if heading { block.marks.iter().any(|m| m.italic) } else { !block.marks.is_empty() };
@@ -1784,12 +1789,9 @@ fn lay_opening_cached(
     let hang = (from.hang * style.size).min(column / 3.0);
     let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
     let start = from.text.len().saturating_sub(title.len());
-    let italic: Vec<Range<usize>> = from
-        .marks
-        .iter()
-        .filter(|mark| mark.italic && mark.range.end > start)
-        .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
-        .collect();
+    let within = |range: &Range<usize>| (range.end > start).then(|| range.start.max(start) - start..range.end - start);
+    let italic: Vec<Range<usize>> = from.marks.iter().filter(|mark| mark.italic).filter_map(|mark| within(&mark.range)).collect();
+    let struck = from.struck.iter().filter_map(within).collect();
     let height = if title.is_empty() {
         if let Some(blocks) = out_blocks {
             blocks.push(MeasuredBlock::Other);
@@ -1816,7 +1818,7 @@ fn lay_opening_cached(
         };
         ((label_height + title_height + TITLE_FOOT) / line).ceil() * line
     };
-    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
+    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, struck, hang }, height)
 }
 
 fn all_spaces_regular(text: &str, skip: usize, block_faces: &[(Range<usize>, Face)]) -> bool {
@@ -2239,6 +2241,28 @@ mod tests {
         assert_eq!(&text[15..], "Turonian types—hard");
         let dash = comp.display.find('—').unwrap();
         assert_eq!(&text[comp.source_at(dash)..comp.source_at(dash + '—'.len_utf8())], "—");
+    }
+
+    #[test]
+    fn a_later_paragraph_of_a_list_item_stands_below_its_text() {
+        let block = |text: &str, marker: usize, continues: bool| Block { text: text.into(), marker, continues, ..Block::default() };
+        let picture = Block { kind: Kind::Image, ..Block::default() };
+        let blocks = vec![block("9. One", 3, false), block("More", 0, true), block("10. Two", 4, false), picture, block("Last", 0, true), block("After", 0, false)];
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 500.0, justify: false, page: None, tallest: 600.0 };
+        let column = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+        let at = |i: usize| (column.blocks[i].hang, column.blocks[i].indent);
+        assert!(at(0).0 > 0.0);
+        assert_eq!([at(1), at(2), at(4)], [at(0); 3]);
+        assert_eq!(at(5), (0.0, 0.0));
+
+        let inner = Block { level: 1, ..block("• In", 4, false) };
+        let blocks = vec![block("10. One", 4, false), inner.clone(), block("More", 0, true), inner, Block { kind: Kind::Image, ..Block::default() }, block("Last", 0, true)];
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let column = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+        let at = |i: usize| (column.blocks[i].left, column.blocks[i].hang, column.blocks[i].indent);
+        assert_eq!([at(2), at(5)], [at(0); 2]);
+        assert!(at(1).0 > 0.0 && at(1).1 < at(0).1);
     }
 
     #[test]

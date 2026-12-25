@@ -385,7 +385,7 @@ fn books(page: &str) -> Vec<Book> {
                 }
                 _ => {}
             },
-            Token::Text(text) => {
+            Token::Text(text) | Token::Literal(text) => {
                 if let (Some(field), Some(book)) = (field, &mut current) {
                     match field {
                         "title" => book.title.push_str(text),

@@ -17,7 +17,9 @@ encoding_rs = "0.8.44"
 flate2 = "1.1.11"
 html-escape = "0.3.1"
 hyphenation = { version = "0.8.4", features = ["embed_en-us"] }
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+ring = "0.17.14"
 rune = { git = "https://github.com/anomalyco/rune", rev = "8bc2c67995066d9444b9c8fce3952bf454a41eba", features = ["native-file-dialog"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
