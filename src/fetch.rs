@@ -484,10 +484,11 @@ fn word_set(text: &str) -> BTreeSet<String> {
     words(&fold(text)).map(String::from).collect()
 }
 
-/// Thai and Hindi words have marks that are not letters.
+/// Thai and Hindi words have marks that are not letters, and Sinhala words also have joiners.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     let kinds = CodePointMapData::<GeneralCategory>::new();
-    text.split(move |c: char| !c.is_alphanumeric() && !GeneralCategoryGroup::Mark.contains(kinds.get(c))).filter(|word| !word.is_empty())
+    let inside = move |c: char| c.is_alphanumeric() || c == '\u{200d}' || GeneralCategoryGroup::Mark.contains(kinds.get(c));
+    text.split(move |c| !inside(c)).filter(|word| word.contains(char::is_alphanumeric))
 }
 
 pub(crate) fn query(text: &str) -> String {
@@ -853,7 +854,8 @@ mod tests {
         assert_eq!(query("Anna Karenina: Tolstoy, Leo"), "Anna+Karenina+Tolstoy+Leo");
         assert_eq!(query("Brontë"), "Bront%C3%AB");
         assert_eq!(query("Bronte\u{308}"), "Bront%C3%AB");
-        for title in ["ข้างหลังภาพ", "เด็ก", "सत्य के प्रयोग"] {
+        assert_eq!(query("I ❤\u{fe0f} Books"), "I+Books");
+        for title in ["ข้างหลังภาพ", "เด็ก", "सत्य के प्रयोग", "ශ්\u{200d}රී ලංකා"] {
             assert_eq!(query(title).split('+').count(), title.split(' ').count(), "{title}");
         }
     }
