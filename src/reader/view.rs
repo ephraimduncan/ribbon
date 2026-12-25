@@ -7,7 +7,7 @@ use crate::hash::FastHasher;
 use crate::library::Library;
 use crate::library::db::{Highlight, Pen, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
-use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, old_style, small_caps, tabular, tracked};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, old_style, small_caps, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
@@ -641,7 +641,9 @@ fn scroll_row(s: &App, i: usize) -> El {
     let p = r.look.palette();
     let line = r.look.line();
     if i == r.rows() {
-        return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).items_center().child(el().w(40.0).h(1.0).fill(p.leader));
+        return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).gap(24.0).items_center()
+            .child(el().w(40.0).h(1.0).fill(p.leader))
+            .children(next_in_series(s, r, &p));
     }
     let (chapter, index) = r.block_of(i);
     let column = r.column(chapter);
@@ -665,6 +667,27 @@ fn scroll_row(s: &App, i: usize) -> El {
     }
     let lead = if index == 0 && chapter > 0 && !labels_next(&r.book, chapter - 1) { 3.0 * line } else { 0.0 };
     row().w_full().pt(lead).justify_center().child(cell)
+}
+
+fn next_in_series(s: &App, r: &Reader, p: &Palette) -> Option<El> {
+    let read = &r.row;
+    if read.series.is_empty() || read.series_index <= 0.0 {
+        return None;
+    }
+    let next = s.data.books.iter().filter(|b| b.series == read.series && b.series_index > read.series_index).min_by(|a, b| a.series_index.total_cmp(&b.series_index))?;
+    let id = next.id;
+    let about = col().max_w(280.0).gap(2.0).pt(2.0)
+        .child(text(format!("Next in {}", next.series)).font(italic(12.0, 16.0)).color(p.label).truncate())
+        .child(text(&next.title).font(face(15.0, 500.0, 20.0)).color(p.ink).w_full().wrap().max_lines(2))
+        .child(text(&next.author).font(face(13.0, 400.0, 18.0)).color(p.label).truncate());
+    Some(ui::pressable(row().key("next-in-series").role("button").label(format!("Open {}, the next book in {}", next.title, next.series)).padding(10.0).gap(16.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+        .child(crate::views::cover(s, next, 56.0, 84.0, false))
+        .child(about))
+        .focus_ring(2.0, 2.0, p.ink)
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            close(s, tx);
+            crate::actions::open(s, id);
+        }))
 }
 
 fn side_panel(r: &Reader, p: &Palette) -> El {

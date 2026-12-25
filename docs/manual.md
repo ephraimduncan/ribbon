@@ -58,6 +58,10 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 
 To stop the zen mode, press Escape or press **Zen** again. Then the window goes out of full screen. Cmd-Shift-F also starts and stops the zen mode. On macOS, the **View** menu has the item **Zen Mode**.
 
+## Series
+
+At the end of a book, the scroll layout shows the next book of the series. A press on that book opens it. Ribbon uses the number of each book in the series. **Edit…** in the menu of a book sets the series and the number.
+
 ## Zoom
 
 Cmd-Plus and Cmd-Minus make all of the window larger or smaller, from 80% to 130%. Cmd-0 sets it back to 100%. On macOS, the **View** menu has the same three items. The text of a book also becomes larger, in addition to the size that you set in the reader. The library keeps the zoom.
