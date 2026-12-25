@@ -15,7 +15,7 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let binaries = binary_offsets_from(bytes, encoding, if encoding.is_ascii_compatible() { binaries_at } else { 0 });
     let secs = sections(&source);
     let parse_section = |section: &&str| {
-        html::blocks_with(section, &html::Styles::default(), |name| match name {
+        html::fb2_blocks(section, |name| match name {
             "title" => "hgroup",
             "emphasis" => "i",
             "strong" => "b",
@@ -116,7 +116,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
     let mut cover = None;
     let mut path: Vec<String> = Vec::new();
     let mut person = [String::new(), String::new(), String::new()];
-    for token in html::tokens(source) {
+    for token in html::fb2_tokens(source) {
         match token {
             Token::Tag(tag) if tag.close => {
                 if matches!(tag.name.as_ref(), "author" | "translator") && path.iter().any(|p| p == "title-info") {
@@ -280,6 +280,16 @@ mod tests {
         assert!(first[1].marks[0].italic);
         assert_eq!(first[2].text, "Inner");
         assert_eq!(book.chapters[1].blocks[1].kind, Kind::Break);
+    }
+
+    #[test]
+    fn a_named_style_keeps_its_words() {
+        let source = r#"<FictionBook><description><title-info><annotation><p>About <style name="title">War and Peace</style> here.</p></annotation></title-info></description>
+            <body><section><p>He read <style name="title">War <emphasis>and</emphasis> Peace</style> twice.</p></section></body></FictionBook>"#;
+        let book = read(source.as_bytes()).unwrap();
+        assert_eq!(book.meta.description, "About War and Peace here.");
+        let line = &book.chapters[0].blocks[0];
+        assert_eq!((line.text.as_str(), line.marks[0].range.clone()), ("He read War and Peace twice.", 12..15));
     }
 
     #[test]

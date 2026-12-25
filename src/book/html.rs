@@ -255,10 +255,16 @@ pub(crate) fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
 pub struct Tokens<'a> {
     src: &'a str,
     at: usize,
+    fb2: bool,
 }
 
 pub fn tokens(src: &str) -> Tokens<'_> {
-    Tokens { src, at: 0 }
+    Tokens { src, at: 0, fb2: false }
+}
+
+/// In a FictionBook, `style` is an inline element around words of the book, not a style sheet.
+pub fn fb2_tokens(src: &str) -> Tokens<'_> {
+    Tokens { src, at: 0, fb2: true }
 }
 
 #[inline]
@@ -390,7 +396,7 @@ impl<'a> Iterator for Tokens<'a> {
             if !close && !empty {
                 let close_needle: Option<&[u8]> = match name.as_ref() {
                     "script" => Some(b"</script"),
-                    "style" => Some(b"</style"),
+                    "style" if !self.fb2 => Some(b"</style"),
                     _ => None,
                 };
                 if let Some(needle) = close_needle {
@@ -995,14 +1001,24 @@ impl Parsed {
 }
 
 pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
-    let mut parsed = read_with(src, styles, rename);
+    settled(read_with(src, styles, rename))
+}
+
+pub fn fb2_blocks(src: &str, rename: impl Fn(&str) -> &str) -> Parsed {
+    settled(read_tokens(fb2_tokens(src), &Styles::default(), rename))
+}
+
+fn settled(mut parsed: Parsed) -> Parsed {
     let usual = usual([&parsed]);
     parsed.settle(&usual);
     parsed
 }
 
 pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
-    let mut all = tokens(src);
+    read_tokens(tokens(src), styles, rename)
+}
+
+fn read_tokens<'a>(mut all: Tokens<'a>, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
     let mut b = Builder::new(styles);
     while let Some(token) = all.next() {
         match token {
