@@ -36,7 +36,9 @@ cat > "$app/Contents/Info.plist" << PLIST
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$(git rev-list --count HEAD)</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.books</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Ribbon uses Finder to move the books that you remove to the Trash.</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -51,5 +53,10 @@ cat > "$app/Contents/Info.plist" << PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$app"
+# The hardened runtime is necessary for a notarization. It stops a request to Finder if the app does not have the entitlement.
+if [ -n "${RIBBON_SIGN:-}" ]; then
+    codesign --force --options runtime --timestamp --entitlements scripts/ribbon.entitlements --sign "$RIBBON_SIGN" "$app"
+else
+    codesign --force --sign - "$app"
+fi
 echo "$app $version"
