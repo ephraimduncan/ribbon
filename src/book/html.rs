@@ -589,6 +589,8 @@ pub struct Block {
     pub hang: f32,
     pub spaced: bool,
     pub unindented: bool,
+    /// Whether an item of a list, which has its marker on an earlier block, goes on in this one.
+    pub continues: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2497,15 +2499,21 @@ impl<'a, 's> Builder<'a, 's> {
         let links = std::mem::take(&mut self.links);
         let paragraph = self.in_para;
         let marked = std::mem::take(&mut self.marked);
-        if std::mem::take(&mut self.item)
-            && let Some(list) = self.lists.last_mut()
-        {
-            list.items.push((self.out.blocks.len(), marked));
+        let mut continues = false;
+        let first = std::mem::take(&mut self.item);
+        if let Some(list) = self.lists.last_mut() {
+            if first {
+                list.items.push((self.out.blocks.len(), marked));
+            } else {
+                let in_item = self.open.iter().rev().find(|open| matches!(open.name.as_ref(), "li" | "ul" | "ol")).is_some_and(|open| open.name == "li");
+                continues = in_item && list.items.last().is_some_and(|&(item, _)| self.out.blocks[item].marker > 0);
+            }
         }
         let numbered = marked == 0 && hang > 0.0 && text.starts_with(|c: char| c.is_ascii_digit());
         let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
         let unindented = style.indent.is_some_and(|indent| indent.abs() <= 0.2);
-        self.place(Block { kind, text, marks, struck, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, ..Block::default() }, raw);
+        continues &= marker == 0 && hang == 0.0;
+        self.place(Block { kind, text, marks, struck, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, continues, ..Block::default() }, raw);
     }
 
     fn keep_own_markers(&mut self, items: &[(usize, usize)]) {
@@ -3031,6 +3039,13 @@ mod tests {
         assert_eq!(kinds("<div><h2><img src='a.png'/></h2>One</div>"), [(Kind::Image, String::new()), para("One")]);
         assert_eq!(kinds("<h2>One<p>Two</p><p>Three</p>"), [title(2, "One"), para("Two"), para("Three")]);
         assert_eq!(kinds("<hgroup><p>One</p><hr/><p>Two</p></hgroup><p>Three</p>"), [title(2, "One\nTwo"), para("Three")]);
+    }
+
+    #[test]
+    fn a_later_paragraph_goes_on_in_its_list_item() {
+        let p = blocks("<ol><li><p>One</p><p>More</p><ul><li>In</li></ul><p>Last</p></li><li>Two</li></ol><p>After</p><ul style='list-style: none'><li><p>A</p><p>B</p></li></ul>");
+        let later: Vec<_> = p.blocks.iter().filter(|block| block.continues).map(|block| block.text.as_str()).collect();
+        assert_eq!(later, ["More", "Last"]);
     }
 
     #[test]
