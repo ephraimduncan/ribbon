@@ -1508,7 +1508,7 @@ impl Flow {
         let spans = wide || width >= ty.column * 0.5;
         let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
         let scale = widest.min((ty.tallest - air).max(1.0) / height).clamp(0.0, 2.0);
-        let (width, height) = ((width * scale).round(), (height * scale).round());
+        let (width, height) = ((width * scale).round().max(1.0), (height * scale).round().max(1.0));
         framed(Shape::Picture { name: name.to_string(), width, height }, height, air, ty.line)
     }
 
@@ -2273,6 +2273,17 @@ mod tests {
             assert_eq!(column.blocks[0].shape, Shape::Missing { words: "Ribbon cannot show this picture: A map of the island".into() });
             assert_eq!(column.blocks[1].shape, Shape::Missing { words: "Ribbon cannot show this picture".into() });
             assert_eq!(column.blocks[0].height, 3.0 * ty.line);
+        }
+    }
+
+    #[test]
+    fn a_very_thin_picture_keeps_a_visible_size() {
+        let picture = Block { kind: Kind::Image, image: Some("rule.png".into()), ..Block::default() };
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![picture] }], ..Book::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: None, tallest: 667.0 };
+        for (size, shown) in [((1400.0, 1.0), (652.0, 1.0)), ((1.0, 1400.0), (1.0, 609.0))] {
+            let column = Flow::new(ty, &book).column(&book, 0, &mut |_| Some(size));
+            assert_eq!(column.blocks[0].shape, Shape::Picture { name: "rule.png".into(), width: shown.0, height: shown.1 });
         }
     }
 
