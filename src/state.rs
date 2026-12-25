@@ -5,7 +5,7 @@ use crate::hash::{FastMap, FastSet};
 use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
-use crate::library::search::{Context, Query, contains_ci};
+use crate::library::search::{Context, Query, column_name, contains_ci, fold};
 use crate::library::text::{Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
@@ -574,7 +574,7 @@ impl App {
         }
         let mut series: Vec<(String, usize)> = by_series.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
         series.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let columns: Vec<(i64, String)> = self.data.columns.iter().map(|c| (c.id, c.name.to_lowercase().replace(' ', "-"))).collect();
+        let columns: Vec<(i64, String)> = self.data.columns.iter().map(|c| (c.id, column_name(&c.name))).collect();
         let cx = Context { columns: &columns, now: self.time() };
         let mut by_search = FastMap::with_capacity_and_hasher(self.data.searches.len(), Default::default());
         for saved in &self.data.searches {
@@ -737,13 +737,12 @@ impl App {
                 };
             }
         }
-        let needle = self.highlight_search.text.trim().to_lowercase();
-        let ascii = needle.is_ascii();
+        let needle = fold(self.highlight_search.text.trim());
         let mut total_highlights = 0usize;
         let mut total_notes = 0usize;
         let mut by_book: FastMap<BookId, (i64, Vec<usize>)> = FastMap::default();
         for (i, h) in self.data.highlights.iter().enumerate() {
-            if !needle.is_empty() && !contains_ci(&h.text, &needle, ascii) && !contains_ci(&h.note, &needle, ascii) {
+            if !needle.is_empty() && !contains_ci(&h.text, &needle) && !contains_ci(&h.note, &needle) {
                 continue;
             }
             total_highlights += 1;
