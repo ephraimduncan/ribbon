@@ -1172,6 +1172,9 @@ mod tests {
                 assert_eq!((r.note.as_ref().unwrap().edit.text.as_str(), r.place), ("h x", before), "{layout:?}");
                 let [_, y, _, h] = rect(&rt, "note-field");
                 assert!(y >= 52.0 && y + h <= 900.0, "{layout:?} {y}");
+                open(&mut rt).go(place(1, 0, 0));
+                settle(&mut rt);
+                assert_eq!(rt.find("note-field").is_some(), end.chapter == 1, "{layout:?}");
                 open(&mut rt).note = None;
             }
             let _ = std::fs::remove_dir_all(&dir);

@@ -334,6 +334,9 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
         leaf.child(lines(prefix, false).key("lines"))
     };
     leaf.children(floating(r, |start, end| {
+        if !(start.chapter..=end.chapter).contains(&chapter) {
+            return None;
+        }
         let page_of = |y: f32| ((y + 0.5) / spread.height) as usize;
         let last_shown = number - number % spread.pages + spread.pages - 1;
         let from = if start.chapter == chapter { column.line_at(start, line)? } else { 0.0 };
