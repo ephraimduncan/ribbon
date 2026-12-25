@@ -110,8 +110,8 @@ mod tests {
     use super::*;
     use crate::book::{Book, Chapter, Kind, html::Block};
     use crate::library::{Library, db::Place};
-    use crate::reader::{Picked, Reader};
-    use rune::{Env, Mods, Runtime};
+    use crate::reader::{NoteDraft, Picked, Reader};
+    use rune::{Env, Mods, Runtime, TextEdit};
 
     fn reading(name: &str, layout: Layout) -> (std::path::PathBuf, Runtime<App>) {
         let dir = std::env::temp_dir().join(format!("ribbon-keys-{name}-{}", std::process::id()));
@@ -181,6 +181,59 @@ mod tests {
         assert!(open(&mut rt).panel.is_none());
         press(&mut rt, Key::Right, false);
         assert_ne!(open(&mut rt).place.block, 80);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_note(rt: &mut Runtime<App>, note: &str) {
+        rt.update(|s, tx| {
+            s.reader.as_mut().unwrap().tick(0.0, tx);
+        });
+        rt.frame(0.2);
+        let App { lib, reader, .. } = &mut rt.state;
+        let reader = reader.as_mut().unwrap();
+        let start = reader.place;
+        reader.picked = Some(Picked { start, end: Place { offset: 9, ..start }, text: "Paragraph".into() });
+        let highlight = reader.highlight(lib.as_ref().unwrap(), 1).unwrap();
+        reader.note = Some(NoteDraft { highlight, edit: TextEdit::new(note) });
+        rt.invalidate();
+        rt.frame(0.2);
+    }
+
+    #[test]
+    fn a_note_that_is_out_of_view_is_saved_when_other_words_are_selected() {
+        let (dir, mut rt) = reading("note", Layout::Scroll);
+        write_note(&mut rt, "mine");
+        assert!(rt.find("note").is_some());
+        for _ in 0..20 {
+            rt.wheel(700.0, 500.0, -400.0);
+            rt.frame(0.2);
+        }
+        assert!(rt.find("note").is_none());
+        let below = open(&mut rt).place.block + 4;
+        let (x, y) = rt.find(&format!("b0-{below}")).unwrap();
+        rt.pointer_down(x - 100.0, y);
+        rt.pointer_move(x + 40.0, y);
+        rt.pointer_up(x + 40.0, y);
+        rt.frame(0.2);
+        assert!(open(&mut rt).note.is_none());
+        assert_eq!(open(&mut rt).highlights[0].note, "mine");
+        assert!(rt.find("selection-menu").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_book_stays_open_while_its_note_cannot_be_saved() {
+        let (dir, mut rt) = reading("unsaved", Layout::Scroll);
+        write_note(&mut rt, "mine");
+        let other = rusqlite::Connection::open(dir.join(crate::library::DB_NAME)).unwrap();
+        other.execute_batch("CREATE TRIGGER a BEFORE UPDATE ON highlights BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        rt.update(view::close);
+        assert_eq!(open(&mut rt).note.as_ref().unwrap().edit.text, "mine");
+        assert!(rt.state.notice.is_some());
+        other.execute_batch("DROP TRIGGER a;").unwrap();
+        rt.update(view::close);
+        assert!(rt.state.reader.is_none());
+        assert_eq!(rt.state.lib.as_ref().unwrap().db.highlights(None).unwrap()[0].note, "mine");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

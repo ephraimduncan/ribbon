@@ -57,8 +57,12 @@ fn restyle(s: &mut App, f: impl FnOnce(&mut Reader)) {
     });
 }
 
+/// Goes back to the library. A note that could not be saved keeps the book open, so that its text is not lost.
 pub fn close(s: &mut App, tx: &mut Tx) {
     keep_place(s);
+    if s.reader.as_ref().is_some_and(|r| r.note.is_some()) {
+        return;
+    }
     if s.reader.take().is_some_and(|r| r.zen) {
         tx.set_full_screen(false);
     }
@@ -303,10 +307,11 @@ fn selectable(e: El) -> El {
                     tx.live_only();
                 }
             } else {
-                if picked.is_some() {
-                    r.marked = None;
-                }
                 r.picked = picked;
+                if r.picked.is_some() {
+                    r.marked = None;
+                    keep(s, |r, lib, _| r.save_note(lib));
+                }
             }
         })
 }
@@ -617,6 +622,7 @@ fn follow(s: &mut App, target: &str, tx: &mut Tx) {
         if let Some(r) = &mut s.reader {
             (r.marked, r.picked) = (mark.parse().ok(), None);
         }
+        keep(s, |r, lib, _| r.save_note(lib));
         return;
     }
     if let Some(address) = target.strip_prefix("web:") {
@@ -878,7 +884,8 @@ fn marked(r: &Reader, p: &Palette) -> El {
                     .child(text(format!("{} · page {}", mark.label, mark.page)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).grow(1.0).min_w(0.0).truncate());
                 cell.child(place)
                     .on_press_tx(go_to(mark.start))
-                    .on_secondary_press(move |_: &mut App, press, tx: &mut Tx| {
+                    .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
+                        keep(s, |r, lib, _| r.save_note(lib));
                         let colours = Tint::ALL.into_iter().fold(PopupMenu::new(), |menu, t| menu.item(PopupItem::new(format!("tint:{}", t as u8), t.name()).checked(t == pen.0)));
                         let strokes = Stroke::ALL.into_iter().fold(PopupMenu::new(), |menu, st| menu.item(PopupItem::new(format!("stroke:{}", st as u8), st.name()).checked(st == pen.1)));
                         let menu = PopupMenu::new().item(PopupItem::new("note", "Edit note…")).submenu("Colour", colours).submenu("Style", strokes).separator().item(PopupItem::new("remove", "Remove highlight"));
@@ -886,14 +893,14 @@ fn marked(r: &Reader, p: &Palette) -> El {
                             Some(("remove", _)) => r.remove_highlight(lib, id),
                             Some(("tint", n)) => r.repen(lib, id, (n.parse().ok().and_then(|n: usize| Tint::ALL.get(n).copied()).unwrap_or(pen.0), pen.1)),
                             Some(("stroke", n)) => r.repen(lib, id, (pen.0, n.parse().ok().and_then(|n: usize| Stroke::ALL.get(n).copied()).unwrap_or(pen.1))),
-                            Some(_) => {
+                            Some(_) if r.note.is_none() => {
                                 if let Some(mark) = r.highlights.iter().find(|h| h.id == id) {
                                     r.note = Some(NoteDraft { highlight: id, edit: TextEdit::new(mark.note.clone()) });
                                     let start = mark.start;
                                     r.go(start);
                                 }
                             }
-                            None => {}
+                            _ => {}
                         }));
                     })
             },

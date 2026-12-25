@@ -191,6 +191,9 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
 /// Goes from the Bible to the books that quote a verse.
 pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
     reader::view::close(s, tx);
+    if s.reader.is_some() {
+        return;
+    }
     s.go(Nav::Text);
     set_words(s, &words);
     tx.focus("text-input", false);
