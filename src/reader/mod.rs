@@ -739,7 +739,6 @@ impl Reader {
     }
 
     pub fn reading(&self) -> (f64, Reading) {
-        let progress = self.through();
         let spread = self.spread();
         let (before, pages) = self.page_counts(self.place.chapter);
         let col = self.column(self.place.chapter);
@@ -758,10 +757,11 @@ impl Reader {
             let line = if truncated && let Some((head, _)) = line.rsplit_once(' ') { head.to_string() } else { line };
             Some(if from > 0 { format!("…{line}") } else { line })
         });
+        let last = self.look.pages() && self.place.chapter + 1 == self.book.chapters.len() && local + spread.pages >= col.pages(spread.height);
+        let progress = if last { 1.0 } else { self.through() };
         let words = (self.words as f64 * (1.0 - progress)) as u32;
         let reading = Reading { label: self.label_at(self.place), excerpt: excerpt.unwrap_or_default(), page: (before + raw_page + 1) as u32, pages: pages as u32, minutes_left: words / WORDS_A_MINUTE };
-        let last = self.place.chapter + 1 == self.book.chapters.len() && local + spread.pages >= col.pages(spread.height);
-        (if last && self.look.pages() { 1.0 } else { progress }, reading)
+        (progress, reading)
     }
 
     pub fn save(&self, lib: &Library, now: i64) -> rusqlite::Result<()> {
@@ -1258,6 +1258,19 @@ mod tests {
         assert_eq!(word_start("a well-known man", 7), 7);
         let unspaced = "字".repeat(100);
         assert_eq!(word_start(&unspaced, 240), 240);
+    }
+
+    #[test]
+    fn the_last_spread_of_a_book_has_no_time_left() {
+        let long = "word ".repeat(350);
+        let (dir, _, mut r) = open("last", prose(&[&["one"], &[long.trim()]]), None);
+        r.look.layout = Layout::Pages;
+        r.retype();
+        r.go(Place { chapter: 1, block: 0, offset: 0 });
+        assert!(r.words as u32 > WORDS_A_MINUTE);
+        let (progress, reading) = r.reading();
+        assert_eq!((progress, reading.minutes_left), (1.0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
