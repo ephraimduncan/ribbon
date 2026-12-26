@@ -7,7 +7,7 @@ use crate::book::{Block, Book, Kind, TocEntry, roman};
 use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{self, BookRow, Bookmark, Highlight, Pen, Place, Read, Reading, Stroke, Tint};
-use crate::library::search::{fold, fold_char};
+use crate::library::search::{fold, fold_char, fold_with, is_accent};
 use crate::library::text::clip_to;
 use crate::theme::Palette;
 use flow::{Column, Flow, Type};
@@ -1136,16 +1136,22 @@ impl Reader {
 
     pub fn search(&mut self) {
         const LISTED: usize = 300;
-        let needle = fold(self.find.text.trim());
+        let asked = self.find.text.trim();
+        let plain = fold(asked);
+        // Words with an accent find only the text with that accent, and words with none find each form.
+        let accents = fold_with(asked, true) != plain;
+        let needle = if accents { fold_with(asked, true) } else { plain.clone() };
         let (mut found, mut places) = (Vec::new(), 0);
-        for (chapter, c) in self.book.chapters.iter().enumerate().filter(|_| !needle.is_empty()) {
+        for (chapter, c) in self.book.chapters.iter().enumerate().filter(|_| !plain.is_empty()) {
             for (block, b) in c.blocks.iter().enumerate().filter(|(_, b)| b.kind != Kind::Image) {
-                for (at, _) in fold(&b.text).match_indices(&needle) {
+                let text = fold_with(&b.text, accents);
+                // "côte" is not a part of "côté".
+                for (at, _) in text.match_indices(&needle).filter(|(at, _)| !text[at + needle.len()..].starts_with(is_accent)) {
                     places += 1;
                     if places > LISTED {
                         continue;
                     }
-                    let words = unfold(&b.text, at..at + needle.len());
+                    let words = unfold(&b.text, accents, at..at + needle.len());
                     let place = Place { chapter, block, offset: words.start };
                     let words = vec![words];
                     let (snippet, marks) = clip_to(&b.text, &words, 40, 110);
@@ -1314,12 +1320,12 @@ fn type_for(look: &Look, publisher: Option<&'static str>, window: (f32, f32), ha
 }
 
 /// The part of a text that has this range in its folded form.
-fn unfold(text: &str, folded: Range<usize>) -> Range<usize> {
+fn unfold(text: &str, accents: bool, folded: Range<usize>) -> Range<usize> {
     let mut form = String::with_capacity(folded.end);
     let mut start = 0;
     for (at, c) in text.char_indices() {
         let before = form.len();
-        fold_char(c, &mut form);
+        fold_char(c, accents, &mut form);
         if form.len() == before {
             continue;
         }
@@ -1630,9 +1636,9 @@ mod tests {
     #[test]
     fn a_search_finds_what_the_page_shows() {
         let long = format!("{}he had little or no money\u{a0}in his purse{}", "Some years ago\u{a0}".repeat(12), " and nothing to do on shore".repeat(12));
-        let mut book = prose(&[&["Don’t, said Brontë.", "one line\ntwo lines", "I am 7 years old", "Map of the whale grounds", &long, "İstanbul, İzmir, köy, iki"]]);
+        let mut book = prose(&[&["Don’t, said Brontë.", "one line\ntwo lines", "I am 7 years old", "Map of the whale grounds", &long, "İstanbul, İzmir, köy, iki", "Très tard, d’autres lettres. TRE\u{300}S. Un côté, la côte."]]);
         book.chapters[0].blocks[3].kind = Kind::Image;
-        assert_eq!(book.words(), 3 + 4 + 5 + 4 + crate::book::count_words(&long));
+        assert_eq!(book.words(), 3 + 4 + 5 + 4 + 9 + crate::book::count_words(&long));
         let (dir, _, mut r) = open("search", book, None);
         let mut found = |words: &str| -> Vec<(usize, String)> {
             r.find = TextEdit::new(words);
@@ -1645,6 +1651,12 @@ mod tests {
             ("DON’T", one(0, "Don’t")),
             ("bronte", one(0, "Brontë")),
             ("bronte\u{308}.", one(0, "Brontë.")),
+            ("brontè", vec![]),
+            ("tres", vec![(6, "Très".into()), (6, "tres".into()), (6, "tres".into()), (6, "TRE\u{300}S".into())]),
+            ("très", vec![(6, "Très".into()), (6, "TRE\u{300}S".into())]),
+            ("TRE\u{300}S", vec![(6, "Très".into()), (6, "TRE\u{300}S".into())]),
+            ("côte", one(6, "côte")),
+            ("un cote", one(6, "Un côté")),
             ("line two", one(1, "line two")),
             ("7", one(2, "7")),
             ("whale", vec![]),
