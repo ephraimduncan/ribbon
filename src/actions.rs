@@ -201,7 +201,7 @@ pub fn ask_remove(s: &mut App, ids: Vec<BookId>) {
 pub fn remove(s: &mut App) {
     let Some(Sheet::Remove(ids)) = s.sheet.take() else { return };
     let Some(lib) = &s.lib else { return };
-    let result = rows(s, &ids).iter().try_for_each(|row| lib.remove(row));
+    let result = lib.remove(&rows(s, &ids));
     for id in &ids {
         s.drop_cover(*id);
     }
