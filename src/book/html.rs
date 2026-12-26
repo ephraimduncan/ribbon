@@ -590,6 +590,8 @@ pub struct Block {
     pub wide: bool,
     pub image: Option<String>,
     pub marker: usize,
+    /// The number of lists around the list that holds this block.
+    pub level: usize,
     pub hang: f32,
     pub spaced: bool,
     pub unindented: bool,
@@ -2554,7 +2556,7 @@ impl<'a, 's> Builder<'a, 's> {
         let marker = if numbered { own_marker(&text).unwrap_or(0) } else if marked == 0 { own_bullet(&text) } else { marked };
         let unindented = style.indent.is_some_and(|indent| indent.abs() <= 0.2);
         continues &= marker == 0 && hang == 0.0;
-        self.place(Block { kind, text, marks, struck, links, align: style.align.unwrap_or_default(), paragraph, marker, hang, unindented, continues, ..Block::default() }, raw);
+        self.place(Block { kind, text, marks, struck, links, align: style.align.unwrap_or_default(), paragraph, marker, level: self.lists.len().saturating_sub(1), hang, unindented, continues, ..Block::default() }, raw);
     }
 
     fn keep_own_markers(&mut self, items: &[(usize, usize)]) {
@@ -3143,6 +3145,15 @@ mod tests {
         let items: Vec<_> = p.blocks.iter().map(|b| (b.text.as_str(), b.marker)).collect();
         assert_eq!(items, [("i. Rudy wins.", 3), ("ii. Kelly wins.", 4), ("3. Third", 3), ("4. Fourth", 3), ("• A. is a letter", 4), ("• Plain", 4)]);
         assert_eq!(p.blocks[0].marks, vec![Mark { range: 8..12, italic: true, bold: false }]);
+    }
+
+    #[test]
+    fn a_list_inside_a_list_keeps_its_level() {
+        for css in ["", "ol { padding-left: 40px } ul { margin-left: 2em }"] {
+            let p = blocks_with("<p>One.</p><ol><li>Plan<ol><li>Collect<ul><li><p>Red</p><p>And blue.</p></li></ul></li><li>Sort</li></ol></li><li>Write</li></ol><p>Two.</p>", &Styles::parse(css), |name| name);
+            let seen: Vec<_> = p.blocks.iter().map(|b| (b.text.as_str(), b.level)).collect();
+            assert_eq!(seen, [("One.", 0), ("1. Plan", 0), ("1. Collect", 1), ("• Red", 2), ("And blue.", 2), ("2. Sort", 1), ("2. Write", 0), ("Two.", 0)]);
+        }
     }
 
     #[test]
