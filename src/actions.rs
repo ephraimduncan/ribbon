@@ -1,6 +1,5 @@
 use crate::book::{self, Meta};
 use crate::fetch::Fetch;
-use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Highlight, Place, Status};
 use crate::reader::Reader;
 use crate::state::{App, EditForm, Naming, Nav, Screen, Sheet, SortBy};
@@ -156,7 +155,7 @@ fn set_status(s: &mut App, ids: &[BookId], status: Status) {
     report(s, result);
 }
 
-fn shelve(s: &mut App, ids: &[BookId], shelf: &str) {
+pub fn shelve(s: &mut App, ids: &[BookId], shelf: &str) {
     let Some(lib) = &s.lib else { return };
     let result = rows(s, ids).iter().try_for_each(|row| lib.shelve(row, shelf));
     s.selected.clear();
@@ -324,16 +323,13 @@ pub fn fetch(s: &mut App, ids: Vec<BookId>) {
     s.fetch = Some(Fetch::start(books, s.waker.clone(), s.demo));
 }
 
+/// Saves the highlights that the page shows, in the same order.
 pub fn export_highlights(s: &mut App, tx: &mut Tx) {
-    let mut by_book: FastMap<BookId, Vec<&Highlight>> = FastMap::default();
-    for h in &s.data.highlights {
-        by_book.entry(h.book).or_default().push(h);
-    }
     let mut out = String::from("# Highlights\n");
-    for book in &s.data.books {
-        let Some(mine) = by_book.get(&book.id) else { continue };
+    for (book, marks) in s.highlights_view().groups.iter() {
+        let book = &s.data.books[*book];
         out.push_str(&format!("\n## {}\n\n{}\n", book.title, book.author));
-        for h in mine {
+        for h in marks.iter().map(|&mark| &s.data.highlights[mark]) {
             out.push_str(&format!("\n> {}\n", h.text.replace('\n', "\n> ")));
             if !h.note.is_empty() {
                 out.push_str(&format!("\nNote. {}\n", h.note));
