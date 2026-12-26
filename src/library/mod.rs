@@ -626,11 +626,15 @@ mod tests {
             lib.db.books().unwrap()[0].path.clone()
         };
         assert_eq!(lib.db.books().unwrap()[0].shelf(), "Two  spaces");
-        assert_eq!(shelf_of("Martin Luther King Jr."), "Martin Luther King Jr./Heart of Darkness, Joseph Conrad.fb2");
+        // Windows removes the point at the end of a folder name.
+        let king = if cfg!(windows) { "Martin Luther King Jr" } else { "Martin Luther King Jr." };
+        assert_eq!(shelf_of("Martin Luther King Jr."), format!("{king}/Heart of Darkness, Joseph Conrad.fb2"));
         if lib.root.join("fiction").exists() {
             assert_eq!(shelf_of("two  spaces"), "Two  spaces/Heart of Darkness, Joseph Conrad.fb2");
             assert_eq!(shelf_of("fiction"), "Fiction/Heart of Darkness, Joseph Conrad.fb2");
             assert_eq!(shelf_of("Fiction"), "Fiction/Heart of Darkness, Joseph Conrad.fb2");
+        }
+        if lib.root.join("caf\u{e9}").exists() {
             assert_eq!(shelf_of("caf\u{e9}"), "Cafe\u{301}/Heart of Darkness, Joseph Conrad.fb2");
         }
         assert_eq!(lib.shelves().len(), 4);
