@@ -34,7 +34,7 @@ The search field accepts words and `field:value` terms.
 
 The books with the most places come first, with the three best places of each book. **All 15 places, in order** shows each place of that book. The menu beside the field keeps the search on one shelf. Select a place to open the book there. The search panel of the reader then shows the other places in that book.
 
-A place that quotes a verse also opens the Bible at that verse. At the end of the chapter, the Bible shows each verse of the chapter that your books quote, with the number of books. Select a verse to see the places that quote it.
+A place that quotes a verse also opens the Bible at that verse. A narrow window shows the Bible and not the search panel. At the end of the chapter, the Bible shows each verse of the chapter that your books quote, with the number of books. Select a verse to see the places that quote it.
 
 Ribbon reads the text of each book one time and keeps an index in its cache folder, not in the library. When you add or change a book, Ribbon reads that book again. While Ribbon reads, the sidebar shows the number of books that it read.
 
@@ -46,7 +46,7 @@ Ribbon reads the text of each book one time and keeps an index in its cache fold
 | Right, Page Down, Space | Next page |
 | Left, Page Up, Shift-Space | Previous page |
 | Space (auto-scroll layout) | Start or stop the scroll |
-| Cmd-Z | Remove the last highlight |
+| Cmd-Z | Remove the last highlight, or take back the last change of the marks in the Bible |
 | Cmd-F | Search in the book |
 | Cmd-Shift-F | Start or stop the zen mode |
 | Escape | Close the open panel, then close the Bible, then stop the zen mode, then go back to the library |
@@ -81,7 +81,7 @@ Ribbon counts the time from one move through a book to the next, and the words t
 
 ## Backup
 
-**Backup** at the foot of the sidebar makes a private repository on your GitHub account. It uses the `gh` tool, which must be installed and signed in. The repository holds the book files, the covers and `library.json`: the metadata, the highlights, the notes, the bookmarks, the reading positions and the statistics. After that, Ribbon commits and pushes the library one time each day. Another press on **Backup** does it immediately. A book file larger than 95 MB stays out of the backup, because GitHub refuses it.
+**Backup** at the foot of the sidebar makes a private repository on your GitHub account. It uses the `gh` tool, which must be installed and signed in. The repository holds the book files, the covers and `library.json`: the metadata, the highlights, the notes, the bookmarks, the reading positions and the statistics. After that, Ribbon commits and pushes the library one time each day. Another press on **Backup** does it immediately. A file larger than 95 MB stays out of the backup, because GitHub refuses it.
 
 On a new machine, use **Restore a backup from GitHub…** on the first screen. You can also clone the repository and choose its folder as the library.
 

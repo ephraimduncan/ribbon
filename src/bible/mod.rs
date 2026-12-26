@@ -8,6 +8,7 @@ use rune::TextSelection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::ops::RangeInclusive;
 
 pub struct Version {
     pub id: &'static str,
@@ -165,11 +166,9 @@ impl Bible {
         }
     }
 
-    fn save_marks(&self, db: &Db) {
+    fn save_marks(&self, db: &Db) -> rusqlite::Result<()> {
         let marks: Vec<(&str, u16, u16, usize, usize)> = self.marks.iter().map(|(&(book, chapter, verse), &(tint, stroke))| (BOOKS[book].code, chapter, verse, tint as usize, stroke as usize)).collect();
-        if let Ok(json) = serde_json::to_string(&marks) {
-            let _ = db.set_setting("verse-marks", &json);
-        }
+        db.set_setting("verse-marks", &serde_json::to_string(&marks).expect("marks are JSON"))
     }
 
     pub fn go(&mut self, db: &Db, passage: Passage) {
@@ -192,33 +191,37 @@ impl Bible {
         self.save(db);
     }
 
+    /// A chapter that a version does not have gives no runs. When only its first verses are missing, their run has no text.
     pub fn runs(&self) -> Vec<Run<'_>> {
         let chapter = self.text.as_ref().and_then(|text| text[self.place.book].get(usize::from(self.place.chapter) - 1));
         let mut runs: Vec<Run> = Vec::new();
         for (verse, text) in (1..).zip(chapter.into_iter().flatten()) {
-            if !text.is_empty() {
-                runs.push(Run { first: verse, last: verse, text });
-            } else if let Some(run) = runs.last_mut() {
-                run.last = verse;
+            match runs.last_mut() {
+                Some(run) if text.is_empty() => run.last = verse,
+                _ => runs.push(Run { first: verse, last: verse, text }),
             }
+        }
+        if runs.iter().all(|run| run.text.is_empty()) {
+            runs.clear();
         }
         runs
     }
 
-    pub fn mark_on(&self, verse: u16) -> Option<Pen> {
-        self.marks.get(&(self.place.book, self.place.chapter, verse)).copied()
+    pub fn mark_on(&self, mut verses: RangeInclusive<u16>) -> Option<Pen> {
+        verses.find_map(|verse| self.marks.get(&(self.place.book, self.place.chapter, verse)).copied())
     }
 
     fn picked_verses(&self) -> Vec<u16> {
         let Some(picked) = &self.picked else { return Vec::new() };
-        self.runs().iter().map(|run| run.first).filter(|first| (picked.first..=picked.last).contains(first)).collect()
+        self.runs().iter().filter(|run| (picked.first..=picked.last).contains(&run.first)).flat_map(|run| run.first..=run.last).collect()
     }
 
     pub fn picked_a_mark(&self) -> bool {
-        self.picked_verses().into_iter().any(|verse| self.mark_on(verse).is_some())
+        self.picked_verses().into_iter().any(|verse| self.mark_on(verse..=verse).is_some())
     }
 
-    pub fn mark(&mut self, db: &Db, pen: Option<Pen>) {
+    pub fn mark(&mut self, db: &Db, pen: Option<Pen>) -> rusqlite::Result<()> {
+        let before = self.marks.clone();
         for verse in self.picked_verses() {
             let key = (self.place.book, self.place.chapter, verse);
             if let Some(pen) = pen {
@@ -228,7 +231,12 @@ impl Bible {
             }
         }
         self.picked = None;
-        self.save_marks(db);
+        self.save_marks(db).inspect_err(|_| self.marks = before)
+    }
+
+    pub fn set_marks(&mut self, db: &Db, marks: BTreeMap<(usize, u16, u16), Pen>) -> rusqlite::Result<()> {
+        let before = std::mem::replace(&mut self.marks, marks);
+        self.save_marks(db).inspect_err(|_| self.marks = before)
     }
 }
 
@@ -258,6 +266,57 @@ mod tests {
         assert_eq!((run.first, run.last), (11, 14));
     }
 
+    fn open(db: &Db, version: &str, place: &str) -> Bible {
+        let mut bible = Bible::new(db);
+        bible.set_version(db, VERSIONS.iter().position(|v| v.id == version).unwrap());
+        bible.go(db, reference::find(place).unwrap());
+        bible
+    }
+
+    #[test]
+    fn a_missing_first_verse_keeps_its_place() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let runs = |version, place| open(&db, version, place).runs().iter().map(|run| (run.first, run.last, run.text.is_empty())).collect::<Vec<_>>();
+        assert_eq!(runs("gnt", "1 Samuel 13")[..2], [(1, 1, true), (2, 2, false)]);
+        assert!(runs("tpt", "Ezekiel 28").is_empty());
+        assert!(runs("nabre", "Joel 3").is_empty());
+    }
+
+    #[test]
+    fn a_mark_on_joined_verses_is_on_each_of_them() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let pen = (Tint::Blue, Stroke::Marker);
+        let pick = |first| Some(Picked { first, last: first, text: String::new() });
+        let mut message = open(&db, "msg", "John 14");
+        message.picked = pick(11);
+        message.mark(&db, Some(pen)).unwrap();
+        assert_eq!(message.marks.keys().map(|key| key.2).collect::<Vec<_>>(), [11, 12, 13, 14]);
+
+        let mut king_james = open(&db, "eng-kjv2006", "John 14");
+        for verse in [11, 13, 14] {
+            king_james.picked = pick(verse);
+            king_james.mark(&db, None).unwrap();
+        }
+        let mut message = open(&db, "msg", "John 14");
+        assert_eq!(message.mark_on(11..=14), Some(pen));
+        message.picked = pick(11);
+        assert!(message.picked_a_mark());
+        message.mark(&db, None).unwrap();
+        assert!(message.marks.is_empty());
+    }
+
+    #[test]
+    fn a_mark_that_is_not_saved_does_not_show() {
+        let file = std::env::temp_dir().join(format!("ribbon-marks-{}.db", std::process::id()));
+        let db = Db::open(&file).unwrap();
+        let mut bible = open(&db, "eng-kjv2006", "John 14");
+        rusqlite::Connection::open(&file).unwrap().execute_batch("DROP TABLE settings").unwrap();
+        bible.picked = Some(Picked { first: 1, last: 1, text: String::new() });
+        assert!(bible.mark(&db, Some((Tint::Blue, Stroke::Marker))).is_err());
+        assert!(bible.marks.is_empty());
+        std::fs::remove_file(&file).unwrap();
+    }
+
     #[test]
     fn marks_and_the_place_come_back_from_the_library() {
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
@@ -266,9 +325,9 @@ mod tests {
         bible.on = true;
         bible.go(&db, reference::find("Luke 22:19").unwrap());
         bible.picked = Some(Picked { first: 19, last: 20, text: String::new() });
-        bible.mark(&db, Some((Tint::Blue, Stroke::Underline)));
+        bible.mark(&db, Some((Tint::Blue, Stroke::Underline))).unwrap();
         bible.picked = Some(Picked { first: 20, last: 20, text: String::new() });
-        bible.mark(&db, None);
+        bible.mark(&db, None).unwrap();
 
         let again = Bible::new(&db);
         assert!(again.on && !again.open);

@@ -352,7 +352,7 @@ pub fn reader_bible(s: &mut App) {
     r.bible.on = true;
     r.bible.go(&lib.db, passage);
     r.bible.picked = Some(crate::bible::Picked { first: 7, last: 7, text: String::new() });
-    r.bible.mark(&lib.db, Some((Tint::Yellow, Stroke::Marker)));
+    let _ = r.bible.mark(&lib.db, Some((Tint::Yellow, Stroke::Marker)));
     r.retype();
 }
 

@@ -2870,6 +2870,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "image",
+ "ring",
  "rune",
  "rusqlite",
  "serde",

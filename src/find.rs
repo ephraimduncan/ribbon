@@ -1,5 +1,6 @@
 use crate::book::html::{self, Token};
 use crate::fetch::AGENT;
+use crate::library::KNOWN;
 use crate::state::{App, Nav};
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
 use crate::ui;
@@ -160,7 +161,10 @@ fn add(s: &App, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())
         .and_then(|()| lib.add(&scratch, shelf, s.time()));
     let _ = std::fs::remove_file(&scratch);
-    added.map(drop).map_err(|e| format!("Could not add this book: {e}"))
+    match added {
+        Err(e) if e != KNOWN => Err(format!("Could not add this book: {e}")),
+        _ => Ok(()),
+    }
 }
 
 pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
@@ -389,7 +393,7 @@ fn books(page: &str) -> Vec<Book> {
                 }
                 _ => {}
             },
-            Token::Text(text) => {
+            Token::Text(text) | Token::Literal(text) => {
                 if let (Some(field), Some(book)) = (field, &mut current) {
                     match field {
                         "title" => book.title.push_str(text),
@@ -401,8 +405,8 @@ fn books(page: &str) -> Vec<Book> {
         }
     }
     for book in &mut out {
-        book.title = html::squash(&html_escape::decode_html_entities(&book.title));
-        book.author = html::squash(&html_escape::decode_html_entities(&book.author));
+        book.title = html::squash(&html::decoded(&book.title));
+        book.author = html::squash(&html::decoded(&book.author));
     }
     out
 }
@@ -463,7 +467,7 @@ mod tests {
             <link type="image/png" rel="http://opds-spec.org/image/thumbnail" href="data:image/png;base64,iVBORw0KGgo="/>
           </entry>
           <entry>
-            <title>Moby &amp; me</title>
+            <title>Moby &amp me&#146;s</title>
             <content type="text"/>
             <link type="application/atom+xml;profile=opds-catalog" rel="subsection" href="https://www.gutenberg.org/ebooks/2.opds"/>
           </entry>
@@ -485,7 +489,7 @@ mod tests {
                     "https://www.gutenberg.org/ebooks/2701.opds"
                 ),
                 book(
-                    "Moby & me",
+                    "Moby & me’s",
                     "",
                     "https://www.gutenberg.org/ebooks/2.opds"
                 ),
@@ -551,7 +555,10 @@ mod tests {
             assert!(find.failed.contains_key("https://x.test/book.epub") && find.added.is_empty());
         }
         assert_eq!(app.notice, None);
-        take_in(&mut app, "https://x.test/book.epub".into(), Ok(epub));
+        take_in(&mut app, "https://x.test/book.epub".into(), Ok(epub.clone()));
+        take_in(&mut app, "https://x.test/the-same.epub".into(), Ok(epub));
+        let find = app.find.as_ref().unwrap();
+        assert!(find.added.contains("https://x.test/the-same.epub") && !find.failed.contains_key("https://x.test/the-same.epub") && app.notice.is_none());
 
         let books = app.lib.as_ref().unwrap().db.books().unwrap();
         assert_eq!(books.len(), 1);

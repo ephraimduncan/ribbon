@@ -1,12 +1,12 @@
 use super::books::{BOOKS, NEW_TESTAMENT, Passage};
 use super::{Picked, Run, Tab, VERSIONS, WIDTH};
-use crate::library::db::{Stroke, Tint};
-use crate::reader::view::{act, bar_rule, block_key, float_panel, running_head, stroke_letter, tab, tint_dot};
+use crate::library::db::{Pen, Stroke, Tint};
+use crate::reader::view::{act, bar_rule, float_panel, keep, running_head, stroke_letter, tab, tint_dot};
 use crate::reader::{BAR_HEIGHT, Reader};
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, small_caps, tabular, tracked};
 use crate::ui;
-use rune::{Align, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
+use rune::{Align, Current, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Side, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
 
 const INSET: f32 = 46.0;
 const CELL: f32 = 39.0;
@@ -17,14 +17,16 @@ pub fn open(s: &mut App, passage: Passage, tx: &mut Tx) {
     let Some(picked) = r.picked.take() else { return };
     let keep = (!r.bible.open).then(|| r.depth_of(picked.start));
     let pages = r.look.pages();
-    if pages && keep.is_some() {
+    if keep.is_some() {
         r.place = picked.start;
-        tx.instant();
+        if pages {
+            tx.instant();
+        }
     }
     show(s, passage, tx);
     tx.clear_text_selection();
-    if let Some(depth) = keep.filter(|_| !pages) {
-        tx.scroll_key_to(block_key("", picked.start.chapter, picked.start.block), depth);
+    if let Some((depth, r)) = keep.filter(|_| !pages).zip(s.reader.as_mut()) {
+        r.scroll_to(picked.start, depth, tx);
     }
 }
 
@@ -43,7 +45,7 @@ pub fn toggle(s: &mut App, tx: &mut Tx) {
 pub fn switch(s: &mut App) {
     act(s, |r, lib, _| {
         r.bible.on = !r.bible.on;
-        if r.bible.open {
+        if !r.bible.on && r.bible.open {
             r.bible.close();
             r.retype();
             r.jump = Some(r.place);
@@ -57,6 +59,9 @@ pub fn show(s: &mut App, passage: Passage, tx: &mut Tx) {
     act(s, |r, lib, _| {
         r.bible.quoted = quoted;
         r.bible.go(&lib.db, passage);
+        if r.narrow() {
+            r.panel = None;
+        }
         r.retype();
         land(r, tx);
     });
@@ -80,11 +85,13 @@ pub fn pane(r: &Reader, p: &Palette) -> El {
             None => button.opacity(0.35).inert(),
         }
     };
-    let place = ui::word("bible-place", &bible.place.chapter_label(), bible.index.is_some(), p).gap(4.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
+    let place = ui::word("bible-place", &bible.place.chapter_label(), bible.index.is_some(), p).expanded(bible.index.is_some()).gap(4.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
         let Some(r) = &mut s.reader else { return };
         r.bible.browsed = r.bible.place.book;
-        r.bible.index = if r.bible.index.is_some() { None } else { Some(Tab::Book) };
-        tx.scroll_key_to(format!("bible-book-{}", r.bible.browsed), 120.0);
+        match r.bible.index {
+            Some(_) => r.bible.index = None,
+            None => list(r, Tab::Book, tx),
+        }
     });
     let version = ui::word("bible-version", VERSIONS[bible.version].short, false, p).gap(4.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
         let Some(r) = &s.reader else { return };
@@ -121,22 +128,28 @@ fn icon_button(key: &'static str, label: &'static str, icon: El, p: &Palette) ->
 
 fn grip(p: &Palette) -> El {
     el().key("bible-grip").label("Width of the Bible").pin(Some(-3.0), Some(0.0), None, Some(0.0)).w(5.0).hit().cursor(Cursor::ResizeColumn).hover_fill(p.hover())
-        .on_drag(|s: &mut App, drag: &mut Drag, _| {
-            if drag.phase == Phase::Up {
-                return act(s, |r, lib, _| r.bible.save(&lib.db));
-            }
-            let Some(r) = &mut s.reader else { return };
-            if drag.phase == Phase::Down {
-                if drag.clicks == 2 {
-                    r.bible.width = WIDTH;
+        .on_drag(|s: &mut App, drag: &mut Drag, _| act(s, |r, lib, _| {
+            let shown = r.bible_width();
+            match drag.phase {
+                Phase::Down => {
+                    if drag.clicks == 2 {
+                        r.bible.width = WIDTH;
+                    }
+                    drag.data = r.bible.width;
                 }
-                drag.data = r.bible_width();
-            } else {
-                r.bible.width = drag.data - drag.dx;
+                Phase::Move => r.drag_bible(drag.data, drag.dx),
+                Phase::Up => {
+                    if drag.cancelled() {
+                        r.bible.width = drag.data;
+                    }
+                    r.bible.save(&lib.db);
+                }
             }
-            r.retype();
-            r.jump = Some(r.place);
-        })
+            if r.bible_width() != shown {
+                r.retype();
+                r.jump = Some(r.place);
+            }
+        }))
 }
 
 fn chapter(r: &Reader, p: &Palette) -> El {
@@ -190,11 +203,12 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
     let bible = &r.bible;
     let named = bible.place.verses.iter().any(|&verse| run.holds(verse));
     let number = if run.first == run.last { run.first.to_string() } else { format!("{}–{}", run.first, run.last) };
-    let mark = bible.mark_on(run.first);
+    let mark = bible.mark_on(run.first..=run.last);
     let all = run.text.len();
     let underline = mark.filter(|mark| mark.1 == Stroke::Underline).map(|(tint, _)| Span::new(0, all).underline(theme::tint(tint).1));
     let words = rich(run.text, underline.into_iter().collect()).font(font).color(p.ink).grow(1.0).min_w(0.0).wrap().selectable(true).selection_color(p.selection()).key("words");
     let words = match mark {
+        _ if run.text.is_empty() => text("This version has no text here.").font(italic(font.size, font.line_height)).color(p.label).grow(1.0).min_w(0.0).wrap().key("words"),
         Some((tint, Stroke::Marker)) => words.text_highlights([TextHighlight::new(0..all, theme::tint(tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)]),
         Some((tint, Stroke::Strike)) => words.strike(0, all, Some(theme::tint(tint).1)),
         _ => words,
@@ -204,7 +218,7 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
         .child(text(number).font(figures).color(if named { p.ink } else { p.label }).min_w(28.0).mt(4.0).align(Align::End))
         .child(words);
     let cell = if named { cell.fill(p.plinth) } else { cell };
-    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().pin(Some(0.0), None, Some(0.0), Some(-36.0)).justify_center().raise().child(pen_menu(r)));
+    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().anchored(format!("verse-{}", run.first), Side::Bottom, Align::Center, 2.0).anchored_in("chapter").raise().child(pen_menu(r)));
     cell.children(menu)
 }
 
@@ -212,11 +226,8 @@ fn pen_menu(r: &Reader) -> El {
     let (tint, stroke) = r.pen;
     let colours = Tint::ALL.into_iter().map(|t| {
         tint_dot(t, r.pen).on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            act(s, |r, lib, _| {
-                r.set_pen(lib, (t, stroke));
-                r.bible.mark(&lib.db, Some((t, stroke)));
-            });
-            tx.clear_text_selection();
+            act(s, |r, lib, _| r.set_pen(lib, (t, stroke)));
+            mark(s, Some((t, stroke)), tx);
         })
     });
     let strokes = Stroke::ALL.into_iter().map(|st| stroke_letter(st, r.pen).on_press(move |s: &mut App| act(s, |r, lib, _| r.set_pen(lib, (tint, st)))));
@@ -232,19 +243,37 @@ fn pen_menu(r: &Reader) -> El {
             tx.clear_text_selection();
         }))
         .children(r.bible.picked_a_mark().then(|| {
-            ui::bar_item("menu-remove", "Remove").on_press_tx(|s: &mut App, tx: &mut Tx| {
-                act(s, |r, lib, _| r.bible.mark(&lib.db, None));
-                tx.clear_text_selection();
-            })
+            ui::bar_item("menu-remove", "Remove").on_press_tx(|s: &mut App, tx: &mut Tx| mark(s, None, tx))
         }))
+}
+
+fn mark(s: &mut App, pen: Option<Pen>, tx: &mut Tx) {
+    keep(s, |r, lib, _| r.mark_verses(lib, pen));
+    tx.clear_text_selection();
+}
+
+/// Opens a list of the index with its present book, chapter or verse in view.
+fn list(r: &mut Reader, tab: Tab, tx: &mut Tx) {
+    let bible = &mut r.bible;
+    bible.index = Some(tab);
+    match tab {
+        Tab::Book => tx.scroll_key_to(format!("bible-book-{}", bible.browsed), 120.0),
+        Tab::Chapter if bible.browsed == bible.place.book => tx.scroll_key_to(format!("bible-cell-{}", bible.place.chapter), 300.0),
+        Tab::Chapter => {}
+        Tab::Verse => {
+            if let Some(verse) = bible.place.verses.first() {
+                tx.scroll_key_to(format!("bible-cell-{verse}"), 300.0);
+            }
+        }
+    }
 }
 
 fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     let bible = &r.bible;
     let choice = |key: &'static str, name: &'static str, to: Tab| {
-        tab(key, name, open == to, p).on_press(move |s: &mut App| {
-            if let Some(r) = &mut s.reader {
-                r.bible.index = Some(to);
+        tab(key, name, open == to, p).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            if let Some(r) = s.reader.as_mut().filter(|_| open != to) {
+                list(r, to, tx);
             }
         })
     };
@@ -290,7 +319,7 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
     });
     let panel = col().key("bible-index").absolute(12.0, 46.0).w(6.0 * CELL + 5.0 * CELL_GAP + 24.0).h(height).px(12.0).pt(12.0).gap(12.0).radius(RADIUS_SHEET).continuous_corners().fill(p.panel)
         .child(tabs)
-        .child(col().key("bible-places").w_full().grow(1.0).min_h(0.0).child(list.pb(12.0)).scroll(ScrollSpec::default()))
+        .child(col().key(format!("bible-places-{open:?}")).w_full().grow(1.0).min_h(0.0).child(list.pb(12.0)).scroll(ScrollSpec::default()))
         .on_any_press(|s: &mut App, _, at, tx: &mut Tx| {
             let outside = at.x < 0.0 || at.y < 0.0 || at.x > at.w || at.y > at.h;
             let head = at.x > -12.0 && (-46.0..0.0).contains(&at.y);
@@ -305,7 +334,7 @@ fn index(r: &Reader, p: &Palette, open: Tab) -> El {
 fn books(r: &Reader, p: &Palette) -> El {
     let here = r.bible.place.book;
     let book = |i: usize| {
-        let line = row().key(format!("bible-book-{i}")).role("link").h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).focusable(true).focus_ring(2.0, -2.0, p.ink)
+        let line = ui::focusable(row().key(format!("bible-book-{i}")).role("link")).h(32.0).px(8.0).gap(8.0).center_y().radius(RADIUS_CONTROL).focus_ring(2.0, -2.0, p.ink)
             .child(text(BOOKS[i].name).font(face(13.0, if i == here { 500.0 } else { 400.0 }, 16.0)).color(p.ink))
             .child(ui::leader(p))
             .child(text(BOOKS[i].chapters.to_string()).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
@@ -313,13 +342,12 @@ fn books(r: &Reader, p: &Palette) -> El {
                 let Some(r) = &mut s.reader else { return };
                 r.bible.browsed = i;
                 if BOOKS[i].chapters > 1 {
-                    r.bible.index = Some(Tab::Chapter);
-                    return;
+                    return list(r, Tab::Chapter, tx);
                 }
                 r.bible.index = Some(Tab::Verse);
                 show(s, Passage::chapter(i, 1), tx);
             });
-        if i == here { line.fill(p.plinth) } else { line.hover_fill(p.hover()) }
+        if i == here { line.fill(p.plinth).current(Current::True) } else { line.hover_fill(p.hover()) }
     };
     col().w_full()
         .child(part("Old Testament", p))
@@ -333,7 +361,83 @@ fn part(title: &str, p: &Palette) -> El {
 }
 
 fn cell(number: u16, here: bool, p: &Palette) -> El {
-    let cell = row().key(format!("bible-cell-{number}")).role("button").size(CELL, 32.0).center().radius(RADIUS_CONTROL).focusable(true).focus_ring(2.0, -2.0, p.ink)
+    let cell = ui::focusable(row().key(format!("bible-cell-{number}")).role("button")).size(CELL, 32.0).center().radius(RADIUS_CONTROL).focus_ring(2.0, -2.0, p.ink)
         .child(text(number.to_string()).font(tabular(face(13.0, if here { 500.0 } else { 400.0 }, 16.0))).color(p.ink));
-    if here { cell.fill(p.plinth) } else { cell.hover_fill(p.hover()) }
+    if here { cell.fill(p.plinth).current(Current::True) } else { cell.hover_fill(p.hover()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{Book, Chapter, html::Block};
+    use crate::library::{Library, db::Place};
+    use crate::state::Screen;
+    use rune::{Env, Runtime};
+
+    fn app(dir: &std::path::Path) -> App {
+        let lib = Library::open(dir).unwrap();
+        let blocks = (0..100).map(|i| Block { text: format!("Line {i}"), ..Block::default() }).collect();
+        let book = Book { chapters: vec![Chapter { title: "One".into(), blocks }], ..Book::default() };
+        lib.db.add_book("one.epub", "epub", &book.meta, (1000, book.words()), None, 1_000_000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let mut r = Reader::new(&lib, row, book, Place::default(), None);
+        r.bible.go(&lib.db, Passage::chapter(0, 1));
+        let mut s = App::blank(dir.to_path_buf());
+        (s.lib, s.reader, s.screen) = (Some(lib), Some(r), Screen::Reader);
+        s
+    }
+
+    #[test]
+    fn a_drag_keeps_only_a_width_that_shows() {
+        let dir = std::env::temp_dir().join(format!("ribbon-bible-width-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rt = Runtime::new(app(&dir), crate::views::view, (1200.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.1);
+        let saved = |s: &App| super::super::Bible::new(&s.lib.as_ref().unwrap().db).width;
+        let mut drag = |from: f32, dx: f32, cancel: bool| {
+            rt.state.reader.as_mut().unwrap().jump = None;
+            let x = 1200.0 - from;
+            rt.pointer_move(x, 400.0);
+            rt.pointer_down(x, 400.0);
+            rt.frame(0.1);
+            if dx != 0.0 {
+                rt.pointer_move(x + dx, 400.0);
+                rt.frame(0.1);
+            }
+            if cancel {
+                rt.cancel_pointer();
+                rt.frame(0.1);
+            }
+            rt.pointer_up(x + dx, 400.0);
+            rt.frame(1.0);
+            let r = rt.state.reader.as_ref().unwrap();
+            (r.bible.width, saved(&rt.state), r.jump.is_some())
+        };
+        assert_eq!(drag(480.0, 0.0, false), (480.0, 480.0, false));
+        assert_eq!(drag(480.0, -100.0, true), (480.0, 480.0, true));
+        assert_eq!(drag(480.0, -720.0, false), (840.0, 840.0, true));
+        assert_eq!(drag(840.0, 340.0, false), (500.0, 500.0, true));
+
+        let r = rt.state.reader.as_mut().unwrap();
+        r.drag_bible(1000.0, -20.0);
+        assert_eq!(r.bible.width, 1000.0);
+        r.drag_bible(1000.0, 20.0);
+        assert_eq!(r.bible.width, 820.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_switch_closes_the_bible_only_when_it_goes_off() {
+        let dir = std::env::temp_dir().join(format!("ribbon-bible-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = app(&dir);
+        let state = |s: &App| s.reader.as_ref().map(|r| (r.bible.on, r.bible.open));
+        assert_eq!(state(&s), Some((false, true)));
+        switch(&mut s);
+        assert_eq!(state(&s), Some((true, true)));
+        switch(&mut s);
+        assert_eq!(state(&s), Some((false, false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
