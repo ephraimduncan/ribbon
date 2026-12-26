@@ -31,6 +31,7 @@ const LARGE_END: &str = "# Ribbon: end\n";
 /// Most disks take no file name longer than 255 bytes.
 const LONGEST_NAME: usize = 255;
 const SIGN_IN: &str = "Sign in to GitHub first: run gh auth login in a terminal.";
+const NEW_HOST: &str = "This computer has not connected to GitHub with SSH before. Run ssh -T git@github.com in a terminal, compare the key that it shows with the keys on GitHub’s website, and type yes. Then try again.";
 /// A slow connection must have the time to send the first backup.
 const LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 const DB_FILES: [&str; 4] = [DB_NAME, "library.db-journal", "library.db-wal", "library.db-shm"];
@@ -1085,7 +1086,12 @@ fn push(root: &Path, to: &[&str]) -> Result<(), String> {
 
 fn sign_in(why: String) -> String {
     let refused = ["could not read Username", "could not read Password", "Authentication failed", "HTTP 401"];
-    if refused.iter().any(|said| why.contains(said)) { SIGN_IN.to_string() } else { why }
+    if refused.iter().any(|said| why.contains(said)) { SIGN_IN.to_string() } else { new_host(why) }
+}
+
+/// A key that changed can be an attack, so the user must see what SSH says about it.
+fn new_host(why: String) -> String {
+    if why.contains("Host key verification failed") && !why.contains("IDENTIFICATION HAS CHANGED") { NEW_HOST.to_string() } else { why }
 }
 
 pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
@@ -1125,7 +1131,7 @@ pub fn start(lib: &Library, name: &str, now: i64) -> Result<(), String> {
 pub fn restore(repository: &str, into: &Path, books_only: bool) -> Result<(), String> {
     let parent = into.parent().ok_or("The library needs a folder to go in.")?;
     fs::create_dir_all(parent).map_err(fail)?;
-    run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy(), "--", "-q"])?;
+    run(parent, "gh", &["repo", "clone", repository, &into.to_string_lossy(), "--", "-q"]).map_err(new_host)?;
     let checked = refuse_links(into).and_then(|()| match books_only {
         true => only_books(into),
         false if has_records(into) => Ok(()),
@@ -1541,6 +1547,10 @@ mod tests {
         assert!(why.starts_with("git push: ") && why.contains("[rejected]") && !why.contains("hint:"), "{why}");
         let why = run(&root, "git", &["-c", "user.name=Ribbon", "commit", "-q", "--file", "none"]).unwrap_err();
         assert!(why.starts_with("git commit: "), "{why}");
+        let unknown = "git push: No ED25519 host key is known for github.com and you have requested strict checking.\nHost key verification failed.";
+        assert_eq!(sign_in(unknown.into()), NEW_HOST);
+        let changed = "git push: @ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.";
+        assert_eq!(sign_in(changed.into()), changed);
         let _ = fs::remove_dir_all(&scratch);
     }
 
