@@ -298,6 +298,8 @@ pub struct App {
     ask_backup: Option<std::sync::mpsc::Sender<()>>,
     backup_seen: Backup,
     restoring: Option<Receiver<Prepared>>,
+    /// The folder of a restore that stopped before it was complete.
+    half: Option<PathBuf>,
     indexer: Option<Indexer>,
     pub text: Option<TextSearch>,
     pub waker: Option<Waker>,
@@ -310,6 +312,25 @@ pub fn now() -> i64 {
 
 fn config_file() -> Option<PathBuf> {
     Some(rune::dirs::AppDirs::new("Ribbon")?.config().join("config.json"))
+}
+
+/// The folder of a restore is in the config until all of its files are there, so that the next start can tell the user about a restore that stopped.
+const RESTORING: &str = "restoring";
+
+fn keep_restoring(config: &Path, root: Option<&Path>) -> Option<()> {
+    let mut saved: serde_json::Map<String, serde_json::Value> = match std::fs::read(config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        saved => serde_json::from_slice(&saved.ok()?).ok()?,
+    };
+    match root {
+        Some(root) => saved.insert(RESTORING.into(), serde_json::json!(root)),
+        None => saved.remove(RESTORING),
+    };
+    if saved.is_empty() {
+        return std::fs::remove_file(config).ok();
+    }
+    std::fs::create_dir_all(config.parent()?).ok()?;
+    std::fs::write(config, serde_json::Value::from(saved).to_string()).ok()
 }
 
 /// The full-text index of a library is in the cache folder, not in the library, so that the backup and file sync do not carry it.
@@ -368,6 +389,7 @@ impl App {
             ask_backup: None,
             backup_seen: Backup::Off,
             restoring: None,
+            half: None,
             indexer: None,
             text: None,
             waker: None,
@@ -389,7 +411,36 @@ impl App {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             saved => saved.ok(),
         };
-        let root = saved.and_then(|s| serde_json::from_slice::<serde_json::Value>(&s).ok()).and_then(|v| v["library"].as_str().map(PathBuf::from));
+        let saved = saved.and_then(|s| serde_json::from_slice::<serde_json::Value>(&s).ok()).unwrap_or_default();
+        let folder = |key: &str| saved[key].as_str().map(PathBuf::from);
+        let restoring = folder(RESTORING);
+        if restoring.is_none() || folder("library").is_some() {
+            self.open_last(folder("library"), config);
+        }
+        self.half = restoring.filter(|root| root.exists());
+        if let Some(half) = &self.half {
+            if self.lib.is_none() {
+                self.location = half.clone();
+            }
+            let stopped = self.half_restored(half);
+            self.notice = Some(self.notice.take().map_or(stopped.clone(), |notice| format!("{notice} {stopped}")));
+        }
+    }
+
+    fn half_restored(&self, root: &Path) -> String {
+        format!("Ribbon stopped before it had all of the files of {}. Delete that folder, then start the restore or the import again.", self.tilde(root))
+    }
+
+    /// The folder of a restore that stopped opens as a library with no books, or with only some of them.
+    fn is_half_restored(&mut self) -> bool {
+        let half = self.half.as_ref().is_some_and(|half| *half == self.location && half.exists());
+        if half {
+            self.notice = Some(self.half_restored(&self.location));
+        }
+        half
+    }
+
+    fn open_last(&mut self, root: Option<PathBuf>, config: &Path) {
         let Some(root) = root else {
             self.notice = Some(format!("Ribbon could not read {}, so it does not know where your library is. Choose the folder of your library.", self.tilde(config)));
             return;
@@ -440,7 +491,7 @@ impl App {
     }
 
     pub fn create_library(&mut self) {
-        if self.is_restoring() {
+        if self.is_restoring() || self.is_half_restored() {
             return;
         }
         if self.location.exists() && !self.location.join(crate::library::DB_NAME).exists() {
@@ -566,8 +617,11 @@ impl App {
     }
 
     pub fn restore(&mut self, repository: String, books_only: bool) {
-        if self.is_restoring() {
+        if self.is_restoring() || self.is_half_restored() {
             return;
+        }
+        if !self.demo {
+            config_file().and_then(|config| keep_restoring(&config, Some(&self.location)));
         }
         self.prepare(format!("Fetching {repository} from GitHub…"), move |into| backup::restore(&repository, into, books_only));
     }
@@ -601,7 +655,12 @@ impl App {
                 self.open_location();
                 self.notice = self.notice.take().or(notice);
             }
-            Err(e) => self.notice = Some(e),
+            Err(e) => {
+                self.notice = Some(e);
+                if !self.demo {
+                    config_file().and_then(|config| keep_restoring(&config, None));
+                }
+            }
         }
         true
     }
@@ -1745,6 +1804,45 @@ mod tests {
             }
         };
         assert!(!root.exists(), "{why}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_restore_that_stopped_gives_a_notice_and_does_not_open_as_a_library() {
+        let home = scratch("half");
+        let (config, root) = (home.join("config.json"), home.join("Disk/Ribbon"));
+        let launch = || {
+            let mut app = app(&home);
+            app.open_saved(&config);
+            app
+        };
+        keep_restoring(&config, Some(&root)).unwrap();
+        assert_eq!(launch().notice, None, "there is no folder to delete");
+
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(backup::RECORDS), "{\"books\": []}").unwrap();
+        let mut half = launch();
+        let stopped = half.notice.take().unwrap();
+        assert!(stopped.contains(&half.tilde(&root)));
+        half.create_library();
+        assert_eq!((half.notice.take(), half.is_restoring(), half.lib.is_none()), (Some(stopped.clone()), false, true));
+        half.restore("ada/ribbon-library".into(), false);
+        assert_eq!((half.notice.take(), half.is_restoring(), root.exists()), (Some(stopped.clone()), false, true));
+        std::fs::remove_dir_all(&root).unwrap();
+        half.create_library();
+        assert!(half.lib.is_some());
+        keep_restoring(&config, None).unwrap();
+        assert!(!config.exists());
+
+        let library = home.join("Books/Ribbon");
+        Library::open(&library).unwrap();
+        std::fs::write(&config, serde_json::json!({ "library": library }).to_string()).unwrap();
+        keep_restoring(&config, Some(&root)).unwrap();
+        let open = launch();
+        assert_eq!((open.lib.is_some(), open.location == library, open.notice), (true, true, Some(stopped)));
+        keep_restoring(&config, None).unwrap();
+        let open = launch();
+        assert_eq!((open.lib.is_some(), open.notice), (true, None));
         let _ = std::fs::remove_dir_all(&home);
     }
 
