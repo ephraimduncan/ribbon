@@ -1,17 +1,20 @@
 use crate::book::Meta;
 use crate::book::html::{self, Token};
-use crate::library::db::BookRow;
+use crate::hash::FastMap;
+use crate::library::db::{BookId, BookRow, Db};
 use crate::library::search::fold;
-use crate::state::{App, decode};
+use crate::library::{par_map, thumbnail};
+use crate::state::{App, Cover};
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_COVER, RADIUS_SHEET, face, italic, tabular};
 use crate::ui;
 use crate::views;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use icu_properties::CodePointMapData;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
-use rune::{El, Key, KeyEvent, Pixels, ScrollSpec, Waker, col, el, row, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Waker, col, el, row, text};
 use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -30,7 +33,7 @@ const SOURCES: [(&str, Ask); 4] = [(APPLE_BOOKS, ask_apple_books), (GOODREADS, a
 const SEARCHES: usize = 4;
 static WEB: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into());
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Match {
     pub source: &'static str,
     pub title: String,
@@ -42,11 +45,12 @@ pub struct Match {
     pub series_index: f64,
     pub description: String,
     pub cover: Option<Vec<u8>>,
+    /// The decoded cover, which only the shown book and the next one have.
+    pub picture: Option<Cover>,
 }
 
 type Ask = fn(&str, &str) -> Result<Vec<Match>, String>;
-type Found = (Vec<Match>, Vec<Option<Pixels>>);
-type Answer = (i64, &'static str, Result<Found, String>);
+type Answer = (i64, &'static str, Result<Vec<Match>, String>);
 /// The books that a source has not started to search for: the id, the title and the author.
 type Queue = Arc<Mutex<VecDeque<(i64, String, String)>>>;
 
@@ -58,7 +62,6 @@ pub struct Job {
     pub take: [bool; 7],
     pub take_cover: bool,
     matches: Vec<Match>,
-    covers: Vec<Option<Pixels>>,
     /// How many sources did not answer yet.
     waiting: usize,
     /// The dialog showed a match of this book.
@@ -107,25 +110,23 @@ fn held(book: &BookRow, i: usize) -> String {
 
 impl Job {
     pub fn new(book: BookRow) -> Job {
-        Job { book, pick: 0, take: [true; 7], take_cover: true, matches: Vec::new(), covers: Vec::new(), waiting: SOURCES.len(), seen: false, failures: Vec::new() }
+        Job { book, pick: 0, take: [true; 7], take_cover: true, matches: Vec::new(), waiting: SOURCES.len(), seen: false, failures: Vec::new() }
     }
 
     #[cfg(any(debug_assertions, test))]
     pub fn found(&mut self, matches: Vec<Match>) {
-        self.covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
         self.matches = matches;
         self.waiting = 0;
     }
 
     /// Keeps the matches in the order of `SOURCES`, but puts them last if the user saw one, so that its place stays.
-    fn hear(&mut self, source: &str, answer: Result<Found, String>) {
+    fn hear(&mut self, source: &str, answer: Result<Vec<Match>, String>) {
         self.waiting -= 1;
         match answer {
-            Ok((matches, covers)) => {
+            Ok(matches) => {
                 let rank = |name: &str| SOURCES.iter().position(|(source, _)| *source == name);
                 let at = if self.seen { self.matches.len() } else { self.matches.partition_point(|m| rank(m.source) < rank(source)) };
                 self.matches.splice(at..at, matches);
-                self.covers.splice(at..at, covers);
             }
             Err(e) => self.failures.push(format!("{source} ({e})")),
         }
@@ -139,7 +140,11 @@ impl Job {
         self.matches.get(self.pick)
     }
 
-    fn merged(&self) -> Option<(Meta, Option<&[u8]>)> {
+    fn cover(&self) -> Option<&[u8]> {
+        self.shown()?.cover.as_deref().filter(|_| self.take_cover)
+    }
+
+    fn merged(&self) -> Option<Meta> {
         let found = self.shown()?;
         let pick = |i: usize| if self.take[i] && !found.field(i).is_empty() { found.field(i) } else { held(&self.book, i) };
         let tags = if self.take[4] && !found.tags.is_empty() { found.tags.clone() } else { self.book.tags.clone() };
@@ -149,7 +154,7 @@ impl Job {
             0.0 if same => (&found.series, self.book.series_index),
             number => (&found.series, number),
         };
-        let meta = Meta {
+        Some(Meta {
             title: pick(0),
             author: pick(1),
             translator: pick(2),
@@ -159,8 +164,7 @@ impl Job {
             series_index,
             description: pick(6),
             language: String::new(),
-        };
-        Some((meta, found.cover.as_deref().filter(|_| self.take_cover)))
+        })
     }
 }
 
@@ -184,6 +188,48 @@ impl Fetch {
             job.seen |= !job.matches.is_empty();
         }
     }
+
+    /// Decodes the covers of the shown book and of the next one, which Skip shows, and drops the pixels of the others.
+    /// A cover that is not a picture counts as none. True if there was one.
+    fn decode_covers(&mut self, waker: Option<&Waker>) -> bool {
+        let mut failed = false;
+        for (i, job) in self.jobs.iter_mut().enumerate() {
+            for found in &mut job.matches {
+                if i != self.at && i != self.at + 1 {
+                    found.picture = None;
+                    continue;
+                }
+                if found.picture.is_none() {
+                    found.picture = found.cover.clone().map(|bytes| decode(bytes, waker.cloned()));
+                }
+                if found.picture.as_ref().is_some_and(|picture| picture.failed.load(Ordering::Relaxed)) {
+                    (found.cover, found.picture) = (None, None);
+                    failed = true;
+                }
+            }
+        }
+        failed
+    }
+}
+
+/// Decodes on a thread, or at once if there is no waker, as in a snapshot.
+fn decode(bytes: Vec<u8>, waker: Option<Waker>) -> Cover {
+    let cover = Cover::default();
+    let (target, on_thread) = (cover.clone(), waker.is_some());
+    let fill = move || {
+        if target.decode(&bytes).is_none() {
+            target.failed.store(true, Ordering::Relaxed);
+            if let Some(wake) = waker {
+                wake();
+            }
+        }
+    };
+    if on_thread {
+        std::thread::spawn(fill);
+    } else {
+        fill();
+    }
+    cover
 }
 
 fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, Ask); 4]) -> (Receiver<Answer>, Vec<Queue>) {
@@ -197,12 +243,7 @@ fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, 
             let (send, waker, waiting) = (send.clone(), waker.clone(), waiting.clone());
             std::thread::spawn(move || {
                 while let Some((id, title, author)) = waiting.lock().ok().and_then(|mut books| books.pop_front()) {
-                    let search = || {
-                        let matches = ask(&title, &author)?;
-                        let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
-                        Ok((matches, covers))
-                    };
-                    let answer = std::panic::catch_unwind(search).unwrap_or_else(|_| Err("the search stopped".into()));
+                    let answer = std::panic::catch_unwind(|| ask(&title, &author)).unwrap_or_else(|_| Err("the search stopped".into()));
                     if send.send((id, source, answer)).is_err() {
                         return;
                     }
@@ -226,7 +267,7 @@ pub fn poll(s: &mut App) -> bool {
             changed = true;
         }
     }
-    changed
+    changed | fetch.decode_covers(s.waker.as_ref())
 }
 
 pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
@@ -251,11 +292,11 @@ fn step_match(s: &mut App, by: isize) {
     }
 }
 
-fn write(db: &crate::library::db::Db, job: &Job) -> rusqlite::Result<()> {
-    let Some((meta, cover)) = job.merged() else { return Ok(()) };
+fn write(db: &Db, job: &Job, covers: &FastMap<BookId, Vec<u8>>) -> rusqlite::Result<()> {
+    let Some(meta) = job.merged() else { return Ok(()) };
     db.set_meta(job.book.id, &meta)?;
-    if let Some(cover) = cover.and_then(crate::library::thumbnail) {
-        db.set_cover(job.book.id, &cover)?;
+    if let Some(cover) = covers.get(&job.book.id) {
+        db.set_cover(job.book.id, cover)?;
     }
     Ok(())
 }
@@ -283,7 +324,8 @@ fn apply(s: &mut App, all: bool) {
     let Some(fetch) = &mut s.fetch else { return };
     let chosen: Vec<&Job> = if all { fetch.jobs.iter().collect() } else { fetch.jobs.get(fetch.at).into_iter().collect() };
     let result = if let Some(lib) = &s.lib {
-        lib.db.transaction(|db| chosen.into_iter().try_for_each(|job| write(db, job))).map_err(|e| e.to_string())
+        let covers = par_map(&chosen, |job| Some((job.book.id, thumbnail(job.cover()?)?))).into_iter().collect();
+        lib.db.transaction(|db| chosen.iter().try_for_each(|job| write(db, job, &covers))).map_err(|e| e.to_string())
     } else {
         Ok(())
     };
@@ -383,7 +425,7 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
 
 fn covers(s: &App, job: &Job, found: &Match, p: &Palette) -> El {
     let chosen = |on: bool, frame: El| if on { frame.box_shadow(theme::ring(2.0, p.wall)).box_shadow(theme::ring(4.0, p.ink)) } else { frame };
-    let picture = job.covers.get(job.pick).and_then(Option::as_ref);
+    let picture = found.picture.as_ref();
     let tile = |key: &'static str, picture: El, caption: &str, on: bool| {
         col().key(key).role("radio").checked(on).w(96.0).gap(10.0)
             .child(chosen(on, el().size(96.0, 144.0).radius(RADIUS_COVER).child(picture)))
@@ -400,8 +442,8 @@ fn covers(s: &App, job: &Job, found: &Match, p: &Palette) -> El {
     let mine = views::cover(s, &job.book, 96.0, 144.0, false);
     let mine = tile("cover-kept", mine, if has { "In your library" } else { "None in the file" }, !job.take_cover || picture.is_none());
     let mut choices = row().gap(24.0);
-    if let Some(pixels) = picture {
-        let picture = el().size(96.0, 144.0).pixels_fit(pixels, rune::SurfaceFit::Fill).clip_rounded(RADIUS_COVER);
+    if let Some(cover) = picture {
+        let picture = el().size(96.0, 144.0).pixels_fit(&cover.pixels, rune::SurfaceFit::Fill).clip_rounded(RADIUS_COVER);
         choices = choices.child(choice(tile("cover-found", picture, found.source, job.take_cover), true)).child(choice(mine, false));
     } else {
         choices = choices.child(mine);
@@ -739,10 +781,9 @@ mod tests {
         let mut job = Job::new(BookRow { title: "anna karenina".into(), author: "Tolstoy, Leo".into(), tags: vec!["History, Ancient".into()], ..BookRow::default() });
         job.found(vec![Match { title: "Anna Karenina".into(), author: "Leo Tolstoy".into(), published: "1878".into(), ..Match::default() }]);
         job.take[1] = false;
-        let (meta, cover) = job.merged().unwrap();
+        let meta = job.merged().unwrap();
         assert_eq!((meta.title.as_str(), meta.author.as_str(), meta.published.as_str(), meta.series.as_str()), ("Anna Karenina", "Tolstoy, Leo", "1878", ""));
         assert_eq!(meta.tags, ["History, Ancient"]);
-        assert!(cover.is_none());
     }
 
     #[test]
@@ -751,7 +792,7 @@ mod tests {
             let mut job = Job::new(BookRow { series: held.0.into(), series_index: held.1, ..BookRow::default() });
             job.found(vec![Match { series: found.0.into(), series_index: found.1, ..Match::default() }]);
             job.take[5] = take;
-            let (meta, _) = job.merged().unwrap();
+            let meta = job.merged().unwrap();
             (meta.series, meta.series_index)
         };
         let is = |series: &str, number: f64| (series.to_string(), number);
@@ -765,21 +806,21 @@ mod tests {
 
     #[test]
     fn each_source_adds_its_matches() {
-        let titled = |title: &str| Ok((vec![Match { title: title.into(), ..Match::default() }], vec![None]));
-        let none = || Ok((Vec::new(), Vec::new()));
+        let titled = |title: &str| Ok(vec![Match { title: title.into(), ..Match::default() }]);
+        let none = || Ok(Vec::new());
         let mut job = Job::new(BookRow::default());
         job.hear(OPEN_LIBRARY, none());
         assert!(job.searching());
-        job.hear(APPLE_BOOKS, Ok((vec![Match::default(); 2], vec![None; 2])));
+        job.hear(APPLE_BOOKS, Ok(vec![Match::default(); 2]));
         job.pick = 1;
         job.hear(GOODREADS, titled("late"));
         job.hear(LIBGEN, Err("down".into()));
-        assert_eq!((job.pick, job.matches.len(), job.covers.len(), job.waiting), (1, 3, 3, 0));
+        assert_eq!((job.pick, job.matches.len(), job.waiting), (1, 3, 0));
 
         for (seen, order) in [(false, [APPLE_BOOKS, GOODREADS, LIBGEN]), (true, [LIBGEN, GOODREADS, APPLE_BOOKS])] {
             let mut job = Job::new(BookRow::default());
             for source in [LIBGEN, GOODREADS, APPLE_BOOKS] {
-                job.hear(source, Ok((vec![Match { source, ..Match::default() }], vec![None])));
+                job.hear(source, Ok(vec![Match { source, ..Match::default() }]));
                 job.seen = seen;
             }
             assert_eq!(job.matches.iter().map(|m| m.source).collect::<Vec<_>>(), order);
@@ -880,7 +921,7 @@ mod tests {
         app.refresh();
         let (send, answers) = channel();
         app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 1, failed: false, answers, queues: Vec::new() });
-        let titled = |title: &str| Ok((vec![Match { title: title.into(), ..Match::default() }], vec![None]));
+        let titled = |title: &str| Ok(vec![Match { title: title.into(), ..Match::default() }]);
 
         send.send((one, APPLE_BOOKS, titled("New one"))).unwrap();
         assert!(poll(&mut app));
@@ -913,6 +954,70 @@ mod tests {
         let mut titles: Vec<&str> = app.data.books.iter().map(|b| b.title.as_str()).collect();
         titles.sort();
         assert_eq!(titles, ["New one", "New two", "three"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn jpeg(height: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(60, height).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn only_the_shown_book_and_the_next_hold_pixels() {
+        let mut app = App::blank(std::env::temp_dir());
+        let (woke, wakes) = channel();
+        app.waker = Some(Arc::new(move || woke.send(()).unwrap()));
+        let jobs = (0..4).map(|id| {
+            let mut job = Job::new(BookRow { id, ..BookRow::default() });
+            job.found([Some(jpeg(90)), None, Some(b"not a picture".to_vec())].map(|cover| Match { cover, ..Match::default() }).into());
+            job
+        }).collect();
+        app.fetch = Some(Fetch { jobs, at: 0, failed: false, answers: channel().1, queues: Vec::new() });
+        for (at, broken, near) in [(0, 2, [true, true, false, false]), (2, 2, [false, false, true, true]), (3, 0, [false, false, false, true])] {
+            app.fetch.as_mut().unwrap().at = at;
+            poll(&mut app);
+            for _ in 0..broken {
+                wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            assert_eq!(poll(&mut app), broken > 0);
+            let jobs = &app.fetch.as_ref().unwrap().jobs;
+            assert_eq!(jobs.iter().map(|job| job.matches[0].picture.is_some()).collect::<Vec<_>>(), near);
+            assert!(jobs.iter().all(|job| job.matches[1].picture.is_none() && job.matches[2].picture.is_none()));
+            assert!(jobs[at].matches[2].cover.is_none());
+            let shown = jobs[at].matches[0].picture.as_ref().unwrap();
+            while shown.pixels.size() != (60, 90) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn apply_to_all_gives_each_book_its_own_cover() {
+        let root = std::env::temp_dir().join(format!("ribbon-check-fetch-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::blank(root.clone());
+        let lib = crate::library::Library::open(&root.join("Books")).unwrap();
+        let old = jpeg(50);
+        // A cover that is not a picture, no cover, and a cover that the user does not take keep the old one.
+        let cases = [(Some(jpeg(90)), true, jpeg(90)), (Some(b"not a picture".to_vec()), true, old.clone()), (Some(jpeg(91)), true, jpeg(91)), (None, true, old.clone()), (Some(jpeg(92)), false, old.clone()), (Some(jpeg(93)), true, jpeg(93))];
+        for i in 0..cases.len() {
+            lib.db.add_book(&format!("{i}.epub"), "epub", &Meta { title: i.to_string(), ..Meta::default() }, (1, 1), Some(&old), 0).unwrap();
+        }
+        let jobs = lib.db.books().unwrap().into_iter().map(|book| {
+            let (cover, take, _) = cases[book.title.parse::<usize>().unwrap()].clone();
+            let mut job = Job { take_cover: take, ..Job::new(book) };
+            job.found(vec![Match { author: "New".into(), cover, ..Match::default() }]);
+            job
+        }).collect();
+        app.lib = Some(lib);
+        app.fetch = Some(Fetch { jobs, at: 0, failed: false, answers: channel().1, queues: Vec::new() });
+        apply(&mut app, true);
+        let db = &app.lib.as_ref().unwrap().db;
+        for book in db.books().unwrap() {
+            assert_eq!(book.author, "New");
+            assert!(db.cover(book.id).unwrap().as_ref() == Some(&cases[book.title.parse::<usize>().unwrap()].2), "book {}", book.title);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
