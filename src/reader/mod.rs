@@ -427,6 +427,16 @@ impl Reader {
         self.bible.width.clamp(bible::NARROWEST, (self.room() - BOOK_LEAST).max(bible::NARROWEST)).round()
     }
 
+    /// Sets the width after a drag of `dx` points from the width `from`, which can be wider than the window has room for.
+    /// Only a width that shows is kept.
+    pub fn drag_bible(&mut self, from: f32, dx: f32) {
+        self.bible.width = from;
+        let start = self.bible_width();
+        self.bible.width = start - dx;
+        let width = self.bible_width();
+        self.bible.width = if width == start { from } else { width };
+    }
+
     fn margin_in(&self, room: f32) -> f32 {
         (room * self.look.margin()).round().max(32.0)
     }
