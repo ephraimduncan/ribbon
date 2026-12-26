@@ -748,7 +748,10 @@ fn commit(lib: &Library) -> Result<bool, String> {
     export(lib)?;
     let large = lib.files().into_iter().filter(|file| fs::metadata(file).is_ok_and(|about| about.len() > LARGEST)).map(|file| escape_exclude(&lib.relative(&file)));
     write_if_changed(&root.join(".git/info/exclude"), large.collect::<String>().as_bytes())?;
-    run(root, "git", &["add", "-A"])?;
+    // Books and covers are compressed already. By default, git compresses each one two times and compares it with the others.
+    let first = run(root, "git", &["rev-parse", "-q", "--verify", "HEAD"]).is_err();
+    let as_is: &[&str] = if first { &["-c", "core.compression=0", "-c", "core.bigFileThreshold=32k"] } else { &[] };
+    run(root, "git", &[as_is, &["add", "-A"]].concat())?;
     if run(root, "git", &["status", "--porcelain"])?.trim().is_empty() {
         return Ok(false);
     }
