@@ -1,4 +1,4 @@
-use super::cover;
+use super::{cover, notice, short_day};
 use crate::actions;
 use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Read, day_of};
@@ -64,9 +64,20 @@ impl Pace {
         Pace { books, library }
     }
 
+    fn speed(&self, book: BookId) -> i64 {
+        self.books.get(&book).copied().unwrap_or(self.library).max(1)
+    }
+
+    pub fn seconds(&self, book: &BookRow) -> Option<i64> {
+        book.words.map(|words| words as i64 * 60 / self.speed(book.id))
+    }
+
+    fn seconds_left(&self, book: &BookRow) -> i64 {
+        i64::from(book.reading.minutes_left) * i64::from(WORDS_A_MINUTE) * 60 / self.speed(book.id)
+    }
+
     pub fn time_to_read(&self, book: &BookRow) -> Option<String> {
-        let speed = self.books.get(&book.id).copied().unwrap_or(self.library);
-        book.words.map(|words| span(words as i64 * 60 / speed.max(1)))
+        self.seconds(book).map(span)
     }
 }
 
@@ -86,8 +97,9 @@ pub fn hours_from_seconds(seconds: i64) -> String {
     }
 }
 
-pub(super) fn date(day: i32) -> String {
-    chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format("%-d %b").to_string()).unwrap_or_default()
+fn date(day: i32, today: i32) -> String {
+    let at = chrono::NaiveDate::from_num_days_from_ce_opt;
+    at(day).zip(at(today)).map(|(day, today)| short_day(day, today)).unwrap_or_default()
 }
 
 pub(super) fn grouped(n: i64) -> String {
@@ -189,14 +201,14 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         let cell = row().grow(1.0).min_w(0.0).h(14.0);
         match DAYS - 1 - i {
             0 => cell.justify_end().child(text("Today").font(small()).color(p.ink).nowrap()),
-            ago if ago % 7 == 0 => cell.justify_center().child(text(date(day_of(i))).font(small()).color(p.label).nowrap()),
+            ago if ago % 7 == 0 => cell.justify_center().child(text(day_as(day_of(i), "%-d %b")).font(small()).color(p.label).nowrap()),
             _ => cell,
         }
     });
     let total: i64 = seconds.iter().sum();
     let days_read = seconds.iter().filter(|read| **read > 0).count().max(1) as i64;
     let said = match pointed.and_then(|day| Some((day, *seconds.get(usize::try_from(day - day_of(0)).ok()?)?))) {
-        Some((day, read)) => text(format!("{} · {}", weekday(day), span(read))).color(p.ink),
+        Some((day, read)) => text(format!("{} · {}", day_as(day, "%a %-d %b"), span(read))).color(p.ink),
         None if total == 0 => text("No reading counted yet").color(p.label),
         None => text(format!("{} · {} on a day of reading", span(total), span(total / days_read))).color(p.label),
     };
@@ -204,8 +216,8 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
     bars("Last 30 days", &days, today, pointed, dates, said, p)
 }
 
-fn weekday(day: i32) -> String {
-    chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format("%a %-d %b").to_string()).unwrap_or_default()
+pub(super) fn day_as(day: i32, format: &str) -> String {
+    chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format(format).to_string()).unwrap_or_default()
 }
 
 pub fn page(s: &App, p: &Palette) -> El {
@@ -214,6 +226,9 @@ pub fn page(s: &App, p: &Palette) -> El {
     let total_rows = 1 + st.books.len();
     let list = col()
         .key("stats-rows")
+        .role("grid")
+        .label("Statistics of each book")
+        .focus_group()
         .w_full()
         .pb(56.0)
         .growth(GrowthSpec::default())
@@ -236,65 +251,69 @@ pub fn page(s: &App, p: &Palette) -> El {
         s.year = (i == 1).then(|| super::year::latest(s));
         s.pointed = None;
     });
-    let (key, body) = match s.year {
-        Some(year) => ("stats-year", super::year::page(s, year, p)),
-        None => ("stats-all", list),
+    let body = match s.year {
+        // The scroll area cuts off what is outside it, so it has room for the focus rings.
+        Some(year) => col().key("stats-year").px(4.0).mx(-4.0).grow(1.0).min_h(0.0).child(super::year::page(s, year, p)).scroll(ScrollSpec::default()),
+        // A window too narrow for the table scrolls it sideways. The figures and the chart keep the width of the page.
+        None => super::library::measured(row().key("stats-scroll")).w_full().grow(1.0).min_h(0.0).scroll_x()
+            .child(col().key("stats-all").grow(1.0).min_w(TABLE).h_full().child(list).scroll(ScrollSpec::default())),
     };
     super::library::main("stats", 28.0)
-        .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)).child(range))
-        .child(col().key(key).w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
+        .child(col().gap(12.0)
+            .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)).child(range))
+            .children(notice(s)))
+        .child(body)
 }
+
+const TITLE: f32 = 154.0;
+/// The columns after the title, each with its width and its least width in a narrow window.
+const COLUMNS: [(&str, f32, f32); 6] = [("Time", 120.0, 90.0), ("Words a minute", 130.0, 100.0), ("Words", 100.0, 72.0), ("Days", 64.0, 40.0), ("Progress", 84.0, 60.0), ("Last read", 84.0, 84.0)];
+/// The least width of a row.
+const TABLE: f32 = 16.0 + TITLE + 90.0 + 100.0 + 72.0 + 40.0 + 60.0 + 84.0;
 
 fn stats_row(s: &App, i: usize, today: i32) -> El {
     let p = Palette::day();
     let st = s.stats_view(today);
     if i == 0 {
+        let width = s.page_width.get();
         let figures = memo("stats-figures", st.rev, || {
             let speed = (st.total_seconds >= 60 && st.total_words > 0).then(|| st.total_words * 60 / st.total_seconds);
-            let time = row().gap(48.0)
+            // Four in a line, or less if the window is too narrow.
+            row().w_full().max_w(752.0).flex_wrap().gaps(28.0, 48.0)
                 .child(figure("Time read", span(st.total_seconds), &p))
                 .child(figure("Today", span(st.today_seconds), &p))
                 .child(figure("Last 7 days", span(st.week_seconds), &p))
-                .child(figure("Days in a row", st.streak.to_string(), &p));
-            let pace = row().gap(48.0)
+                .child(figure("Days in a row", st.streak.to_string(), &p))
                 .child(figure("Words a minute", dash(speed), &p))
                 .child(figure("Words read", grouped(st.total_words), &p))
                 .child(figure("Days read", st.total_days.to_string(), &p))
-                .child(figure("Books finished", st.finished.to_string(), &p));
-            col().gap(28.0).child(time).child(pace)
+                .child(figure("Books finished", st.finished.to_string(), &p))
         });
         let foot = memo("stats-table-head", st.books.is_empty(), || {
             if st.books.is_empty() {
-                return text("Ribbon counts the time from one page turn to the next. Read for a while, and the figures of each book show here.").font(face(13.0, 400.0, 19.0)).color(p.label).w(520.0).wrap();
+                return text("Ribbon counts the time from one page turn to the next. Read for a while, and the figures of each book show here.").font(face(13.0, 400.0, 19.0)).color(p.label).max_w(520.0).wrap();
             }
-            let head = |name: &str, width: f32| text(name).font(italic(13.0, 16.0)).color(p.label).w(width);
+            let head = |name: &str| text(name).font(italic(13.0, 16.0)).color(p.label);
             row().h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-                .child(text("Book").font(italic(13.0, 16.0)).color(p.label).grow(1.0).min_w(0.0))
-                .child(head("Time", 120.0))
-                .child(head("Words a minute", 130.0))
-                .child(head("Words", 100.0))
-                .child(head("Days", 64.0))
-                .child(head("Progress", 84.0))
-                .child(head("Last read", 84.0))
+                .child(head("Book").grow(1.0).min_w(TITLE))
+                .children(COLUMNS.map(|(name, width, least)| head(name).w(width).shrink().min_w(least)))
         });
-        return col().w_full().gap(40.0).child(figures).child(chart_days(&st.days_30, today, s.pointed, &p)).child(foot);
+        let chart = chart_days(&st.days_30, today, s.pointed.filter(|_| s.sheet.is_none()), &p);
+        return col().w_full().gap(40.0).child(col().max_w(width).child(figures)).child(chart.max_w(width)).child(foot);
     }
     let Some(stat) = st.books.get(i - 1) else { return el() };
     let book = &s.data.books[stat.book_idx];
     let id = book.id;
     memo(format!("stats-{id}"), st.rev, || {
         let speed = (stat.seconds >= 60 && stat.words > 0).then(|| stat.words * 60 / stat.seconds);
-        let cell = |value: String, width: f32| text(value).font(tabular(face(13.0, 400.0, 16.0))).color(p.label).w(width);
-        row().key(format!("stats-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).hover_fill(p.hover())
-            .child(row().grow(1.0).min_w(0.0).gap(12.0).pr(12.0).center_y()
+        let values = [span(stat.seconds), dash(speed), grouped(stat.words), stat.days.to_string(), format!("{:.0}%", book.progress * 100.0), stat.last_day.map(|day| date(day, today)).unwrap_or_default()];
+        let cells = COLUMNS.into_iter().zip(values).map(|((_, width, least), value)| text(value).font(tabular(face(13.0, 400.0, 16.0))).color(p.label).w(width).shrink().min_w(least));
+        ui::focusable(row().key(format!("stats-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).hover_fill(p.hover()))
+            .focus_ring(2.0, -2.0, p.ink)
+            .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y()
                 .child(cover(s, book, 20.0, 30.0, false))
                 .child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
-            .child(cell(span(stat.seconds), 120.0))
-            .child(cell(dash(speed), 130.0))
-            .child(cell(grouped(stat.words), 100.0))
-            .child(cell(stat.days.to_string(), 64.0))
-            .child(cell(format!("{:.0}%", book.progress * 100.0), 84.0))
-            .child(cell(stat.last_day.map(date).unwrap_or_default(), 84.0))
+            .children(cells)
             .on_press(move |s: &mut App| s.sheet = Some(Sheet::Stats(id)))
     })
 }
@@ -311,8 +330,8 @@ pub fn sheet(s: &App, id: BookId) -> El {
             .child(text(&book.title).font(tracked(face(20.0, 450.0, 26.0), -0.01)).color(p.ink).w_full().wrap().max_lines(2))
             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label))
             .child(text(format!("{:.0}% read", book.progress * 100.0)).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
-    let left = read.speed().filter(|_| book.reading.minutes_left > 0).map(|speed| span(i64::from(book.reading.minutes_left) * i64::from(WORDS_A_MINUTE) * 60 / speed.max(1)));
-    let days = |day: Option<&i32>| dash(day.map(|day| date(*day)));
+    let left = read.speed().filter(|_| book.reading.minutes_left > 0).map(|_| span(s.index.pace.seconds_left(book)));
+    let days = |day: Option<&i32>| dash(day.map(|day| date(*day, today)));
     let figures = row().w_full().flex_wrap().gaps(28.0, 24.0)
         .child(figure("Time read", span(read.seconds), &p))
         .child(figure("Words a minute", dash(read.speed()), &p))
@@ -331,12 +350,14 @@ pub fn sheet(s: &App, id: BookId) -> El {
             actions::open(s, id);
         }))
     };
-    ui::sheet("book-stats", 560.0, col().gap(28.0).child(about).child(figures).child(chart(reading, today, s.pointed, &p)).child(buttons))
+    ui::sheet("book-stats", 560.0, col().gap(28.0).child(about).child(figures).child(chart(reading, today, s.pointed, &p)), buttons.pt(8.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::db::Reading;
+    use chrono::Datelike;
 
     #[test]
     fn a_book_takes_its_words_at_the_readers_own_pace() {
@@ -347,6 +368,10 @@ mod tests {
         assert_eq!(pace.time_to_read(&book(2, Some(26_600))).as_deref(), Some("1 h 40 min"));
         assert_eq!(pace.time_to_read(&book(3, None)), None);
         assert_eq!(Pace::of(&[]).time_to_read(&book(3, Some(15_000))).as_deref(), Some("1 h 0 min"));
+        let slow = BookRow { id: 2, words: Some(100_000), reading: Reading { minutes_left: 100_000 / WORDS_A_MINUTE - 1, ..Reading::default() }, ..BookRow::default() };
+        assert!(pace.seconds_left(&slow) < pace.seconds(&slow).unwrap(), "a part of the book does not take longer than all of it");
+        let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().num_days_from_ce();
+        assert_eq!([date(day(2026, 12, 12), day(2027, 12, 12)), date(day(2027, 1, 3), day(2027, 12, 12))], ["12 Dec 2026", "3 Jan"]);
         assert_eq!(grouped(-100), "-100");
         assert_eq!(grouped(-1000), "-1,000");
         assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");

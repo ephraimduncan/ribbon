@@ -22,11 +22,27 @@ pub struct Library {
     pub db: Db,
 }
 
+/// What changed in the folder of the library outside Ribbon.
+pub struct Followed {
+    pub moved: bool,
+    pub new: Vec<PathBuf>,
+}
+
 impl Library {
     pub fn open(root: &Path) -> Result<Library, String> {
         fs::create_dir_all(root).map_err(|e| format!("Could not make {}: {e}", root.display()))?;
         let db = Db::open(&root.join(DB_NAME)).map_err(|e| format!("Could not open {DB_NAME}: {e}"))?;
         Ok(Library { root: root.to_path_buf(), db })
+    }
+
+    /// Opens a library that was open before. A folder that the user moved does not come back as an empty library.
+    pub fn reopen(root: &Path) -> Result<Library, String> {
+        is_there(root)?;
+        Library::open(root)
+    }
+
+    pub fn is_there(&self) -> Result<(), String> {
+        is_there(&self.root)
     }
 
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
@@ -48,7 +64,7 @@ impl Library {
             return put(&file);
         }
         let shelf = lost.filter(|_| shelf.is_empty()).map_or(shelf, |b| b.shelf());
-        let folder = self.folder(shelf).map_err(|e| e.to_string())?;
+        let folder = self.folder(shelf)?;
         let target = self.free_path(&folder, &file_stem(&found.meta), found.format, id)?;
         let copied = fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"));
         copied.and_then(|_| put(&target)).inspect_err(|_| drop(fs::remove_file(&target)))
@@ -92,27 +108,27 @@ impl Library {
         shelves.into_iter().map(|(_, name)| name).collect()
     }
 
-    pub fn add_shelf(&self, name: &str) -> io::Result<()> {
+    pub fn add_shelf(&self, name: &str) -> Result<(), String> {
         self.folder(name).map(drop)
     }
 
     /// The folder of a shelf, by the name that it has on the disk: a new shelf gets a clean name, but the file manager can make other names.
-    fn folder(&self, shelf: &str) -> io::Result<PathBuf> {
+    fn folder(&self, shelf: &str) -> Result<PathBuf, String> {
+        self.is_there()?;
         if shelf.is_empty() {
             return Ok(self.root.clone());
         }
         let known = self.shelves().iter().any(|name| backup::fold(name) == backup::fold(shelf));
         let folder = self.root.join(if known { shelf.to_string() } else { clean(shelf) });
-        fs::create_dir_all(&folder)?;
         // macOS finds a folder also by a name with another letter case or Unicode form.
-        let real = folder.canonicalize()?;
-        let inside = real.parent() == Some(self.root.canonicalize()?.as_path());
-        Ok(real.file_name().filter(|_| inside).map_or(folder, |name| self.root.join(name)))
+        let real = fs::create_dir_all(&folder).and_then(|()| Ok((folder.canonicalize()?, self.root.canonicalize()?)));
+        let (real, root) = real.map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+        Ok(real.file_name().filter(|_| real.parent() == Some(root.as_path())).map_or(folder, |name| self.root.join(name)))
     }
 
     pub fn shelve(&self, book: &BookRow, shelf: &str) -> Result<(), String> {
         let from = self.path_of(book);
-        let folder = self.folder(shelf).map_err(|e| e.to_string())?;
+        let folder = self.folder(shelf)?;
         if from.parent() == Some(folder.as_path()) {
             return Ok(());
         }
@@ -133,6 +149,7 @@ impl Library {
     }
 
     pub fn remove(&self, book: &BookRow) -> Result<(), String> {
+        self.is_there()?;
         let file = self.path_of(book);
         if file.exists() {
             trash::delete(&file).map_err(|e| format!("Could not move {} to the Trash: {e}", book.title))?;
@@ -143,27 +160,8 @@ impl Library {
     /// Brings the books level with the files, which the user can move, rename and change outside the app.
     pub fn sync(&self, now: i64) -> Result<(), String> {
         let books = self.db.books().map_err(|e| e.to_string())?;
-        let on_disk: FastMap<String, u64> = self.files().iter().map(|file| (self.relative(file), size_of(file))).collect();
-        // A file with a different size can be a new edition, or the file of a different book.
-        let (kept, mut lost): (Vec<&BookRow>, Vec<&BookRow>) = books.iter().partition(|b| on_disk.get(&b.path) == Some(&b.size));
-        lost.sort_by_key(|b| b.id);
-        let kept: FastSet<&str> = kept.iter().map(|b| b.path.as_str()).collect();
-        let mut strays: Vec<&str> = on_disk.keys().map(String::as_str).filter(|path| !kept.contains(path)).collect();
-        strays.sort_unstable();
-
-        // A file that only moved keeps its name and its size, so there is no need to read it.
-        let mut moved: FastMap<(&str, u64), VecDeque<&str>> = FastMap::default();
-        for &path in &strays {
-            moved.entry((file_name(path), on_disk[path])).or_default().push_back(path);
-        }
-        let mut homes: FastMap<&str, BookId> = FastMap::default();
-        lost.retain(|book| {
-            let path = moved.get_mut(&(book.file_name(), book.size)).and_then(VecDeque::pop_front);
-            homes.extend(path.map(|path| (path, book.id)));
-            path.is_none()
-        });
-        strays.retain(|path| !homes.contains_key(path));
-
+        let on_disk = self.on_disk();
+        let Compared { lost, strays, mut homes } = compare(&books, &on_disk);
         let files: Vec<(&str, PathBuf)> = strays.iter().map(|path| (*path, self.path_from_rel(path))).collect();
         let found: Vec<(&str, Found)> = par_map(&files, |(path, file)| Some((*path, Found::read(file).ok()?)));
         let mut pairs = Vec::new();
@@ -185,6 +183,36 @@ impl Library {
             }
         }
 
+        let paths = self.new_paths(&lost, &homes)?;
+        self.db
+            .transaction(|db| {
+                set_paths(db, &paths)?;
+                found.iter().try_for_each(|(path, file)| record(db, path, file, homes.get(path).copied(), now).map(drop))
+            })
+            .map_err(|e| e.to_string())?;
+        self.find_covers(&on_disk)?;
+        self.count_words(&on_disk)
+    }
+
+    /// Gives each book that moved in the folder its new path, and finds the files that no book has. It reads no book, so it is quick.
+    pub fn follow(&self) -> Result<Followed, String> {
+        let books = self.db.book_files().map_err(|e| e.to_string())?;
+        let on_disk = self.on_disk();
+        let Compared { lost, strays, homes } = compare(&books, &on_disk);
+        let paths = self.new_paths(&lost, &homes)?;
+        self.db.transaction(|db| set_paths(db, &paths)).map_err(|e| e.to_string())?;
+        // A file that changed at the path of its book is not new.
+        let changed: FastSet<&str> = lost.iter().map(|b| b.path.as_str()).collect();
+        let new = strays.into_iter().filter(|path| !changed.contains(path)).map(|path| self.path_from_rel(path)).collect();
+        Ok(Followed { moved: !paths.is_empty(), new })
+    }
+
+    fn on_disk(&self) -> FastMap<String, u64> {
+        self.files().iter().map(|file| (self.relative(file), size_of(file))).collect()
+    }
+
+    fn new_paths(&self, lost: &[&BookRow], homes: &FastMap<&str, BookId>) -> Result<Vec<(BookId, String)>, String> {
+        let settled: FastSet<BookId> = homes.values().copied().collect();
         let mut paths: Vec<(BookId, String)> = homes.iter().map(|(path, id)| (*id, path.to_string())).collect();
         for book in lost.iter().filter(|b| !settled.contains(&b.id) && homes.contains_key(b.path.as_str())) {
             // The file of a different book is at the path of this one now.
@@ -192,20 +220,7 @@ impl Library {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             paths.push((book.id, self.relative(&self.free_path(&self.root.join(book.shelf()), &stem, &book.format, None)?)));
         }
-        self.db
-            .transaction(|db| {
-                // Two books can exchange their paths, and a path belongs to one book only.
-                for (id, _) in &paths {
-                    db.set_path(*id, &format!("/{id}"))?;
-                }
-                for (id, path) in &paths {
-                    db.set_path(*id, path)?;
-                }
-                found.iter().try_for_each(|(path, file)| record(db, path, file, homes.get(path).copied(), now).map(drop))
-            })
-            .map_err(|e| e.to_string())?;
-        self.find_covers(&on_disk)?;
-        self.count_words(&on_disk)
+        Ok(paths)
     }
 
     fn path_from_rel(&self, rel: &str) -> PathBuf {
@@ -296,6 +311,51 @@ impl Library {
         }
         out
     }
+}
+
+fn is_there(root: &Path) -> Result<(), String> {
+    if root.join(DB_NAME).exists() {
+        return Ok(());
+    }
+    Err(format!("Ribbon cannot find the library at {}. Put the folder back, or quit Ribbon and open it again to choose where the folder is now.", root.display()))
+}
+
+struct Compared<'a> {
+    lost: Vec<&'a BookRow>,
+    strays: Vec<&'a str>,
+    /// The new path of each book that only moved.
+    homes: FastMap<&'a str, BookId>,
+}
+
+fn compare<'a>(books: &'a [BookRow], on_disk: &'a FastMap<String, u64>) -> Compared<'a> {
+    // A file with a different size can be a new edition, or the file of a different book.
+    let (kept, mut lost): (Vec<&BookRow>, Vec<&BookRow>) = books.iter().partition(|b| on_disk.get(&b.path) == Some(&b.size));
+    lost.sort_by_key(|b| b.id);
+    let kept: FastSet<&str> = kept.iter().map(|b| b.path.as_str()).collect();
+    let mut strays: Vec<&str> = on_disk.keys().map(String::as_str).filter(|path| !kept.contains(path) && !book::is_mac_shadow(file_name(path))).collect();
+    strays.sort_unstable();
+
+    // A file that only moved keeps its name and its size, so there is no need to read it.
+    let mut moved: FastMap<(&str, u64), VecDeque<&str>> = FastMap::default();
+    for &path in &strays {
+        moved.entry((file_name(path), on_disk[path])).or_default().push_back(path);
+    }
+    let mut homes: FastMap<&str, BookId> = FastMap::default();
+    lost.retain(|book| {
+        let path = moved.get_mut(&(book.file_name(), book.size)).and_then(VecDeque::pop_front);
+        homes.extend(path.map(|path| (path, book.id)));
+        path.is_none()
+    });
+    strays.retain(|path| !homes.contains_key(path));
+    Compared { lost, strays, homes }
+}
+
+/// Two books can exchange their paths, and a path belongs to one book only.
+fn set_paths(db: &Db, paths: &[(BookId, String)]) -> rusqlite::Result<()> {
+    for (id, _) in paths {
+        db.set_path(*id, &format!("/{id}"))?;
+    }
+    paths.iter().try_for_each(|(id, path)| db.set_path(*id, path))
 }
 
 fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Option<U> + Sync) -> Vec<U> {
@@ -603,9 +663,11 @@ mod tests {
         fs::create_dir_all(lib.root.join("Moved")).unwrap();
         fs::rename(lib.root.join("Heart of Darkness, Joseph Conrad.fb2"), lib.root.join("Moved").join("Heart of Darkness, Joseph Conrad.fb2")).unwrap();
         fs::copy(&source, lib.root.join("new.fb2")).unwrap();
+        fs::copy(&source, lib.root.join(".hack.fb2")).unwrap();
+        fs::write(lib.root.join("._new.fb2"), FB2).unwrap();
         lib.sync(20).unwrap();
         let books = lib.db.books().unwrap();
-        assert_eq!(books.len(), 2);
+        assert_eq!(books.len(), 3);
         let moved = books.iter().find(|b| b.id == id).unwrap();
         assert_eq!(moved.path, "Moved/Heart of Darkness, Joseph Conrad.fb2");
         assert!(books.iter().any(|b| b.path == "new.fb2"));
@@ -648,6 +710,27 @@ mod tests {
         fs::write(lib.root.join("C/2.fb2"), bare("Something else.")).unwrap();
         lib.sync(15).unwrap();
         assert_eq!((id_at("E/2.fb2"), lib.db.books().unwrap().len()), (Some(third), 6), "a different book can have the same file name");
+    }
+
+    #[test]
+    fn follow_moves_books_and_does_not_take_a_changed_file_for_a_new_one() {
+        let (_dir, lib, _) = library("follow");
+        for (path, text) in [("A/1.fb2", "One."), ("B/1.fb2", "The second book.")] {
+            fs::create_dir_all(lib.root.join(path).parent().unwrap()).unwrap();
+            fs::write(lib.root.join(path), FB2.replace("The Nellie.", text)).unwrap();
+        }
+        lib.sync(10).unwrap();
+        let id_at = |path: &str| lib.db.books().unwrap().iter().find(|b| b.path == path).map(|b| b.id);
+        let (one, two) = (id_at("A/1.fb2"), id_at("B/1.fb2"));
+        let look = || lib.follow().map(|found| (found.moved, found.new)).unwrap();
+        for (from, to) in [("A", "C"), ("B", "A"), ("C", "B")] {
+            fs::rename(lib.root.join(from), lib.root.join(to)).unwrap();
+        }
+        assert_eq!(look(), (true, vec![]));
+        assert_eq!((id_at("B/1.fb2"), id_at("A/1.fb2")), (one, two), "two shelves exchange their names");
+        fs::write(lib.root.join("A/1.fb2"), FB2.replace("Nellie", "Nellie, a cruising yawl")).unwrap();
+        fs::write(lib.root.join("new.fb2"), FB2).unwrap();
+        assert_eq!(look(), (false, vec![lib.root.join("new.fb2")]));
     }
 
     #[test]

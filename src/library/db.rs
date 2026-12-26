@@ -275,6 +275,12 @@ impl Db {
         Ok(books)
     }
 
+    /// The books with only what tells their files apart. To read all of a large library takes too long for each look at its folder.
+    pub fn book_files(&self) -> Result<Vec<BookRow>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, path, size, format FROM books")?;
+        stmt.query_map([], |r| Ok(BookRow { id: r.get(0)?, path: r.get(1)?, size: r.get::<_, i64>(2)? as u64, format: r.get(3)?, ..BookRow::default() }))?.collect()
+    }
+
     pub fn book_paths(&self) -> Result<Vec<(BookId, String)>> {
         self.conn.prepare_cached("SELECT id, path FROM books ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
