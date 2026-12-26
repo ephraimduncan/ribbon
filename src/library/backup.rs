@@ -963,6 +963,14 @@ fn large_files(root: &Path) -> Vec<PathBuf> {
     large
 }
 
+/// The files that are not in the backup because GitHub refuses them.
+pub fn left_out(root: &Path) -> Vec<String> {
+    // The rules have no effect on a file that git has already, so ask git and not the rules.
+    let others = run(root, "git", &["ls-files", "--others", "-z"]).unwrap_or_default();
+    let large = |file: &&str| fs::metadata(root.join(file)).is_ok_and(|about| about.is_file() && about.len() > LARGEST);
+    others.split('\0').filter(|file| !DB_FILES.contains(file)).filter(large).map(String::from).collect()
+}
+
 fn exclude_large(lib: &Library) -> Result<(), String> {
     let folder = lib.root.join(".git/info");
     // Git makes this folder from a template, and the user can have a different one.
@@ -1459,6 +1467,24 @@ mod tests {
         commit_as("My own commit", "-A");
         assert!(commit(&lib).unwrap());
         assert_eq!(git(&["rev-list", "--count", "HEAD"]), "5\n", "a commit of the user stays");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_file_that_git_has_already_is_not_left_out() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-left-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        run(&scratch, "git", &["init", "-q"]).unwrap();
+        let resize = |name: &str, size: u64| fs::File::create(scratch.join(name)).unwrap().set_len(size).unwrap();
+        fs::create_dir(scratch.join("Sea")).unwrap();
+        resize("grew.pdf", 5);
+        commit(&lib).unwrap();
+        assert!(left_out(&scratch).is_empty());
+        resize("grew.pdf", LARGEST + 1);
+        resize("Sea/new “é”.pdf", LARGEST + 1);
+        commit(&lib).unwrap();
+        assert_eq!(left_out(&scratch), ["Sea/new “é”.pdf"]);
         let _ = fs::remove_dir_all(&scratch);
     }
 

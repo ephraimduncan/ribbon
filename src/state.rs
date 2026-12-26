@@ -292,6 +292,8 @@ pub struct App {
     wake: i64,
     pub notice: Option<String>,
     backup: Arc<Mutex<Backup>>,
+    /// The files that are too large for the backup.
+    left_out: Arc<Mutex<Vec<String>>>,
     keeping: Arc<AtomicBool>,
     ask_backup: Option<std::sync::mpsc::Sender<()>>,
     backup_seen: Backup,
@@ -361,6 +363,7 @@ impl App {
             wake: 0,
             notice: None,
             backup: Arc::new(Mutex::new(Backup::Off)),
+            left_out: Arc::default(),
             keeping: Arc::new(AtomicBool::new(false)),
             ask_backup: None,
             backup_seen: Backup::Off,
@@ -420,6 +423,7 @@ impl App {
                 self.ask_backup = None;
                 self.keeping = Arc::new(AtomicBool::new(false));
                 self.backup = Arc::new(Mutex::new(Backup::Off));
+                self.left_out = Arc::default();
                 self.backup_seen = Backup::Off;
                 self.covers.borrow_mut().worker = None;
                 self.covers.borrow_mut().map.clear();
@@ -464,6 +468,10 @@ impl App {
         self.backup.lock().map_or(Backup::Off, |state| state.clone())
     }
 
+    pub fn left_out(&self) -> Vec<String> {
+        self.left_out.lock().map_or(Vec::new(), |files| files.clone())
+    }
+
     pub fn resume_backup(&mut self) {
         if self.waker.is_some() && self.lib.as_ref().is_some_and(|lib| backup::is_on(&lib.root)) {
             self.keep_backup(None);
@@ -479,9 +487,14 @@ impl App {
         }
         let (ask, asked) = std::sync::mpsc::channel();
         self.ask_backup = Some(ask);
-        let (state, keeping, waker) = (self.backup.clone(), self.keeping.clone(), self.waker.clone());
+        let (state, left_out, keeping, waker) = (self.backup.clone(), self.left_out.clone(), self.keeping.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let tell = |next: Backup| {
+                if matches!(next, Backup::Saved(_))
+                    && let Ok(mut left_out) = left_out.lock()
+                {
+                    *left_out = backup::left_out(&root);
+                }
                 if let Ok(mut state) = state.lock() {
                     *state = next;
                 }
