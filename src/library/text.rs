@@ -161,20 +161,25 @@ impl TextIndex {
         let Some(asked) = expression(words) else { return Ok(Vec::new()) };
         // The indexer can remove a book between two reads, so all of them read one state of the index.
         let _read = self.conn.unchecked_transaction()?;
-        let mut best = self.conn.prepare_cached(&format!(
-            "SELECT id, count FROM (
-                SELECT id, row_number() OVER books AS n, count(*) OVER books AS count, min(score) OVER books AS top FROM (
-                    SELECT rowid AS id, bm25(blocks) AS score FROM blocks WHERE blocks MATCH ?1
-                ) WINDOW books AS (PARTITION BY id >> {BOOK_BITS} ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
-            ) WHERE n <= ?2 ORDER BY count DESC, top, id >> {BOOK_BITS}, n"
+        // One pass finds the best rows, and a second pass reads their text. CROSS JOIN keeps SQLite from a look-up of each best row, which would read the whole list of a prefix each time.
+        let mut find = self.conn.prepare_cached(&format!(
+            "WITH best AS MATERIALIZED (
+                SELECT id, n, count, top FROM (
+                    SELECT id, row_number() OVER books AS n, count(*) OVER books AS count, min(score) OVER books AS top FROM (
+                        SELECT rowid AS id, bm25(blocks) AS score FROM blocks WHERE blocks MATCH ?1
+                    ) WINDOW books AS (PARTITION BY id >> {BOOK_BITS} ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                ) WHERE n <= ?2
+            )
+            SELECT id, count, chapter, block, through, highlight(blocks, 0, char(1), char(2)) FROM blocks CROSS JOIN best ON id = blocks.rowid
+            WHERE blocks MATCH ?1 ORDER BY count DESC, top, id >> {BOOK_BITS}, n"
         ))?;
-        let rows: Vec<(i64, i64)> = best.query_map(params![asked, per_book as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut rows = find.query(params![asked, per_book as i64])?;
         let mut found: Vec<BookHits> = Vec::new();
-        for (row, count) in rows {
-            let hit = self.hit(&asked, row)?;
+        while let Some(r) = rows.next()? {
+            let hit = self.marked_hit(r.get(0)?, r.get(2)?, r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?)?;
             match found.last_mut() {
                 Some(last) if last.book == hit.book => last.hits.push(hit),
-                _ => found.push(BookHits { book: hit.book, count: count as usize, hits: vec![hit] }),
+                _ => found.push(BookHits { book: hit.book, count: r.get::<_, i64>(1)? as usize, hits: vec![hit] }),
             }
         }
         Ok(found)
@@ -236,16 +241,33 @@ impl TextIndex {
         Ok(books.into_iter().map(|(verse, books)| (verse, books.len())).collect())
     }
 
-    pub fn optimize(&self) -> rusqlite::Result<()> {
-        self.conn.execute("INSERT INTO blocks (blocks) VALUES ('optimize')", []).map(drop)
+    /// The passages that the most books quote, with the number of books that `citing` finds for each. No two of them share a verse.
+    pub fn most_quoted(&self, most: usize) -> rusqlite::Result<Vec<(Passage, usize)>> {
+        let mut find = self.conn.prepare_cached(&format!(
+            "WITH often AS (
+                SELECT bible, chapter, first, last, count(DISTINCT row >> {BOOK_BITS}) AS books FROM verses GROUP BY bible, chapter, first, last HAVING books > 1 ORDER BY books DESC, bible, chapter, first LIMIT ?1
+            )
+            SELECT o.bible, o.chapter, o.first, o.last, count(DISTINCT v.row >> {BOOK_BITS}) AS books FROM often o
+            JOIN verses v ON v.bible = o.bible AND v.chapter = o.chapter AND v.last >= o.first AND v.first <= o.last
+            GROUP BY o.bible, o.chapter, o.first, o.last ORDER BY books DESC, o.bible, o.chapter, o.first"
+        ))?;
+        let ranked = find.query_map([4 * most as i64], |r| {
+            let (first, last): (u16, u16) = (r.get(2)?, r.get(3)?);
+            Ok((Passage { book: r.get::<_, i64>(0)? as usize, chapter: r.get(1)?, verses: (first..=last).collect() }, r.get::<_, i64>(4)? as usize))
+        })?;
+        let mut list: Vec<(Passage, usize)> = Vec::with_capacity(most);
+        for entry in ranked {
+            let (passage, books) = entry?;
+            let listed = list.iter().any(|(p, _)| p.book == passage.book && p.chapter == passage.chapter && p.verses.iter().any(|v| passage.verses.contains(v)));
+            if !listed && list.len() < most {
+                list.push((passage, books));
+            }
+        }
+        Ok(list)
     }
 
-    fn hit(&self, asked: &str, row: i64) -> rusqlite::Result<Hit> {
-        let (chapter, block, through, marked): (i64, i64, i64, String) = self
-            .conn
-            .prepare_cached("SELECT chapter, block, through, highlight(blocks, 0, char(1), char(2)) FROM blocks WHERE blocks MATCH ?1 AND rowid = ?2")?
-            .query_row(params![asked, row], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        self.marked_hit(row, chapter, block, through, &marked)
+    pub fn optimize(&self) -> rusqlite::Result<()> {
+        self.conn.execute("INSERT INTO blocks (blocks) VALUES ('optimize')", []).map(drop)
     }
 
     fn marked_hit(&self, row: i64, chapter: i64, block: i64, through: i64, marked: &str) -> rusqlite::Result<Hit> {
@@ -542,6 +564,16 @@ mod tests {
     }
 
     #[test]
+    fn the_best_answer_comes_first_in_a_book_and_between_books_with_as_many() {
+        let (_dir, index) = index("top");
+        let long = "Faith comes by hearing, and hearing by the word.";
+        index.add(&listed(1), &book(&[("One", &[long, "Faith and works."])])).unwrap();
+        index.add(&listed(2), &book(&[("One", &[long, "Faith."])])).unwrap();
+        let found = index.search("faith", 2).unwrap();
+        assert_eq!(found.iter().map(|b| (b.book, b.hits.iter().map(|hit| hit.place.block).collect())).collect::<Vec<(BookId, Vec<usize>)>>(), [(2, vec![1, 0]), (1, vec![1, 0])]);
+    }
+
+    #[test]
     fn the_contents_page_is_not_an_answer_but_a_heading_is() {
         use crate::book::html::Link;
         let (_dir, index) = index("contents");
@@ -733,5 +765,22 @@ mod tests {
             let counted = index.quoted(reference::find("Psalm 119").unwrap().book, chapter).unwrap();
             assert_eq!((counted.len(), counted.last()), (40, Some(&(last, 1))), "{chapter}");
         }
+    }
+
+    #[test]
+    fn the_most_quoted_verses_count_books_and_share_no_verse() {
+        let (_dir, index) = index("most");
+        let quotes: [&[&str]; 4] = [
+            &["See John 14:12.", "See Acts 2:4.", "See Acts 2:4 again.", "See Luke 1:1.", "See Luke 1:1 again."],
+            &["See John 14:12.", "See John 14:12-14."],
+            &["See John 14:12-14.", "See Acts 2:4."],
+            &["See John 14:13.", "See Mark 1:1."],
+        ];
+        for (id, blocks) in (1..).zip(quotes) {
+            index.add(&listed(id), &book(&[("One", blocks)])).unwrap();
+        }
+        let list = |most| index.most_quoted(most).unwrap().into_iter().map(|(passage, books)| (passage.label(), books)).collect::<Vec<_>>();
+        assert_eq!(list(5), [("John 14:12–14".to_string(), 4), ("Acts 2:4".to_string(), 2)]);
+        assert_eq!(list(1).len(), 1);
     }
 }

@@ -366,6 +366,23 @@ pub fn stats(s: &mut App) {
     s.nav = Nav::Stats;
 }
 
+pub fn year(s: &mut App) {
+    stats(s);
+    let Some(lib) = &s.lib else { return };
+    let today = crate::library::db::day_of(NOW);
+    let _ = lib.db.transaction(|db| {
+        for (i, book) in s.data.books.iter().filter(|b| b.status == Status::Finished).enumerate() {
+            for ago in (0..5).map(|n| 20 + i as i32 * 9 + n) {
+                let seconds = (900 + ((ago * 31) % 7) * 540) as i64;
+                db.add_reading(crate::library::db::Read { book: book.id, day: today - ago, seconds, words: seconds * 4 })?;
+            }
+        }
+        Ok(())
+    });
+    s.refresh();
+    s.year = Some(2026);
+}
+
 pub fn book_stats(s: &mut App) {
     stats(s);
     s.sheet = s.data.books.first().map(|book| crate::state::Sheet::Stats(book.id));

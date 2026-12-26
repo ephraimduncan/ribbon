@@ -17,6 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Paper {
@@ -139,6 +140,13 @@ pub struct Found {
     pub marks: Vec<Range<usize>>,
 }
 
+/// The place that a jump left, and the place where it landed.
+#[derive(Clone, Copy)]
+pub struct Back {
+    pub from: Place,
+    to: Place,
+}
+
 /// The words that a search of the library found in the block where the book opened.
 pub struct Sought {
     pub place: Place,
@@ -192,6 +200,7 @@ pub struct Reader {
     pub window: Cell<(f32, f32)>,
     pub scroll: Rc<Cell<f32>>,
     pub jump: Option<Place>,
+    pub back: Option<Back>,
     pub starts: Vec<usize>,
     total_rows: usize,
     chapter_byte_prefix: Vec<usize>,
@@ -212,10 +221,28 @@ pub struct Reader {
 #[derive(Default)]
 struct Pictures {
     sizes: FastMap<String, Option<(f32, f32)>>,
-    shown: Vec<(String, Pixels)>,
+    shown: Vec<Picture>,
+}
+
+#[derive(Default)]
+struct Picture {
+    name: String,
+    pixels: Pixels,
+    /// The width that the page asked for last. The worker drops a decode for a different width.
+    wanted: Arc<Mutex<u32>>,
+    /// True from a new layout until the page asks for this picture again. A new width can then take over its pixels.
+    spare: bool,
+}
+
+impl Picture {
+    fn wanted(&self) -> u32 {
+        self.wanted.lock().map_or(0, |wanted| *wanted)
+    }
 }
 
 const PICTURES_KEPT: usize = 16;
+/// How long a new width waits for the next one while the old pixels show, so that a drag of the window edge decodes only when it stops.
+const PICTURE_REST: Duration = Duration::from_millis(200);
 
 fn picture_worker() -> &'static Sender<Box<dyn FnOnce() + Send>> {
     static WORKER: OnceLock<Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
@@ -346,6 +373,7 @@ impl Reader {
             window: Cell::new(init_window),
             scroll: Rc::new(Cell::new(0.0)),
             jump: Some(place),
+            back: None,
             starts,
             total_rows,
             chapter_byte_prefix,
@@ -418,6 +446,9 @@ impl Reader {
     pub fn retype(&mut self) {
         let ty = self.ty();
         self.flow.borrow_mut().retype(ty, &self.book);
+        for picture in &mut self.pictures.get_mut().shown {
+            picture.spare = true;
+        }
     }
 
     pub fn column(&self, chapter: usize) -> Rc<Column> {
@@ -434,31 +465,57 @@ impl Reader {
     }
 
     pub fn picture(&self, name: &str, width: f32) -> Pixels {
-        let limit = (width * 2.0) as u32;
-        let kept_as = format!("{name}@{limit}");
-        let mut pictures = self.pictures.borrow_mut();
-        if let Some(at) = pictures.shown.iter().position(|(shown, _)| *shown == kept_as) {
-            let kept = pictures.shown.remove(at);
-            pictures.shown.push(kept);
-            return pictures.shown[pictures.shown.len() - 1].1.clone();
+        let source = self.picture_size(name).map_or(f32::INFINITY, |(w, _)| w);
+        let limit = (width * 2.0).min(source) as u32;
+        let shown = &mut self.pictures.borrow_mut().shown;
+        let same = shown.iter().position(|p| p.name == name && p.wanted() == limit);
+        let old = same.or_else(|| {
+            let spare = shown.iter().enumerate().filter(|(_, p)| p.spare && p.name == name);
+            spare.min_by_key(|(_, p)| p.wanted().abs_diff(limit)).map(|(at, _)| at)
+        });
+        let mut picture = old.map_or_else(|| Picture { name: name.to_string(), ..Picture::default() }, |at| shown.remove(at));
+        picture.spare = false;
+        let (pixels, wanted) = (picture.pixels.clone(), picture.wanted.clone());
+        shown.push(picture);
+        if shown.len() > PICTURES_KEPT {
+            shown.remove(0);
         }
-        let pixels = Pixels::new();
-        pictures.shown.push((kept_as, pixels.clone()));
-        if pictures.shown.len() > PICTURES_KEPT {
-            pictures.shown.remove(0);
+        if same.is_some() {
+            return pixels;
+        }
+        if let Ok(mut wanted) = wanted.lock() {
+            *wanted = limit;
         }
         let (images, file, name, target, waker) = (self.book.images.clone(), self.book.file.clone(), name.to_string(), pixels.clone(), self.waker.clone());
         let load = move || {
+            // A stale width is better than a blank picture.
+            let skip = |wanted: u32| match target.size().0 {
+                0 => false,
+                shown => shown == limit || wanted != limit,
+            };
+            if wanted.lock().is_ok_and(|wanted| skip(*wanted)) {
+                return;
+            }
             let Some(decoded) = images.read(&file, &name).and_then(|bytes| image::load_from_memory(&bytes).ok()) else { return };
             let decoded = if decoded.width() > limit { decoded.resize(limit, u32::MAX, image::imageops::FilterType::Triangle) } else { decoded };
             let rgba = decoded.to_rgba8();
+            // The lock stops the other worker from setting a newer width between the check and the set.
+            let Ok(wanted) = wanted.lock() else { return };
+            if skip(*wanted) {
+                return;
+            }
             target.set(rgba.width(), rgba.height(), rgba.into_raw());
+            drop(wanted);
             if let Some(waker) = waker {
                 waker();
             }
         };
         if self.waker.is_some() {
-            let _ = picture_worker().send(Box::new(load));
+            let due = Instant::now() + if old.is_some() { PICTURE_REST } else { Duration::ZERO };
+            let _ = picture_worker().send(Box::new(move || {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                load();
+            }));
         } else {
             load();
         }
@@ -576,6 +633,13 @@ impl Reader {
         self.jump = Some(self.place);
         self.picked = None;
         self.marked = None;
+    }
+
+    /// Goes to a place that the reader chose from a list or a link. Jumps with no reading between them keep the first place left.
+    pub fn leap(&mut self, place: Place) {
+        let from = self.back.filter(|back| back.to == self.place).map_or(self.place, |back| back.from);
+        self.go(place);
+        self.back = (self.page_number(from) != self.page_number(self.place)).then_some(Back { from, to: self.place });
     }
 
     pub fn depth_of(&self, place: Place) -> f32 {
@@ -1026,6 +1090,59 @@ mod tests {
         r.find = TextEdit::new("WHALE");
         r.search();
         assert_eq!(r.found.len(), 300);
+
+        let (left, note, contents, read_on) = (r.place, Place { chapter: 3, block: 90, offset: 0 }, Place { chapter: 1, block: 0, offset: 0 }, Place { chapter: 1, block: 60, offset: 0 });
+        r.leap(note);
+        r.leap(contents);
+        assert_eq!(r.back.unwrap().from, left, "two jumps in a row keep the first place");
+        r.place = read_on;
+        r.leap(note);
+        assert_eq!(r.back.unwrap().from, read_on, "a jump after reading keeps the place of the reading");
+        r.leap(read_on);
+        assert!(r.back.is_none(), "a jump to the place that the reader left needs no way back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_layout_decodes_a_picture_into_the_pixels_it_shows() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-pictures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.db.add_book("pictures.epub", "epub", &crate::book::Meta::default(), (10, 0), None, 1000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(300, 200).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let file = dir.join("pictures.epub");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+        zip.start_file("p.png", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(png.get_ref()).unwrap();
+        zip.finish().unwrap();
+        let book = Book { chapters: vec![crate::book::Chapter::default()], file, ..Book::default() };
+
+        let (woke, wakes) = std::sync::mpsc::channel();
+        let mut r = Reader::new(&lib, row, book, Place::default(), Some(Arc::new(move || drop(woke.send(())))));
+        let wait_for = |pixels: &Pixels, size| {
+            let mut decodes = 0;
+            while pixels.size() != size {
+                wakes.recv_timeout(Duration::from_secs(20)).unwrap();
+                decodes += 1;
+            }
+            decodes
+        };
+        let (small, large) = (r.picture("p.png", 50.0), r.picture("p.png", 120.0));
+        wait_for(&small, (100, 67));
+        wait_for(&large, (240, 160));
+
+        for width in 51..=75 {
+            r.retype();
+            assert!(r.picture("p.png", width as f32).size().0 > 0, "a new width blanked the picture");
+        }
+        assert!(wait_for(&small, (150, 100)) < 12, "the widths of a drag that nobody sees were decoded");
+        assert_eq!(large.size(), (240, 160));
+
+        r.retype();
+        wait_for(&r.picture("p.png", 400.0), (300, 200));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
