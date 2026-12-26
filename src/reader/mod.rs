@@ -243,6 +243,8 @@ impl Picture {
 const PICTURES_KEPT: usize = 16;
 /// How long a new width waits for the next one while the old pixels show, so that a drag of the window edge decodes only when it stops.
 const PICTURE_REST: Duration = Duration::from_millis(200);
+/// The same for the rest of a long chapter. The frames of a drag come closer together than this.
+const CHAPTER_REST: Duration = Duration::from_millis(50);
 
 fn picture_worker() -> &'static Sender<Box<dyn FnOnce() + Send>> {
     static WORKER: OnceLock<Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
@@ -455,6 +457,16 @@ impl Reader {
         self.flow.borrow_mut().column(&self.book, chapter, &mut |name| self.picture_size(name))
     }
 
+    pub fn around(&self, chapter: usize, block: usize) -> (Rc<Column>, usize) {
+        self.flow.borrow_mut().around(&self.book, chapter, block, &mut |name| self.picture_size(name))
+    }
+
+    /// The column that the page numbers on the screen come from. A page number for the library needs the new one: call `column` first.
+    fn last_column(&self, chapter: usize) -> Rc<Column> {
+        let last = self.flow.borrow().last_column(chapter);
+        last.unwrap_or_else(|| self.column(chapter))
+    }
+
     pub fn picture_size(&self, name: &str) -> Option<(f32, f32)> {
         if let Some(known) = self.pictures.borrow().sizes.get(name) {
             return *known;
@@ -549,7 +561,8 @@ impl Reader {
         if self.ended && !self.look.pages() { 1.0 } else { self.progress(self.place) }
     }
 
-    fn lay_more(&mut self) -> (bool, bool) {
+    /// Lays out what is still missing, a few milliseconds at a time. Gives the wait before the next call, and if the view changed.
+    fn lay_more(&mut self) -> (Option<Duration>, bool) {
         let began = std::time::Instant::now();
         let watch_toc = self.panel == Some(Panel::Contents);
         let pages_mode = self.look.pages();
@@ -558,15 +571,30 @@ impl Reader {
         let mut laid_any = false;
         while began.elapsed().as_millis() < 6 {
             let Some(chapter) = self.flow.borrow_mut().pending() else {
-                return (false, visible_changed || (laid_any && (watch_toc || pages_mode)));
+                return (None, visible_changed || (laid_any && (watch_toc || pages_mode)));
             };
+            let missing = self.flow.borrow().missing(&self.book, chapter).filter(|_| !pages_mode);
+            if let Some(piece) = missing {
+                // The reader can scroll at the same time, so a piece starts only in the first 2 ms.
+                if began.elapsed().as_millis() >= 2 {
+                    break;
+                }
+                let mut flow = self.flow.borrow_mut();
+                let wait = CHAPTER_REST.saturating_sub(flow.changed.elapsed());
+                if !wait.is_zero() {
+                    return (Some(wait), visible_changed);
+                }
+                flow.piece(&self.book, chapter, piece, &mut |name| self.picture_size(name));
+                continue;
+            }
+            let renumbers = self.bar_shown() && self.flow.borrow().last_column(chapter).is_some();
             self.column(chapter);
             laid_any = true;
-            if watch_toc || (pages_mode && chapter < cur_chapter) {
+            if watch_toc || renumbers || (pages_mode && chapter < cur_chapter) {
                 visible_changed = true;
             }
         }
-        (true, visible_changed)
+        (Some(Duration::from_millis(1)), visible_changed)
     }
 
     pub fn page_counts(&self, chapter: usize) -> (usize, usize) {
@@ -576,13 +604,13 @@ impl Reader {
 
     pub fn local_page(&self, place: Place) -> usize {
         let spread = self.spread();
-        let page = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
+        let page = self.last_column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
         page - page % spread.pages
     }
 
     pub fn page_number(&self, place: Place) -> usize {
         let spread = self.spread();
-        let local = self.column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
+        let local = self.last_column(place.chapter).page_of(place.block, place.offset, self.look.line(), spread.height);
         self.page_counts(place.chapter).0 + local + 1
     }
 
@@ -639,6 +667,7 @@ impl Reader {
     pub fn leap(&mut self, place: Place) {
         let from = self.back.filter(|back| back.to == self.place).map_or(self.place, |back| back.from);
         self.go(place);
+        self.column(self.place.chapter);
         self.back = (self.page_number(from) != self.page_number(self.place)).then_some(Back { from, to: self.place });
     }
 
@@ -697,8 +726,8 @@ impl Reader {
     pub fn reading(&self) -> (f64, Reading) {
         let progress = self.through();
         let spread = self.spread();
-        let (before, pages) = self.page_counts(self.place.chapter);
         let col = self.column(self.place.chapter);
+        let (before, pages) = self.page_counts(self.place.chapter);
         let raw_page = col.page_of(self.place.block, self.place.offset, self.look.line(), spread.height);
         let local = raw_page - raw_page % spread.pages;
         let excerpt = self.book.chapters.get(self.place.chapter).and_then(|chapter| {
@@ -759,8 +788,8 @@ impl Reader {
     pub fn pick(&self, selection: &TextSelection) -> Option<Picked> {
         let ends = selection.texts().iter().filter(|t| t.is_selected()).filter_map(|t| {
             let (chapter, block) = view::block_in(t.path())?;
-            let column = self.flow.borrow().laid(chapter)?;
-            let laid = column.blocks.get(block)?;
+            let (column, at) = self.around(chapter, block);
+            let laid = column.blocks.get(at)?;
             let src_block = self.book.chapters.get(chapter)?.blocks.get(block)?;
             let composed = laid.composed(src_block);
             Some((Place { chapter, block, offset: composed.source_at(t.range().start) }, Place { chapter, block, offset: composed.source_at(t.range().end) }))
@@ -792,6 +821,7 @@ impl Reader {
     pub fn highlight(&mut self, lib: &Library, now: i64) -> Option<i64> {
         let picked = self.picked.take()?;
         let (tint, stroke) = self.pen;
+        self.column(picked.start.chapter);
         let mark = Highlight { id: 0, book: self.row.id, start: picked.start, end: picked.end, text: picked.text, note: String::new(), created: now, label: self.label_at(picked.start), page: self.page_number(picked.start) as u32, tint, stroke };
         let id = lib.db.add_highlight(&mark).ok()?;
         self.highlights.push(Highlight { id, ..mark });
@@ -838,6 +868,7 @@ impl Reader {
     }
 
     pub fn toggle_bookmark(&mut self, lib: &Library, now: i64) {
+        self.column(self.place.chapter);
         if let Some(id) = self.bookmark_here() {
             if lib.db.delete_bookmark(id).is_ok() {
                 self.bookmarks.retain(|b| b.id != id);
@@ -970,9 +1001,9 @@ impl Reader {
             self.bar = Bar::Hidden;
             changed = true;
         }
-        let (has_more, laid_visible) = self.lay_more();
-        if has_more {
-            tx.wake_after(std::time::Duration::from_millis(1));
+        let (wait, laid_visible) = self.lay_more();
+        if let Some(wait) = wait {
+            tx.wake_after(wait);
         }
         if laid_visible {
             changed = true;
@@ -1143,6 +1174,39 @@ mod tests {
 
         r.retype();
         wait_for(&r.picture("p.png", 400.0), (300, 200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_library_gets_the_page_numbers_of_the_new_layout() {
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-numbers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.db.add_book("long.epub", "epub", &crate::book::Meta::default(), (10, 0), None, 1000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let block = crate::book::html::Block { text: "Call me Ishmael. ".repeat(20), ..Default::default() };
+        let book = Book { chapters: vec![crate::book::Chapter { title: String::new(), blocks: vec![block; 300] }], ..Book::default() };
+        let place = Place { chapter: 0, block: 200, offset: 0 };
+        let mut r = Reader::new(&lib, row, book, place, None);
+        let resize = |r: &mut Reader, width: f32| {
+            r.column(0);
+            r.window.set((width, 700.0));
+            r.retype();
+        };
+        let number = |r: &Reader| {
+            r.column(0);
+            r.page_number(place) as u32
+        };
+        resize(&mut r, 500.0);
+        r.toggle_bookmark(&lib, 0);
+        assert_eq!(r.bookmarks[0].page, number(&r));
+        resize(&mut r, 400.0);
+        r.picked = Some(Picked { start: place, end: Place { offset: 4, ..place }, text: "Call".into() });
+        r.highlight(&lib, 0);
+        assert_eq!(r.highlights[0].page, number(&r));
+        resize(&mut r, 300.0);
+        assert_eq!(r.reading().1.page, number(&r));
+        assert!(r.bookmarks[0].page < r.highlights[0].page && r.highlights[0].page < number(&r));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

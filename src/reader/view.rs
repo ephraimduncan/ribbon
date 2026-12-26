@@ -646,8 +646,8 @@ fn scroll_row(s: &App, i: usize) -> El {
             .children(next_in_series(s, r, &p));
     }
     let (chapter, index) = r.block_of(i);
-    let column = r.column(chapter);
-    let Some(laid) = column.blocks.get(index) else { return el() };
+    let (column, at) = r.around(chapter, index);
+    let Some(laid) = column.blocks.get(at) else { return el() };
     let width = r.flow.borrow().ty.column;
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, "text".into()));
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
@@ -807,8 +807,8 @@ fn contents(r: &Reader) -> El {
                 let p = r.look.palette();
                 let here = r.toc_at(r.place) == Some(i);
                 let place = Place { chapter: entry.chapter, block: entry.block, offset: 0 };
-                let is_laid = r.flow.borrow().laid(entry.chapter).is_some();
-                let page = is_laid.then(|| r.page_number(place));
+                let has_pages = r.flow.borrow().last_column(entry.chapter).is_some();
+                let page = has_pages.then(|| r.page_number(place));
                 memo(format!("toc-{i}"), (r.row.id, page, here, p), || {
                     let (number, parsed_name) = &r.toc_parsed[i];
                     let number = r.toc_has_numbers.then(|| number.map(|n| n.to_string()).unwrap_or_default());
