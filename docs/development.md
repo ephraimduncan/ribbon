@@ -34,7 +34,7 @@ cargo run -- --search ~/Books/Ribbon --for "loyalty father"
 cargo run -- --search ~/Books/Ribbon --for "John 14:12"
 ```
 
-The command reads the library and does not change it. It makes the index in the temporary folder, or in the file that `RIBBON_INDEX` names. Then it prints the books that have all of the words, with the best three places in each book. For a Bible reference, it also prints the places that quote the verse. Add `--book ID` to print each place in one book.
+The command reads the library and does not change it. It makes the index in the temporary folder, or in the file that `RIBBON_INDEX` names. Then it prints the first eight books that have all of the words, with the best three places in each book. For a Bible reference, it also prints the first 12 places that quote the verse. Add `--book ID` to print each place in one book.
 
 ## Ribbon.app
 

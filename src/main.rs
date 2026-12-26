@@ -78,6 +78,9 @@ fn main() {
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)
     };
     rune::set_app_icon(include_bytes!("../assets/logo/icon.png")).expect("the app icon is a PNG");
+    // A window ends the process when it quits, and a headless run returns from `run`.
+    #[cfg(debug_assertions)]
+    rune::fast_exit(demo::clear);
     rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((20.0, 20.0)), drag_regions: true })
         .menu_item(menu_item("File", "Add Books…", "mod+o", |_, tx| actions::pick_books(tx)))
@@ -95,6 +98,8 @@ fn main() {
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
         .on_quit(|s: &mut App, _| reader::view::keep_place(s))
         .run();
+    #[cfg(debug_assertions)]
+    demo::clear();
 }
 
 fn menu_item(menu: &str, title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem<App> {

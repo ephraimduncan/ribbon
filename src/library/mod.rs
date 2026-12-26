@@ -13,6 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const DB_NAME: &str = "library.db";
+/// Why `Library::add` does not add a book that is there. The user can also see this text.
+pub const KNOWN: &str = "This book is already in the library.";
 
 const COVER_RULES: &str = "3";
 const SHELF_ORDER: &str = "shelves";
@@ -56,7 +58,7 @@ impl Library {
             None => lost.is_none_or(|b| b.size != found.size) && books.iter().any(|b| b.size == found.size && same_bytes(source, &self.path_of(b))),
         };
         if known {
-            return Err("This book is already in the library.".into());
+            return Err(KNOWN.into());
         }
         let id = lost.map(|b| b.id);
         let put = |file: &Path| self.db.transaction(|db| record(db, &self.relative(file), &found, id, now)).map_err(|e| e.to_string());
