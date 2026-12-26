@@ -321,6 +321,7 @@ mod tests {
         bible.picked = Some(Picked { first: 1, last: 1, text: String::new() });
         assert!(bible.mark(&db, Some((Tint::Blue, Stroke::Marker))).is_err());
         assert!(bible.marks.is_empty());
+        drop(db);
         std::fs::remove_file(&file).unwrap();
     }
 
