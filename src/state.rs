@@ -1110,7 +1110,7 @@ impl App {
     }
 
     /// Puts all that Ribbon did not add in one message, so that a new failure does not hide the one before it.
-    fn miss(&mut self, name: String, why: &str) {
+    pub fn miss(&mut self, name: String, why: &str) {
         self.missed.push((name, why.trim_end_matches('.').to_string()));
         let reasons = self.missed.chunk_by(|a, b| a.1 == b.1).map(|same| {
             let names: Vec<&str> = same.iter().map(|(name, _)| name.as_str()).collect();
