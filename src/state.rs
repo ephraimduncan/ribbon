@@ -433,7 +433,8 @@ impl App {
 
     /// The folder of a restore that stopped opens as a library with no books, or with only some of them.
     fn is_half_restored(&mut self) -> bool {
-        let half = self.half.as_ref().is_some_and(|half| *half == self.location && half.exists());
+        self.half.take_if(|half| !half.exists());
+        let half = self.half.as_ref() == Some(&self.location);
         if half {
             self.notice = Some(self.half_restored(&self.location));
         }
@@ -618,6 +619,11 @@ impl App {
 
     pub fn restore(&mut self, repository: String, books_only: bool) {
         if self.is_restoring() || self.is_half_restored() {
+            return;
+        }
+        // Git refuses such a folder, and the message about a restore that stopped must never tell the user to delete one.
+        if std::fs::read_dir(&self.location).is_ok_and(|mut files| files.next().is_some()) {
+            self.notice = Some(format!("{} has files in it already. Choose a different folder, then try again.", self.tilde(&self.location)));
             return;
         }
         if !self.demo {
@@ -1831,6 +1837,8 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         half.create_library();
         assert!(half.lib.is_some());
+        half.restore("ada/ribbon-library".into(), false);
+        assert!(half.notice.take().is_some_and(|notice| notice.contains("has files in it already")) && !half.is_restoring());
         keep_restoring(&config, None).unwrap();
         assert!(!config.exists());
 
