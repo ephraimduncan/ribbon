@@ -1,3 +1,6 @@
+// Without this, a release build opens a console window on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod bible;
 mod book;
@@ -46,6 +49,7 @@ fn main() {
             ("text", demo::text),
             ("fetch", demo::fetch),
             ("stats", demo::stats),
+            ("year", demo::year),
             ("book-stats", demo::book_stats),
             ("states", demo::states),
         ],
@@ -72,7 +76,7 @@ fn main() {
             let read = s.reader.as_mut().is_some_and(|r| r.tick(clock, tx));
             let fetched = fetch::poll(s);
             let found = find::poll(s);
-            let searched = text_search::poll(s);
+            let searched = text_search::poll(s, tx);
             let covered = s.cover_news();
             let aged = s.keep_time(tx);
             copied || read || fetched || found || restored || searched || covered || aged || s.backup_news()
@@ -83,11 +87,12 @@ fn main() {
     rune::set_app_icon(include_bytes!("../assets/logo/icon.png")).expect("the app icon is a PNG");
     rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((20.0, 20.0)), drag_regions: true })
-        .menu_item(view_item("Actual Size", "mod+0", |s, _| s.set_zoom(1.0)))
-        .menu_item(view_item("Zoom In", "mod+=", |s, _| s.set_zoom(s.zoom + 0.1)))
-        .menu_item(view_item("Zoom Out", "mod+-", |s, _| s.set_zoom(s.zoom - 0.1)))
+        .menu_item(menu_item("File", "Add Books…", "mod+o", |_, tx| actions::pick_books(tx)))
+        .menu_item(menu_item("View", "Actual Size", "mod+0", |s, _| s.set_zoom(1.0)))
+        .menu_item(menu_item("View", "Zoom In", "mod+=", |s, _| s.set_zoom(s.zoom + 0.1)))
+        .menu_item(menu_item("View", "Zoom Out", "mod+-", |s, _| s.set_zoom(s.zoom - 0.1)))
         .menu_item(MenuItem::separator().menu("View"))
-        .menu_item(view_item("Zen Mode", "mod+shift+f", reader::view::toggle_zen))
+        .menu_item(menu_item("View", "Zen Mode", "mod+shift+f", reader::view::toggle_zen))
         .on_focus(|s: &mut App, focused, tx| {
             if focused {
                 s.look_again();
@@ -98,8 +103,8 @@ fn main() {
         .run();
 }
 
-fn view_item(title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem<App> {
-    MenuItem::new(title, action).menu("View").key_equivalent(keys.parse().expect("a valid shortcut"))
+fn menu_item(menu: &str, title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem<App> {
+    MenuItem::new(title, action).menu(menu).key_equivalent(keys.parse().expect("a valid shortcut"))
 }
 
 fn start() -> App {
