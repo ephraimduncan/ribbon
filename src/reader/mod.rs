@@ -22,6 +22,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Paper {
@@ -155,6 +156,13 @@ pub enum Undo {
     Verses(BTreeMap<(usize, u16, u16), Pen>),
 }
 
+/// The place that a jump left, and the place where it landed.
+#[derive(Clone, Copy)]
+pub struct Back {
+    pub from: Place,
+    to: Place,
+}
+
 /// The found words in the block of the place that the user opened last.
 pub struct Sought {
     pub place: Place,
@@ -280,6 +288,7 @@ pub struct Reader {
     pub scroll: Rc<Cell<f32>>,
     pub scroll_end: Rc<Cell<f32>>,
     pub jump: Option<Place>,
+    pub back: Option<Back>,
     pub starts: Vec<usize>,
     total_rows: usize,
     chapter_byte_prefix: Vec<usize>,
@@ -317,6 +326,8 @@ struct Pictures {
     shown: Vec<Shown>,
     round: u64,
     landed: Arc<AtomicBool>,
+    /// The time of the last new layout.
+    laid: Option<Instant>,
 }
 
 struct Shown {
@@ -344,6 +355,8 @@ impl Load {
 }
 
 const PICTURES_KEPT: usize = 16;
+/// How long a new width waits for the next one while the old pixels show, so that a drag of the window edge decodes only when it stops.
+const PICTURE_REST: Duration = Duration::from_millis(200);
 
 fn picture_worker() -> &'static Sender<Box<dyn FnOnce() + Send>> {
     static WORKER: OnceLock<Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
@@ -510,6 +523,7 @@ impl Reader {
             scroll: Rc::new(Cell::new(0.0)),
             scroll_end: Rc::new(Cell::new(f32::INFINITY)),
             jump: Some(place),
+            back: None,
             starts,
             total_rows,
             chapter_byte_prefix,
@@ -609,6 +623,7 @@ impl Reader {
     pub fn retype(&mut self) {
         let ty = self.ty();
         self.flow.borrow_mut().retype(ty, &self.book);
+        self.pictures.get_mut().laid = Some(Instant::now());
     }
 
     pub fn column(&self, chapter: usize) -> Rc<Column> {
@@ -642,7 +657,8 @@ impl Reader {
     /// The picture for a width, or the same picture at an earlier width until that one is ready.
     /// `None` if the file cannot be read.
     pub fn picture(&self, name: &str, width: f32) -> Option<Pixels> {
-        let limit = (width * 2.0) as u32;
+        let source = self.picture_size(name).map_or(f32::INFINITY, |(w, _)| w);
+        let limit = (width * 2.0).min(source) as u32;
         let mut pictures = self.pictures.borrow_mut();
         let round = pictures.round;
         let load = match pictures.shown.iter().position(|s| s.name == name && (s.limit == limit || s.load.failed())) {
@@ -654,8 +670,9 @@ impl Reader {
             }
             None => {
                 let load = Arc::new(Load::default());
+                let rest = pictures.laid.filter(|_| pictures.shown.iter().any(|s| s.name == name && s.load.shows())).map(|laid| laid + PICTURE_REST);
                 pictures.shown.push(Shown { name: name.to_string(), limit, round, load: load.clone() });
-                self.read_picture(name, limit, &load, pictures.landed.clone());
+                self.read_picture(name, limit, &load, pictures.landed.clone(), rest.unwrap_or_else(Instant::now));
                 load
             }
         };
@@ -671,7 +688,7 @@ impl Reader {
         Some(load.pixels.clone())
     }
 
-    fn read_picture(&self, name: &str, limit: u32, load: &Arc<Load>, landed: Arc<AtomicBool>) {
+    fn read_picture(&self, name: &str, limit: u32, load: &Arc<Load>, landed: Arc<AtomicBool>, due: Instant) {
         let (images, file, name, load, waker) = (self.book.images.clone(), self.book.file.clone(), name.to_string(), Arc::downgrade(load), self.waker.clone());
         let read = move || {
             let Some(load) = load.upgrade() else { return };
@@ -689,7 +706,10 @@ impl Reader {
             }
         };
         if self.waker.is_some() {
-            let _ = picture_worker().send(Box::new(read));
+            let _ = picture_worker().send(Box::new(move || {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                read();
+            }));
         } else {
             read();
         }
@@ -826,6 +846,13 @@ impl Reader {
         self.marked = None;
         // The words between the two places are not read.
         self.moved.set(Moved { time: self.moved.get().time, progress: self.reading().0, spare: 0.0 });
+    }
+
+    /// Goes to a place that the reader chose from a list or a link. Jumps with no reading between them keep the first place left.
+    pub fn leap(&mut self, place: Place) {
+        let from = self.back.filter(|back| back.to == self.place).map_or(self.place, |back| back.from);
+        self.go(place);
+        self.back = (self.page_number(from) != self.page_number(self.place)).then_some(Back { from, to: self.place });
     }
 
     pub fn depth_of(&self, place: Place) -> f32 {
@@ -1440,6 +1467,60 @@ mod tests {
         r.find = TextEdit::new("WHALE");
         r.search();
         assert_eq!(r.found.len(), 300);
+
+        let (left, note, contents, read_on) = (r.place, Place { chapter: 3, block: 90, offset: 0 }, Place { chapter: 1, block: 0, offset: 0 }, Place { chapter: 1, block: 60, offset: 0 });
+        r.leap(note);
+        r.leap(contents);
+        assert_eq!(r.back.unwrap().from, left, "two jumps in a row keep the first place");
+        r.place = read_on;
+        r.leap(note);
+        assert_eq!(r.back.unwrap().from, read_on, "a jump after reading keeps the place of the reading");
+        r.leap(read_on);
+        assert!(r.back.is_none(), "a jump to the place that the reader left needs no way back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_layout_decodes_a_picture_once_when_it_stops() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-resize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.db.add_book("pictures.epub", "epub", &crate::book::Meta::default(), (10, 0), None, 1000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(300, 200).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let file = dir.join("pictures.epub");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+        zip.start_file("p.png", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(png.get_ref()).unwrap();
+        zip.finish().unwrap();
+        let book = Book { chapters: vec![crate::book::Chapter::default()], file, ..Book::default() };
+
+        let (woke, wakes) = std::sync::mpsc::channel();
+        let mut r = Reader::new(&lib, row, book, Place::default(), Some(Arc::new(move || woke.send(()).unwrap_or_default())));
+        let wait_for = |r: &Reader, width: f32, size| {
+            let mut decodes = 0;
+            while r.picture("p.png", width).unwrap().size() != size {
+                wakes.recv_timeout(Duration::from_secs(20)).unwrap();
+                decodes += 1;
+            }
+            decodes
+        };
+        wait_for(&r, 50.0, (100, 67));
+        wait_for(&r, 120.0, (240, 160));
+
+        for width in 51..=75 {
+            r.retype();
+            r.next_round();
+            assert!(r.picture("p.png", width as f32).unwrap().size().0 > 0, "a new width blanked the picture");
+        }
+        assert!(wait_for(&r, 75.0, (150, 100)) < 12, "the widths of a drag that nobody sees were decoded");
+        assert_eq!(wait_for(&r, 120.0, (240, 160)), 0);
+
+        r.retype();
+        wait_for(&r, 400.0, (300, 200));
+        assert_eq!(wait_for(&r, 500.0, (300, 200)), 0, "a picture is not larger than its file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

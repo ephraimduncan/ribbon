@@ -38,6 +38,7 @@ fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let chosen: Vec<i64> = s.selected.iter().copied().collect();
     match &event.key {
         Key::Command('f') => tx.focus(if s.nav == Nav::Text { "text-input" } else { "search-input" }, false),
+        Key::Command('o') => actions::pick_books(tx),
         Key::Command('a') if !matches!(s.nav, Nav::Highlights | Nav::Text | Nav::Stats) => s.tick_all(true),
         Key::Escape if !s.selected.is_empty() => s.tick_all(false),
         Key::Enter if chosen.len() == 1 => actions::open(s, chosen[0]),
@@ -91,6 +92,8 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if r.zen.get() => view::toggle_zen(s, tx),
         Key::Escape => view::close(s, tx),
         Key::Command('z') if !event.mods.shift => view::keep(s, |r, lib, _| r.undo(lib)),
+        Key::Command('[') => view::go_back(s, tx),
+        Key::Command('d') => view::bookmark(s, tx),
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
         Key::Command('f') => view::find(s, tx),
         Key::Right | Key::PageDown if paged => view::turn(s, true, tx),
@@ -401,6 +404,58 @@ mod tests {
     }
 
     #[test]
+    fn the_way_back_goes_over_two_jumps_to_the_page_that_the_reader_left() {
+        for (name, layout) in [("back-pages", Layout::Pages), ("back-scroll", Layout::Scroll)] {
+            let (dir, mut rt) = reading(name, layout);
+            settle(&mut rt);
+            let left = open(&mut rt).place;
+            for block in [150, 10] {
+                open(&mut rt).place.block = block;
+                press(&mut rt, Key::Command('d'), false);
+            }
+            open(&mut rt).go(left);
+            open(&mut rt).show_panel(Some(crate::reader::Panel::Bookmarks));
+            rt.invalidate();
+            settle(&mut rt);
+            for (mark, block) in [(1, 150), (2, 10)] {
+                tap(&mut rt, &format!("bookmark-{mark}"));
+                settle(&mut rt);
+                assert_eq!(open(&mut rt).place.block, block);
+            }
+            press(&mut rt, Key::Command('['), false);
+            settle(&mut rt);
+            assert_eq!(open(&mut rt).place, left);
+            assert!(rt.find("go-back").is_none());
+            press(&mut rt, Key::Command('['), false);
+            assert_eq!(open(&mut rt).place, left);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_next_book_of_a_series_waits_for_a_note_that_is_not_saved() {
+        let (dir, mut rt) = reading("series", Layout::Scroll);
+        std::fs::write(dir.join("next.fb2"), "<FictionBook><body><section><p>Next.</p></section></body></FictionBook>").unwrap();
+        let next = crate::book::Meta { series: "Whales".into(), series_index: 2.0, ..Default::default() };
+        rt.state.lib.as_ref().unwrap().db.add_book("next.fb2", "fb2", &next, (100, 1), None, 1000).unwrap();
+        rt.state.refresh();
+        let App { lib, reader, .. } = &mut rt.state;
+        let (lib, r) = (lib.as_ref().unwrap(), reader.as_mut().unwrap());
+        (r.row.series, r.row.series_index) = ("Whales".into(), 1.0);
+        r.picked = Some(Picked { start: Place::default(), end: Place { offset: 4, ..Place::default() }, text: "Para".into() });
+        let highlight = r.highlight(lib, 1).unwrap().unwrap();
+        r.note = Some(NoteDraft { highlight, edit: TextEdit::new("mine") });
+        r.go(Place { chapter: 1, block: 2, offset: 0 });
+        let other = rusqlite::Connection::open(dir.join(crate::library::DB_NAME)).unwrap();
+        other.execute_batch("CREATE TRIGGER a BEFORE UPDATE ON highlights BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        rt.invalidate();
+        settle(&mut rt);
+        tap(&mut rt, "next-in-series");
+        assert_eq!(open(&mut rt).note.as_ref().map(|draft| draft.edit.text.as_str()), Some("mine"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn zen_stops_when_the_window_leaves_full_screen() {
         let (dir, mut rt) = reading("zen", Layout::Pages);
         rt.update(view::toggle_zen);
@@ -549,7 +604,7 @@ mod tests {
         index.add(&Listed { id, path: "a.epub".into(), size: 1000 }, &open(&mut rt).book).unwrap();
         rt.state.text = Some(TextSearch::start(&file, Default::default(), None));
         set_words(&mut rt.state, "tail whale");
-        poll(&mut rt.state);
+        rt.update(|s, tx| drop(poll(s, tx)));
         let hit = index.hits_in(id, "tail whale").unwrap().remove(7);
         rt.update(|s, tx| open_place(s, &hit, tx));
         rt.frame(0.2);
