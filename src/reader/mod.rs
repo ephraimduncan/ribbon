@@ -793,7 +793,7 @@ impl Reader {
             let from = if block == start.block { start.offset.min(text.len()) } else { 0 };
             let to = if block == end.block { end.offset.min(text.len()) } else { text.len() };
             if from < to && text.is_char_boundary(from) && text.is_char_boundary(to) {
-                out.push(text[from..to].replace('\n', " "));
+                out.push(text[from..to].replace(['\n', '\u{a0}'], " "));
             }
         }
         out.join("\n")

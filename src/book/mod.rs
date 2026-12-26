@@ -39,6 +39,16 @@ pub struct TocEntry {
     pub depth: usize,
 }
 
+/// The place of a block, given the number of blocks in each chapter. One past the end of a chapter is the start of the next.
+fn place_of(lengths: &[usize], chapter: usize, block: usize) -> Option<(usize, usize)> {
+    let length = *lengths.get(chapter)?;
+    Some(match block {
+        block if block < length => (chapter, block),
+        _ if chapter + 1 < lengths.len() => (chapter + 1, 0),
+        _ => (chapter, length.checked_sub(1)?),
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     pub meta: Meta,

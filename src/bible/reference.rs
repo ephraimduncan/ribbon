@@ -174,7 +174,7 @@ impl Scan<'_> {
     fn verse(&mut self, book: usize, chapter: u16) -> Option<u16> {
         let verse = self.number().filter(|&verse| has_verse(book, chapter, verse))?;
         self.attempt(|scan| {
-            scan.eat(&["ff", "f", "a", "b", "c", "d"]).then_some(())?;
+            scan.eat(&["ff", "f", "a", "b", "c", "d", "ᵃ", "ᵇ", "ᶜ", "ᵈ"]).then_some(())?;
             (!scan.0.starts_with(char::is_alphanumeric)).then_some(())
         });
         Some(verse)
@@ -328,6 +328,7 @@ mod tests {
             ("John 3:16\u{2010}18", "John 3:16–18"),
             ("John 3:16b-18", "John 3:16–18"),
             ("John 3:16a, 17", "John 3:16–17"),
+            ("John 3:16ᵃ, 17", "John 3:16–17"),
             ("John 3:16-3:18", "John 3:16–18"),
             ("Genesis 1:26-7", "Genesis 1:26–27"),
             ("Psalm 119:105-12", "Psalm 119:105–112"),
