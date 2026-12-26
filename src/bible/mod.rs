@@ -18,7 +18,7 @@ pub struct Version {
 
 macro_rules! versions {
     ($(($id:literal, $short:literal, $title:literal)),* $(,)?) => {
-        pub const VERSIONS: &[Version] = &[$(Version { id: $id, short: $short, title: $title, file: include_bytes!(concat!("../../assets/bibles/", $id, ".json.gz")) }),*];
+        pub static VERSIONS: &[Version] = &[$(Version { id: $id, short: $short, title: $title, file: include_bytes!(concat!("../../assets/bibles/", $id, ".json.gz")) }),*];
     };
 }
 
