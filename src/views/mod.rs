@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.zoom(s.zoom);
+    s.scale.set(cx.env().scale);
     let screen = match s.screen {
         Screen::FirstRun => first_run::view(s),
         Screen::Library => library::view(s),
@@ -46,7 +47,7 @@ pub fn cover(s: &App, book: &BookRow, w: f32, h: f32, lifted: bool) -> El {
         let ease = Curve::tween(0.15, Easing::EASE_OUT);
         frame = theme::cover_shadow(false).into_iter().fold(frame, El::box_shadow).hover_group().hover_motion(ease, ease).child(near);
     }
-    let face = match s.cover(book) {
+    let face = match s.cover(book, w, h) {
         Some(pixels) => el().size(w, h).pixels_fit(&pixels, SurfaceFit::Fill).clip_rounded(RADIUS_COVER),
         None => stand_in(&book.title, &book.author, w, h).fill(p.plinth).radius(RADIUS_COVER),
     };
