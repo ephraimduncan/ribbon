@@ -34,10 +34,11 @@ fn sidebar(s: &App, p: &Palette) -> El {
         Backup::Saved(Some(at)) => (3, *at, super::stamp(*at, s.time())),
         Backup::Failed(why) => (4, 0, why.clone()),
     };
+    let left_out = s.left_out();
     let root_path = s.lib.as_ref().map(|l| l.root.as_path());
     let reading = s.text.as_ref().map(|t| t.reading()).filter(|r| r.done < r.total).map(|r| (r.done, r.total));
     let over = s.carried.as_ref().and_then(|carried| carried.over.as_deref());
-    memo("sidebar", (s.data_rev, &s.nav, &s.folded, &backup_key, root_path, reading, over), || {
+    memo("sidebar", (s.data_rev, &s.nav, &s.folded, &backup_key, &left_out, root_path, reading, over), || {
         let entry = |key: String, name: &str, nav: Nav| {
             let count = match nav {
                 Nav::Stats => super::stats::hours_from_seconds(s.index.total_read_seconds),
@@ -127,12 +128,18 @@ fn sidebar(s: &App, p: &Palette) -> El {
                     s.back_up_soon();
                 }
             });
+        let too_large = match left_out.as_slice() {
+            [] => None,
+            [file] => Some(format!("Not in the backup, because it is larger than 95 MB: {file}")),
+            files => Some(format!("{} files are not in the backup, because they are larger than 95 MB: {}", files.len(), files.join(", "))),
+        };
+        let too_large = too_large.map(|words| text(words).key("left-out").font(face(12.0, 400.0, 16.0)).color(p.label).wrap_anywhere().max_lines(5).help_when_truncated(left_out.join("\n")).px(20.0).pb(4.0));
         let rule = el().h(1.0).mx(8.0).mb(4.0).fill(p.hairline);
         let side = col().key("sidebar").w(232.0).h_full().py(20.0).gap(24.0).fill(p.plinth)
             .child(row().h(12.0).window_drag())
             .child(places.px(12.0))
             .child(lists.px(12.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
-        side.child(col().gap(4.0).child(col().px(12.0).child(rule).child(ui::pressable(backup_row))).child(foot)).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
+        side.child(col().gap(4.0).child(col().px(12.0).child(rule).child(ui::pressable(backup_row))).children(too_large).child(foot)).on_secondary_press(|_: &mut App, press, tx: &mut Tx| {
             let menu = PopupMenu::new().item(PopupItem::new("shelf", "New shelf…"));
             tx.popup_menu(menu, press, |s: &mut App, picked, _| {
                 if picked.is_some() {
