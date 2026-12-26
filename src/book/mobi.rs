@@ -403,16 +403,17 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         ..Meta::default()
     };
     let cover = file.exth.iter().find(|(kind, _)| *kind == EXTH_COVER).and_then(|(_, value)| be32(value, 0)).and_then(|at| file.record(file.first_image.checked_add(at)?));
+    let flow_named = |name: &str| {
+        let (from, to) = flow(u32::from_str_radix(name.strip_prefix("kindle:flow:")?.split('?').next()?, 32).ok()?)?;
+        Some(decode_bytes(raw.get(from..to)?, file.utf8).into_owned())
+    };
     let base = if kf8 { html::Styles::parse_kf8("") } else { html::Styles::mobi7() };
     let sheet_named: fn(&str, &str) -> String = |_, address| address.to_string();
     let pages: Vec<(usize, &str, Vec<String>)> = parts(&text, kf8)
         .into_iter()
         .map(|(from, to)| (from, &text[from..to], if kf8 { sheets::linked(&text[from..to], "", sheet_named, &base) } else { Vec::new() }))
         .collect();
-    let styles = sheets::styles(pages.iter().map(|(.., linked)| linked.as_slice()), sheet_named, &base, |name| {
-        let (from, to) = flow(u32::from_str_radix(name.strip_prefix("kindle:flow:")?.split('?').next()?, 32).ok()?)?;
-        Some(decode_bytes(raw.get(from..to)?, file.utf8).into_owned())
-    });
+    let styles = sheets::styles(pages.iter().map(|(.., linked)| linked.as_slice()), sheet_named, &base, flow_named);
     let parsed = read_parts(&pages, |(_, page, linked)| html::read_with(page, &styles[linked.as_slice()], |name| name));
     let read: Vec<(usize, html::Parsed)> = pages.iter().zip(parsed).map(|((from, page, _), parsed)| (*from, parsed.unwrap_or_else(|| {
         let mut gap = unread();
@@ -432,7 +433,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
             continue;
         }
         for block in &mut parsed.blocks {
-            block.image = block.image.take().and_then(|src| record(&src));
+            block.image = block.image.take().and_then(|src| record(&src).or_else(|| in_svg(&flow_named(&src)?)));
         }
         placed.extend(parsed.ends.iter().map(|end| (from + end, book.chapters.len())));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
@@ -574,6 +575,11 @@ fn record(src: &str) -> Option<String> {
         None => src.strip_prefix("recindex:")?.parse().ok()?,
     };
     Some(format!("recindex:{number}"))
+}
+
+/// The picture that an SVG holds. A cover page often has its picture in one.
+fn in_svg(svg: &str) -> Option<String> {
+    html::blocks(svg).blocks.iter().find_map(|block| record(block.image.as_deref()?))
 }
 
 pub fn image(file: &Path, name: &str) -> Option<Vec<u8>> {
@@ -788,6 +794,16 @@ mod tests {
         assert_eq!(record("recindex:00012").as_deref(), Some("recindex:12"));
         assert_eq!(record("kindle:embed:000C?mime=image/jpg").as_deref(), Some("recindex:12"));
         assert_eq!(record("images/cover.jpg"), None);
+    }
+
+    #[test]
+    fn a_kf8_page_shows_the_picture_inside_its_svg() {
+        let page = |number: usize| format!("<html><body><p><img src=\"kindle:flow:000{number}?mime=image/svg+xml\"/></p></body></html>");
+        let text: String = (1..=4).map(page).collect();
+        let around = "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"><image width=\"800\" xlink:href=\"kindle:embed:000C?mime=image/jpeg\"/></svg>";
+        let book = read(kf8(&[&text, around, "<svg><path d=\"M0 0h9\"/></svg>", "<svg><image href=\"kindle:flow:0001?mime=image/svg+xml\"/></svg>"], &[])).unwrap();
+        let shown: Vec<_> = book.chapters.iter().map(|c| c.blocks[0].image.as_deref()).collect();
+        assert_eq!(shown, [Some("recindex:12"), None, None, None]);
     }
 
     #[test]
