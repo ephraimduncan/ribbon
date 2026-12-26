@@ -4,6 +4,8 @@ use super::lines::Line;
 use crate::book::html::Align;
 use crate::book::{Block, Book, Chapter, Kind, Mark, label_of, numbers_a_part};
 use crate::hash::{FastMap, FastSet};
+use crate::library::db::Place;
+use crate::theme::{face, small_caps, tracked};
 use hyphenation::{Hyphenator, Language, Load, Standard};
 use rune::text::{Run, Span, TextDir, TextInput, TextSystem};
 use rune::{Family, TextStyle};
@@ -73,7 +75,10 @@ fn small_line(line: f32) -> f32 {
     (line * 0.8).round()
 }
 
-pub const LABEL_LINE: f32 = 16.0;
+pub fn label_style() -> TextStyle {
+    small_caps(tracked(face(14.0, 400.0, 16.0), 0.06))
+}
+
 pub const LABEL_GAP: f32 = 10.0;
 pub const TITLE_FOOT: f32 = 38.0;
 
@@ -289,11 +294,20 @@ pub struct Column {
 }
 
 impl Column {
+    pub fn height(&self) -> f32 {
+        self.tops.last().zip(self.blocks.last()).map_or(0.0, |(top, laid)| top + laid.height)
+    }
+
     pub fn pages(&self, page: f32) -> usize {
         if page <= 0.0 || !page.is_finite() {
             return 1;
         }
         ((self.last + 0.5) / page) as usize + 1
+    }
+
+    /// The top of the line of a place, which must be in this chapter.
+    pub fn line_at(&self, place: Place, line: f32) -> Option<f32> {
+        Some(self.tops.get(place.block)? + self.blocks.get(place.block)?.line_top(place.offset, line))
     }
 
     pub fn page_of(&self, block: usize, offset: usize, line: f32, page: f32) -> usize {
@@ -1573,7 +1587,7 @@ impl Flow {
     }
 }
 
-fn link_target(link: &crate::book::html::Link) -> Option<String> {
+pub fn link_target(link: &crate::book::html::Link) -> Option<String> {
     if let Some((chapter, block)) = link.to {
         return Some(format!("to:{chapter}:{block}"));
     }
@@ -1787,7 +1801,7 @@ fn lay_opening_cached(
     out_blocks: Option<&mut Vec<MeasuredBlock>>,
 ) -> Laid {
     let hang = (from.hang * style.size).min(column / 3.0);
-    let label_height = if label.is_empty() { 0.0 } else { LABEL_LINE + LABEL_GAP };
+    let label_height = if label.is_empty() { 0.0 } else { ts.layout_rich(label, &[], label_style(), 1.0, Some(column)).height() + LABEL_GAP };
     let start = from.text.len().saturating_sub(title.len());
     let within = |range: &Range<usize>| (range.end > start).then(|| range.start.max(start) - start..range.end - start);
     let italic: Vec<Range<usize>> = from.marks.iter().filter(|mark| mark.italic).filter_map(|mark| within(&mark.range)).collect();
