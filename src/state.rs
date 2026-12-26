@@ -238,6 +238,13 @@ struct StatsCache {
     rev: u64,
 }
 
+/// The books that the pointer carries to a shelf.
+pub struct Carried {
+    pub books: Vec<BookId>,
+    pub at: [f32; 2],
+    pub over: Option<String>,
+}
+
 pub struct App {
     pub now: i64,
     pub screen: Screen,
@@ -251,13 +258,16 @@ pub struct App {
     pub zoom: f32,
     pub table: bool,
     pub grid_sort: Sort,
+    pub series_sort: Sort,
     pub table_sort: Option<Sort>,
     pub search: TextEdit,
     pub highlight_search: TextEdit,
     pub shelf: Option<String>,
     pub selected: BTreeSet<BookId>,
     pub anchor: Option<BookId>,
+    pub carried: Option<Carried>,
     pub pointed: Option<i32>,
+    pub year: Option<i32>,
     pub folded: BTreeSet<String>,
     covers: RefCell<CoverCache>,
     shown_cache: RefCell<ShownCache>,
@@ -322,13 +332,16 @@ impl App {
             zoom: 1.0,
             table: false,
             grid_sort: Sort { by: SortBy::Opened, down: true },
+            series_sort: Sort { by: SortBy::Series, down: false },
             table_sort: None,
             search: TextEdit::new(""),
             highlight_search: TextEdit::new(""),
             shelf: None,
             selected: BTreeSet::new(),
             anchor: None,
+            carried: None,
             pointed: None,
+            year: None,
             folded: BTreeSet::new(),
             covers: RefCell::new(CoverCache::default()),
             shown_cache: RefCell::new(ShownCache::default()),
@@ -794,12 +807,17 @@ impl App {
         }
     }
 
-    fn sort(&self) -> Sort {
+    pub fn sort(&self) -> Sort {
+        let in_series = matches!(self.nav, Nav::Series(_));
         if !self.table {
-            return self.grid_sort;
+            return if in_series { self.series_sort } else { self.grid_sort };
         }
-        let by = if self.nav == Nav::Reading { SortBy::Opened } else { SortBy::Added };
-        self.table_sort.unwrap_or(Sort { by, down: true })
+        let by = match self.nav {
+            Nav::Reading => SortBy::Opened,
+            Nav::Series(_) => SortBy::Series,
+            _ => SortBy::Added,
+        };
+        self.table_sort.unwrap_or(Sort { by, down: !in_series })
     }
 
     pub fn shown_indices(&self) -> (Rc<Vec<usize>>, u64) {
@@ -1057,8 +1075,8 @@ impl App {
 
     pub fn tilde(&self, path: &Path) -> String {
         match path.strip_prefix(&self.home) {
-            Ok(rest) => format!("~/{}", rest.display()),
-            Err(_) => path.display().to_string(),
+            Ok(rest) if !cfg!(windows) => format!("~/{}", rest.display()),
+            _ => path.display().to_string(),
         }
     }
 
@@ -1428,7 +1446,7 @@ mod tests {
 
         std::fs::write(&config, serde_json::json!({ "library": root }).to_string()).unwrap();
         let mut gone = launch();
-        assert!(gone.notice.as_ref().is_some_and(|n| n.contains("~/Disk/Ribbon")) && !root.exists());
+        assert!(gone.notice.as_ref().is_some_and(|n| n.contains(&gone.tilde(&root))) && !root.exists());
         assert_eq!(gone.location, root);
         gone.create_library();
         assert_eq!((gone.notice, gone.screen == Screen::Library), (None, true));
@@ -1699,6 +1717,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    // Windows does not move a folder while a file in it is open.
+    #[cfg(unix)]
     #[test]
     fn a_library_folder_that_moved_does_not_come_back_empty() {
         let home = scratch("moved");
@@ -1719,6 +1739,7 @@ mod tests {
 
     const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
 
+    #[cfg(unix)]
     #[test]
     fn a_change_in_the_folder_shows_while_ribbon_runs() {
         let home = scratch("follow");

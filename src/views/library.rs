@@ -1,11 +1,11 @@
 use super::{copying, cover, day, megabytes, notice, plural, time_left};
 use crate::actions;
-use crate::library::db::{BookRow, Highlight, Status};
-use crate::state::{App, Backup, Nav, Sheet, Sort, SortBy};
+use crate::library::db::{BookId, BookRow, Highlight, Status};
+use crate::state::{App, Backup, Carried, Nav, Sheet, Sort, SortBy};
 use crate::theme::{self, Palette, RADIUS_SHEET, face, italic, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
-use rune::{El, GrowthSpec, Key, KeyEvent, PopupItem, PopupMenu, ScrollSpec, Span, TextCase, Tx, col, el, rich, row, text};
+use rune::{Drag, El, GrowthSpec, Key, KeyEvent, Phase, Pick, Picked, PopupItem, PopupMenu, ScrollSpec, Shadow, Span, TextCase, Tx, col, el, rich, row, text};
 use std::borrow::Cow;
 
 pub fn view(s: &App) -> El {
@@ -36,7 +36,8 @@ fn sidebar(s: &App, p: &Palette) -> El {
     };
     let root_path = s.lib.as_ref().map(|l| l.root.as_path());
     let reading = s.text.as_ref().map(|t| t.reading()).filter(|r| r.done < r.total).map(|r| (r.done, r.total));
-    memo("sidebar", (s.data_rev, &s.nav, &s.folded, &backup_key, root_path, reading), || {
+    let over = s.carried.as_ref().and_then(|carried| carried.over.as_deref());
+    memo("sidebar", (s.data_rev, &s.nav, &s.folded, &backup_key, root_path, reading, over), || {
         let entry = |key: String, name: &str, nav: Nav| {
             let count = match nav {
                 Nav::Stats => super::stats::hours_from_seconds(s.index.total_read_seconds),
@@ -65,8 +66,12 @@ fn sidebar(s: &App, p: &Palette) -> El {
         let mut lists = col().gap(24.0);
         if !s.data.shelves.is_empty() {
             lists = lists.child(section("Shelves", s.data.shelves.len() + 1, &|| {
-                let rows = s.data.shelves.iter().map(|shelf| entry(format!("shelf-{shelf}"), shelf, Nav::Shelf(shelf.clone())));
-                let loose = entry("no-shelf".into(), NO_SHELF, Nav::Shelf(String::new()));
+                let takes_books = |row: El, shelf: &str| {
+                    let row = row.data(OnShelf(shelf.into()));
+                    if over == Some(shelf) { row.box_shadow(Shadow { inset: true, ..theme::ring(2.0, p.ink) }) } else { row }
+                };
+                let rows = s.data.shelves.iter().map(|shelf| takes_books(entry(format!("shelf-{shelf}"), shelf, Nav::Shelf(shelf.clone())), shelf));
+                let loose = takes_books(entry("no-shelf".into(), NO_SHELF, Nav::Shelf(String::new())), "");
                 rows.chain([loose]).collect()
             }));
         }
@@ -148,6 +153,59 @@ fn text_entry(s: &App, reading: Option<(usize, usize)>, p: &Palette) -> El {
 
 const NO_SHELF: &str = "Not on a shelf";
 
+/// The shelf of a row in the sidebar.
+struct OnShelf(String);
+
+fn shelf_of(picked: Option<Picked>) -> Option<String> {
+    picked?.data::<OnShelf>().map(|shelf| shelf.0.clone())
+}
+
+fn with_ticked(s: &App, id: BookId) -> Vec<BookId> {
+    if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] }
+}
+
+/// A drag of this element carries its book, or all of the ticked books, to a shelf in the sidebar.
+fn carries(e: El, id: BookId) -> El {
+    e.on_drag(move |s: &mut App, drag: &mut Drag, tx: &mut Tx| {
+        // Rune takes a shorter move as a press.
+        const PRESS: f32 = 4.0;
+        let [x, y] = drag.window_point();
+        let pick = Pick::new().interactive(true);
+        if drag.phase == Phase::Up {
+            if let Some(carried) = s.carried.take()
+                && !drag.cancelled()
+            {
+                tx.element_at_with(x, y, pick, move |s: &mut App, picked, _| {
+                    if let Some(shelf) = shelf_of(picked) {
+                        actions::shelve(s, &carried.books, &shelf);
+                    }
+                });
+            }
+        } else if s.carried.is_some() || drag.dx.hypot(drag.dy) > PRESS {
+            let books = s.carried.take().map_or_else(|| with_ticked(s, id), |carried| carried.books);
+            s.carried = Some(Carried { books, at: [x, y], over: None });
+            tx.element_at_with(x, y, pick, |s: &mut App, picked, _| {
+                if let Some(carried) = &mut s.carried {
+                    carried.over = shelf_of(picked);
+                }
+            });
+        }
+    })
+}
+
+/// The books beside the pointer during a drag.
+pub fn carried(s: &App) -> Option<El> {
+    let carried = s.carried.as_ref()?;
+    let book = s.book(*carried.books.first()?)?;
+    let [x, y] = carried.at;
+    let count = carried.books.len();
+    let badge = (count > 1).then(|| {
+        row().absolute(40.0, -8.0).h(20.0).min_w(20.0).px(6.0).justify_center().center_y().radius(10.0).fill(theme::ribbon())
+            .child(text(count.to_string()).font(tabular(face(11.0, 500.0, 14.0))).color(Palette::day().wall))
+    });
+    Some(el().key("carried").absolute(x + 12.0, y + 12.0).size(52.0, 78.0).child(cover(s, book, 52.0, 78.0, true)).children(badge).inert())
+}
+
 fn shelf_filter(s: &App, p: &Palette) -> El {
     let name = match s.shelf.as_deref() {
         None => "All shelves",
@@ -205,10 +263,11 @@ pub(super) fn measured(e: El) -> El {
 
 fn empty(s: &App, p: &Palette) -> El {
     let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
+    let or_open = if cfg!(target_os = "macos") { ", or open one from Finder" } else { "" };
     let (title, more) = if s.data.unread {
         ("Ribbon could not read your books.", format!("The files are still in {root}. Quit Ribbon and open it again."))
     } else {
-        ("No books yet.", format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window, or open one from Finder. Ribbon copies each book into {root} and leaves the original where it was."))
+        ("No books yet.", format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window{or_open}. Ribbon copies each book into {root} and leaves the original where it was."))
     };
     let words = col().gap(12.0)
         .child(text(title).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
@@ -298,20 +357,23 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
         return memo("hero", (s.data_rev, book.id, s.selected.contains(&book.id)), || col().key("hero").w_full().pb(40.0).child(continue_reading(s, book, &p)));
     }
     if i + 1 == header {
-        let sort = ui::focusable(row().key("sort").role("button").label(format!("Sort: {}", sort_name(s.grid_sort)))).radius(theme::RADIUS_CONTROL).focus_ring(2.0, 2.0, p.ink).h(20.0).gap(6.0).center_y()
-            .child(text(sort_name(s.grid_sort)).font(face(13.0, 500.0, 20.0)).color(p.ink))
+        let sort = ui::focusable(row().key("sort").role("button").label(format!("Sort: {}", sort_name(s.sort())))).radius(theme::RADIUS_CONTROL).focus_ring(2.0, 2.0, p.ink).h(20.0).gap(6.0).center_y()
+            .child(text(sort_name(s.sort())).font(face(13.0, 500.0, 20.0)).color(p.ink))
             .child(ui::chevron(p.ink))
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                let names = [("opened", "Recently opened"), ("added", "Recently added"), ("title", "Title"), ("author", "Author")];
-                let chosen = names.iter().find(|n| n.1 == sort_name(s.grid_sort)).map_or("opened", |n| n.0);
-                tx.popup_menu(PopupMenu::picker(names, chosen), "sort", |s: &mut App, picked, _| {
-                    s.grid_sort = match picked.as_deref() {
+                let in_series = matches!(s.nav, Nav::Series(_));
+                let names = in_series.then_some(("series", "Series order")).into_iter().chain([("opened", "Recently opened"), ("added", "Recently added"), ("title", "Title"), ("author", "Author")]);
+                let chosen = names.clone().find(|n| n.1 == sort_name(s.sort())).map_or("opened", |n| n.0);
+                tx.popup_menu(PopupMenu::picker(names, chosen), "sort", move |s: &mut App, picked, _| {
+                    let sort = match picked.as_deref() {
+                        Some("series") => Sort { by: SortBy::Series, down: false },
                         Some("added") => Sort { by: SortBy::Added, down: true },
                         Some("title") => Sort { by: SortBy::Title, down: false },
                         Some("author") => Sort { by: SortBy::Author, down: false },
                         Some(_) => Sort { by: SortBy::Opened, down: true },
-                        None => s.grid_sort,
+                        None => return,
                     };
+                    if in_series { s.series_sort = sort } else { s.grid_sort = sort }
                 });
             });
         return row().w_full().pb(20.0).items_start().child(sort);
@@ -344,6 +406,7 @@ fn sort_name(sort: Sort) -> &'static str {
         SortBy::Added => "Recently added",
         SortBy::Title => "Title",
         SortBy::Author => "Author",
+        SortBy::Series => "Series order",
         _ => "Recently opened",
     }
 }
@@ -364,7 +427,8 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(titles)
         .child(text(&r.excerpt).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().max_lines(3))
         .child(col().gap(16.0).child(bar).child(stand));
-    row().key("continue-reading").w_full().flex_wrap().gaps(20.0, 40.0).child(with_menu(ticked_cover(s, book, 176.0, 264.0), id).label(book.title.clone()).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx))).child(details)
+    let picture = carries(with_menu(ticked_cover(s, book, 176.0, 264.0), id), id).label(book.title.clone()).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx));
+    row().key("continue-reading").w_full().flex_wrap().gaps(20.0, 40.0).child(picture).child(details)
 }
 
 fn standing(book: &BookRow) -> String {
@@ -385,10 +449,7 @@ fn press_cover(s: &mut App, id: i64, tx: &mut Tx) {
 }
 
 fn with_menu(e: El, id: i64) -> El {
-    e.on_secondary_press(move |s: &mut App, press, tx: &mut Tx| {
-        let ids = if s.selected.contains(&id) { s.selected.iter().copied().collect() } else { vec![id] };
-        actions::book_menu(s, ids, press, tx);
-    })
+    e.on_secondary_press(move |s: &mut App, press, tx: &mut Tx| actions::book_menu(s, with_ticked(s, id), press, tx))
 }
 
 fn ticked_cover(s: &App, book: &BookRow, w: f32, h: f32) -> El {
@@ -397,7 +458,7 @@ fn ticked_cover(s: &App, book: &BookRow, w: f32, h: f32) -> El {
         return picture;
     }
     // The ring is inside the cover: the edge of the scrolling page cuts off a ring outside it.
-    let ring = rune::Shadow { inset: true, ..theme::ring(3.0, Palette::day().ink) };
+    let ring = Shadow { inset: true, ..theme::ring(3.0, Palette::day().ink) };
     picture.checked(true).child(el().absolute(0.0, 0.0).size(w, h).radius(theme::RADIUS_COVER).box_shadow(ring))
 }
 
@@ -409,10 +470,8 @@ fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(row().gap(8.0).justify_between()
             .child(text(&book.author).font(face(12.0, 400.0, 16.0)).color(p.label).shrink().truncate())
             .child(text(standing(book)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)));
-    let tile = col().key(format!("book-{id}")).w(156.0).gap(12.0)
-        .child(with_menu(ui::pressable(picture), id).label(book.title.clone()).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx)))
-        .child(caption);
-    with_menu(tile, id)
+    let picture = carries(with_menu(ui::pressable(picture), id), id).label(book.title.clone()).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx));
+    with_menu(col().key(format!("book-{id}")).w(156.0).gap(12.0).child(picture).child(caption), id)
 }
 
 const DASH: &str = "—";
@@ -532,7 +591,7 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
         line = line.child(row().w(CUSTOM).child(value.shrink()));
     }
     let line = if on { line.fill(p.plinth) } else { line.hover_fill(theme::rgb(0xFAFAFA)) };
-    with_menu(line, id).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    carries(with_menu(line, id), id).on_press_tx(move |s: &mut App, tx: &mut Tx| {
             let mods = tx.mods();
             if mods.cmd || mods.shift {
                 s.tick(id, mods.shift);
@@ -623,4 +682,52 @@ fn quote(h: &Highlight, p: &Palette) -> El {
     }
     let meta = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     block.child(text(meta).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)).on_press(move |s: &mut App| actions::open_at(s, book, place))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn a_dragged_book_goes_to_the_shelf_under_the_pointer() {
+        let dir = std::env::temp_dir().join(format!("ribbon-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("download.fb2");
+        std::fs::write(&source, "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>").unwrap();
+        let mut app = App::blank(dir.clone());
+        app.open_library(&dir.join("Books"));
+        let lib = app.lib.as_ref().unwrap();
+        let id = lib.add(&source, "", 10).unwrap();
+        lib.add_shelf("Sea stories").unwrap();
+        app.refresh();
+        app.zoom = 1.3;
+        let mut rt = Runtime::new(app, crate::views::view, (1440.0, 900.0), Env::new(true, 1.0));
+        // The first frame measures the width of the covers, and the second one puts them in rows.
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let mut drag = |to: &str, cancel: bool| {
+            let (from, to) = (rt.find(&format!("book-{id}")).unwrap(), rt.find(to).unwrap());
+            rt.pointer_move(from.0, from.1);
+            rt.pointer_down(from.0, from.1);
+            rt.pointer_move(from.0 - 30.0, from.1);
+            rt.frame(0.0);
+            rt.pointer_move(to.0, to.1);
+            rt.frame(0.0);
+            assert!(rt.state.carried.is_some());
+            if cancel {
+                rt.cancel_pointer();
+            } else {
+                rt.pointer_up(to.0, to.1);
+            }
+            rt.frame(0.0);
+            assert!(rt.state.carried.is_none());
+            rt.state.book(id).unwrap().path.clone()
+        };
+        assert_eq!(drag("search", false), "Heart of Darkness.fb2");
+        assert_eq!(drag("shelf-Sea stories", true), "Heart of Darkness.fb2");
+        assert_eq!(drag("shelf-Sea stories", false), "Sea stories/Heart of Darkness.fb2");
+        assert_eq!(drag("no-shelf", false), "Heart of Darkness.fb2");
+    }
 }

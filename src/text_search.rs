@@ -12,9 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+const MOST_QUOTED: usize = 5;
+
 pub enum Found {
     Places(Vec<BookHits>),
     Quotes(Passage, Vec<BookCites>),
+    /// The answer to no words: the passages that the most books quote, with the number of books.
+    MostQuoted(Vec<(Passage, usize)>),
     Failed(String),
 }
 
@@ -109,7 +113,7 @@ impl TextSearch {
 
 fn find(index: &TextIndex, words: &str) -> rusqlite::Result<Option<Found>> {
     if words.trim().is_empty() {
-        return Ok(None);
+        return index.most_quoted(MOST_QUOTED).map(|list| Some(Found::MostQuoted(list)));
     }
     if let Some(passage) = reference::whole(words) {
         let mut books: Vec<BookCites> = Vec::new();
@@ -126,11 +130,11 @@ fn find(index: &TextIndex, words: &str) -> rusqlite::Result<Option<Found>> {
 }
 
 /// Starts a search when the words change, and takes in the answers of the thread.
-pub fn poll(s: &mut App) -> bool {
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let Some(t) = &mut s.text else { return false };
     let mut changed = false;
     let reading = t.reading();
-    if t.words.text != t.asked || reading != t.seen {
+    if t.asks == 0 || t.words.text != t.asked || reading != t.seen {
         if t.words.text != t.asked {
             t.all.clear();
             t.open.clear();
@@ -147,11 +151,18 @@ pub fn poll(s: &mut App) -> bool {
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
             t.found = found;
+            hold_scroll(tx);
             t.answered = t.asked.clone();
             changed = true;
         }
     }
     changed
+}
+
+/// Keeps the scroll position when the list gets other books. Without this, Rune scrolls the page to follow the book at the top of the view.
+/// The count is the first line of the page, so it moves only with the scroll position.
+fn hold_scroll(tx: &mut Tx) {
+    tx.keep_on_screen("text-count");
 }
 
 pub fn words_of(s: &mut App) -> &mut TextEdit {
@@ -220,6 +231,56 @@ pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::text::{Listed, update};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn other_words_start_at_the_top_and_new_books_do_not_move_the_page() {
+        let folder = std::env::temp_dir().join(format!("ribbon-text-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut app = App::blank(folder.clone());
+        app.demo = true;
+        app.create_library();
+        for n in 0..20 {
+            let text = format!("<FictionBook><description><title-info><book-title>{n}</book-title></title-info></description><body><section><p>The sea.</p><p>The whale.</p></section></body></FictionBook>");
+            std::fs::write(app.location.join(format!("{n}.fb2")), text).unwrap();
+        }
+        app.lib.as_ref().unwrap().sync(10).unwrap();
+        app.refresh();
+        let (file, root) = (folder.join("search.db"), app.location.clone());
+        let books: Vec<Listed> = app.data.books.iter().map(|b| Listed { id: b.id, path: b.path.clone(), size: b.size }).collect();
+        let index = TextIndex::open(&file).unwrap();
+        update(&index, &root, &books[10..], &|_| {}).unwrap();
+        let progress: Arc<Mutex<Progress>> = Arc::default();
+        app.text = Some(TextSearch::start(&file, progress.clone(), None));
+        app.go(Nav::Text);
+        let mut rt = Runtime::new(app, crate::views::view, (1440.0, 900.0), Env::new(true, 1.0));
+        let mut search = |words: &str, books: usize| {
+            rt.update(|s, _| set_words(s, words));
+            loop {
+                rt.update(|s, tx| {
+                    poll(s, tx);
+                });
+                if rt.state.text.as_ref().is_some_and(|t| t.answered == words && matches!(&t.found, Some(Found::Places(found)) if found.len() == books)) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let shown = rt.find("text-count").map(|at| at.1);
+            rt.wheel(900.0, 500.0, -300.0);
+            rt.frame(0.0);
+            (shown, rt.find("text-count").map(|at| at.1))
+        };
+        assert_eq!(search("sea", 10), (Some(100.0), Some(-200.0)));
+        update(&index, &root, &books, &|_| {}).unwrap();
+        progress.lock().unwrap().done = 20;
+        assert_eq!(search("sea", 20).0, Some(-200.0));
+        assert_eq!(search("whale", 20).0, Some(100.0));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn an_index_that_does_not_open_answers_with_the_error() {
