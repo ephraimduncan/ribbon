@@ -126,10 +126,18 @@ pub struct Index {
     pub pace: Pace,
 }
 
-#[derive(Clone)]
-struct Cover {
-    pixels: Pixels,
-    failed: Arc<AtomicBool>,
+#[derive(Clone, Debug, Default)]
+pub struct Cover {
+    pub pixels: Pixels,
+    pub failed: Arc<AtomicBool>,
+}
+
+impl Cover {
+    pub fn decode(&self, bytes: &[u8]) -> Option<()> {
+        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        self.pixels.set(image.width(), image.height(), image.into_raw());
+        Some(())
+    }
 }
 
 #[derive(Default)]
@@ -842,17 +850,17 @@ impl App {
             return (!cover.failed.load(Ordering::Relaxed)).then(|| cover.pixels.clone());
         }
         let lib = self.lib.as_ref()?;
+        let cover = Cover::default();
         if let Some(waker) = &self.waker {
-            let cover = Cover { pixels: Pixels::new(), failed: Arc::default() };
             let failures = cache.failures.clone();
             let sender = cache.worker.get_or_insert_with(|| spawn_cover_workers(lib.root.join(crate::library::DB_NAME), failures, waker.clone()));
             let _ = sender.send((book.id, cover.clone()));
             cache.insert(book.id, cover.clone());
             return Some(cover.pixels);
         }
-        let pixels = lib.db.cover(book.id).ok().flatten().as_deref().and_then(decode)?;
-        cache.insert(book.id, Cover { pixels: pixels.clone(), failed: Arc::default() });
-        Some(pixels)
+        cover.decode(&lib.db.cover(book.id).ok().flatten()?)?;
+        cache.insert(book.id, cover.clone());
+        Some(cover.pixels)
     }
 
     /// Draws the books again after a cover that could not be read, so that the title shows in its place.
@@ -1383,14 +1391,11 @@ fn spawn_cover_workers(db_path: PathBuf, failures: Arc<AtomicBool>, waker: Waker
                     .as_ref()
                     .and_then(|conn| conn.prepare_cached("SELECT cover FROM books WHERE id = ?1").ok()?.query_row([id], |r| r.get(0)).ok())
                     .flatten();
-                let Some(img) = bytes.and_then(|bytes| image::load_from_memory(&bytes).ok()) else {
+                if bytes.and_then(|bytes| target.decode(&bytes)).is_none() {
                     target.failed.store(true, Ordering::Relaxed);
                     failures.store(true, Ordering::Release);
                     waker();
-                    continue;
-                };
-                let rgba = img.to_rgba8();
-                target.pixels.set(rgba.width(), rgba.height(), rgba.into_raw());
+                }
             }
         });
     }
@@ -1474,13 +1479,6 @@ fn compare(a: &BookRow, b: &BookRow, by: SortBy, pace: &Pace) -> std::cmp::Order
         SortBy::Time => pace.seconds(a).cmp(&pace.seconds(b)),
         SortBy::Column(id) => cmp_cells(a.custom.get(&id).map_or("", String::as_str), b.custom.get(&id).map_or("", String::as_str)),
     }
-}
-
-pub fn decode(bytes: &[u8]) -> Option<Pixels> {
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let pixels = Pixels::new();
-    pixels.set(image.width(), image.height(), image.into_raw());
-    Some(pixels)
 }
 
 #[cfg(test)]
