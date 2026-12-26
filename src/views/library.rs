@@ -653,8 +653,8 @@ fn highlights(s: &App, p: &Palette) -> El {
                             .child(text(&book.title).font(face(15.0, 500.0, 20.0)).color(p.ink).max_w(224.0).truncate())
                             .child(text(&book.author).font(face(13.0, 400.0, 18.0)).color(p.label).max_w(224.0).truncate())
                             .child(text(plural(mark_indices.len(), "highlight", "highlights")).font(tabular(face(12.0, 400.0, 18.0))).color(p.label)));
-                    let quotes = col().w(600.0).gap(24.0).children(mark_indices.iter().map(|&idx| quote(&s.data.highlights[idx], &p)));
-                    row().key(format!("highlights-{}", book.id)).gap(40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(quotes)
+                    let quotes = col().grow(1.0).min_w(280.0).max_w(600.0).gap(24.0).children(mark_indices.iter().map(|&idx| quote(&s.data.highlights[idx], &p)));
+                    row().key(format!("highlights-{}", book.id)).flex_wrap().gaps(20.0, 40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(quotes)
                 })
             },
         );
@@ -662,7 +662,7 @@ fn highlights(s: &App, p: &Palette) -> El {
     let search = ui::search_field("search", &s.highlight_search, "Search highlights and notes", 320.0, |s| &mut s.highlight_search);
     main("highlights", 28.0)
         .child(col().gap(12.0)
-            .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
+            .child(row().key("toolbar").h(32.0).gap(12.0).justify_between().center_y().window_drag().child(search.shrink()).child(row().gap(12.0).center_y().child(export)))
             .children(notice(s)))
         .child(col().grow(1.0).min_h(0.0).child(head).child(col().key(format!("highlight-list-{}", s.highlight_search.text)).px(10.0).mx(-10.0).grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
 }
@@ -675,10 +675,10 @@ fn quote(h: &Highlight, p: &Palette) -> El {
     }
     parts.push(day(h.created));
     let mut block = ui::focusable(col().key(format!("highlight-{}", h.id)).role("link")).press_on_return().radius(theme::RADIUS_CONTROL).focus_ring(2.0, 6.0, p.ink).gap(8.0)
-        .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap());
+        .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap_anywhere());
     if !h.note.is_empty() {
         let note = format!("Note. {}", h.note);
-        block = block.child(rich(note, vec![Span::new(0, 6).italic().color(p.label)]).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap());
+        block = block.child(rich(note, vec![Span::new(0, 6).italic().color(p.label)]).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap_anywhere());
     }
     let meta = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
     block.child(text(meta).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)).on_press(move |s: &mut App| actions::open_at(s, book, place))

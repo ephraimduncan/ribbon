@@ -2,7 +2,7 @@ use crate::actions;
 use crate::bible::books::Passage;
 use crate::bible::reference;
 use crate::hash::FastMap;
-use crate::library::db::{BookId, Place};
+use crate::library::db::BookId;
 use crate::library::text::{BookHits, Cite, Hit, Progress, TextIndex};
 use crate::reader::{self, Panel, Sought};
 use crate::state::{App, Nav};
@@ -20,6 +20,16 @@ pub enum Found {
     /// The answer to no words: the passages that the most books quote, with the number of books.
     MostQuoted(Vec<(Passage, usize)>),
     Failed(String),
+}
+
+impl Found {
+    pub fn books(&self) -> Vec<BookId> {
+        match self {
+            Found::Places(books) => books.iter().map(|b| b.book).collect(),
+            Found::Quotes(_, books) => books.iter().map(|b| b.book).collect(),
+            Found::MostQuoted(_) | Found::Failed(_) => Vec::new(),
+        }
+    }
 }
 
 pub struct BookCites {
@@ -105,6 +115,10 @@ impl TextSearch {
         self.index.as_ref().and_then(|index| index.quoted(passage.book, passage.chapter).ok()).unwrap_or_default()
     }
 
+    fn places_in(&self, book: BookId) -> Option<Vec<Hit>> {
+        self.index.as_ref()?.hits_in(book, &self.asked).ok()
+    }
+
     fn ask(&mut self) {
         self.asks += 1;
         let _ = self.send.send((self.asks, self.asked.clone()));
@@ -139,8 +153,13 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             t.all.clear();
             t.open.clear();
         }
-        changed |= reading != t.seen;
-        t.seen = reading;
+        if reading != t.seen {
+            changed = true;
+            t.seen = reading;
+            if let Some(r) = s.reader.as_mut().filter(|r| r.bible.open) {
+                r.bible.quoted = t.quoted(&r.bible.place);
+            }
+        }
         t.asked = t.words.text.clone();
         t.ask();
         if t.asked.trim().is_empty() {
@@ -148,15 +167,24 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    let mut answered = false;
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
             t.found = found;
             hold_scroll(tx);
             t.answered = t.asked.clone();
-            changed = true;
+            answered = true;
         }
     }
-    changed
+    if answered {
+        // The index can have other text now, so each open book gets its list again.
+        t.all.clear();
+        let books = t.found.as_ref().map_or(Vec::new(), Found::books);
+        for book in std::mem::take(&mut t.open).into_iter().filter(|book| books.contains(book)) {
+            open_book(s, book);
+        }
+    }
+    changed || answered
 }
 
 /// Keeps the scroll position when the list gets other books. Without this, Rune scrolls the page to follow the book at the top of the view.
@@ -178,19 +206,23 @@ pub fn set_words(s: &mut App, words: &str) {
     }
 }
 
+const NO_PLACES: &str = "Ribbon could not read all the places in this book. Quit Ribbon and open it again.";
+
 /// Shows each place in one book, in the order of the book, or only the best three again.
 pub fn open_book(s: &mut App, book: BookId) {
     let Some(t) = &mut s.text else { return };
-    if !t.open.insert(book) {
-        t.open.remove(&book);
+    if t.open.remove(&book) {
         t.all.remove(&book);
         return;
     }
-    if matches!(t.found, Some(Found::Places(_)))
-        && let Some(hits) = t.index.as_ref().and_then(|index| index.hits_in(book, &t.asked).ok())
-    {
+    if matches!(t.found, Some(Found::Places(_))) {
+        let Some(hits) = t.places_in(book) else {
+            s.notice = Some(NO_PLACES.into());
+            return;
+        };
         t.all.insert(book, hits);
     }
+    t.open.insert(book);
 }
 
 /// Opens the book at a place that the search found, with the other places of that book in the search panel.
@@ -200,21 +232,22 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     let words = t.asked.clone();
     let (places, passage): (Vec<Hit>, Option<Passage>) = match &t.found {
         Some(Found::Quotes(passage, books)) => (books.iter().filter(|b| b.book == hit.book).flat_map(|b| b.cites.iter().map(|c| c.hit.clone())).collect(), Some(passage.clone())),
-        _ => (t.index.as_ref().and_then(|index| index.hits_in(hit.book, &words).ok()).unwrap_or_default(), None),
+        _ => {
+            let places = t.places_in(hit.book);
+            if places.is_none() {
+                s.notice = Some(NO_PLACES.into());
+            }
+            (places.unwrap_or_else(|| vec![hit.clone()]), None)
+        }
     };
-    // A quotation that stands in the block before its reference opens at that block, so that the quotation shows first.
-    let at = match &passage {
-        Some(_) if hit.marks.is_empty() => Place { block: hit.place.block.saturating_sub(1), offset: 0, ..hit.place },
-        _ => hit.place,
-    };
-    actions::open_at(s, hit.book, at);
+    actions::open_at(s, hit.book, hit.opens);
     let Some(r) = &mut s.reader else { return };
     r.find = TextEdit::new(words);
-    r.found = places.into_iter().map(|h| reader::Found { place: h.place, label: h.head, snippet: h.text, marks: h.marks }).collect();
+    r.found = places.into_iter().map(|h| reader::Found { place: h.opens, label: h.head, snippet: h.text, marks: h.marks }).collect();
     r.sought = Some(Sought { place: hit.place, words: hit.found.clone() });
     r.panel = Some(Panel::Search);
     r.retype();
-    r.jump = Some(at);
+    r.jump = Some(hit.opens);
     if let Some(passage) = passage {
         crate::bible::view::show(s, passage, tx);
     }
@@ -224,6 +257,9 @@ pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
 pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
     reader::view::close(s, tx);
     s.go(Nav::Text);
+    if let Some(t) = &mut s.text {
+        t.shelf = None;
+    }
     set_words(s, &words);
     tx.focus("text-input", false);
 }
@@ -231,8 +267,81 @@ pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{Block, Book, Chapter};
+    use crate::library::Library;
     use crate::library::text::{Listed, update};
+    use crate::reader::Reader;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn the_open_bible_follows_the_index() {
+        let home = std::env::temp_dir().join(format!("ribbon-quoted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let lib = Library::open(&home).unwrap();
+        let book = Book { chapters: vec![Chapter { title: "One".into(), blocks: vec![Block { text: "Read John 3:16.".into(), ..Block::default() }] }], ..Book::default() };
+        let id = lib.db.add_book("a.fb2", "fb2", &book.meta, (1, 1), None, 1).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        let file = home.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let mut app = App::blank(home.clone());
+        app.text = Some(TextSearch::start(&file, progress.clone(), None));
+        let mut reader = Reader::new(&lib, row, book.clone(), Default::default(), None);
+        reader.bible.open = true;
+        reader.bible.place = reference::whole("John 3").unwrap();
+        app.reader = Some(reader);
+
+        index.add(&Listed { id, path: "a.fb2".into(), size: 1 }, &book).unwrap();
+        poll(&mut app, &mut Tx::default());
+        assert!(app.reader.as_ref().unwrap().bible.quoted.is_empty());
+        progress.lock().unwrap().runs = 1;
+        assert!(poll(&mut app, &mut Tx::default()));
+        assert_eq!(app.reader.as_ref().unwrap().bible.quoted, [(16, 1)]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_open_list_follows_the_index() {
+        let home = std::env::temp_dir().join(format!("ribbon-open-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let file = home.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let put = |text: &str| {
+            let block = Block { text: text.into(), ..Block::default() };
+            let book = Book { chapters: vec![Chapter { title: "One".into(), blocks: vec![block; 5] }], ..Book::default() };
+            index.add(&Listed { id: 1, path: "a.fb2".into(), size: 1 }, &book).unwrap();
+        };
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let mut app = App::blank(home.clone());
+        app.text = Some(TextSearch::start(&file, progress.clone(), None));
+        set_words(&mut app, "faith");
+        let end_of_run = |app: &mut App| {
+            app.text.as_mut().unwrap().found = None;
+            progress.lock().unwrap().runs += 1;
+            let start = std::time::Instant::now();
+            while app.text.as_ref().unwrap().found.is_none() {
+                assert!(start.elapsed().as_secs() < 10);
+                poll(app, &mut Tx::default());
+                std::thread::yield_now();
+            }
+        };
+        let list = |app: &App| app.text.as_ref().unwrap().all.get(&1).map(|hits| hits.iter().map(|hit| hit.text.clone()).collect::<Vec<_>>());
+
+        put("Old faith.");
+        end_of_run(&mut app);
+        open_book(&mut app, 1);
+        assert_eq!(list(&app).unwrap(), ["Old faith."; 5]);
+        put("New faith.");
+        end_of_run(&mut app);
+        assert_eq!(list(&app).unwrap(), ["New faith."; 5]);
+
+        index.forget(1).unwrap();
+        end_of_run(&mut app);
+        put("Other faith.");
+        end_of_run(&mut app);
+        assert!(list(&app).is_none() && app.text.as_ref().unwrap().open.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn other_words_start_at_the_top_and_new_books_do_not_move_the_page() {

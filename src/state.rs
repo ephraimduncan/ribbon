@@ -5,7 +5,7 @@ use crate::hash::{FastMap, FastSet};
 use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
-use crate::library::search::{Context, Query, contains_ci, fold};
+use crate::library::search::{Context, Query, column_name, contains_ci, fold};
 use crate::library::text::{Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
@@ -652,7 +652,7 @@ impl App {
     /// Counts the books again when one of them gets too old for an `added:` search.
     pub fn keep_time(&mut self, tx: &mut Tx) -> bool {
         let searches = self.data.searches.iter().map(|saved| saved.query.as_str()).chain([self.search.text.as_str()]);
-        let Some(next) = searches.filter_map(|query| Query::parse(query).changes_at(&self.data.books, self.index.at)).min() else { return false };
+        let Some(next) = searches.filter_map(|query| Query::parse(query, &self.index.columns).changes_at(&self.data.books, self.index.at)).min() else { return false };
         let now = self.time();
         if next > now {
             // The timer stops while the computer sleeps, so it is an hour at most. A new timer for each frame would wake the window for each frame of the last hour.
@@ -725,11 +725,11 @@ impl App {
         }
         let mut series: Vec<(String, usize)> = by_series.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
         series.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let columns: Vec<(i64, String)> = self.data.columns.iter().map(|c| (c.id, c.name.to_lowercase().replace(' ', "-"))).collect();
-        let cx = Context { columns: &columns, now: self.time() };
+        let columns: Vec<(i64, String)> = self.data.columns.iter().map(|c| (c.id, column_name(&c.name))).collect();
+        let cx = Context { now: self.time() };
         let mut by_search = FastMap::with_capacity_and_hasher(self.data.searches.len(), Default::default());
         for saved in &self.data.searches {
-            let q = Query::parse(&saved.query);
+            let q = Query::parse(&saved.query, &columns);
             let count = self.data.books.iter().filter(|b| q.matches(b, &cx)).count();
             by_search.insert(saved.id, count);
         }
@@ -838,12 +838,12 @@ impl App {
                 return (cache.indices.clone(), cache.rev, cache.hero);
             }
         }
-        let cx = Context { columns: &self.index.columns, now: self.time() };
+        let cx = Context { now: self.time() };
         let saved = match &self.nav {
-            Nav::Search(id) => self.data.searches.iter().find(|s| s.id == *id).map(|s| Query::parse(&s.query)),
+            Nav::Search(id) => self.data.searches.iter().find(|s| s.id == *id).map(|s| Query::parse(&s.query, &self.index.columns)),
             _ => None,
         };
-        let query = Query::parse(&self.search.text);
+        let query = Query::parse(&self.search.text, &self.index.columns);
         let shelf_filter = self.shelf.as_deref();
         let mut indices: Vec<usize> = self
             .data
@@ -901,13 +901,11 @@ impl App {
             }
         }
         let needle = fold(self.highlight_search.text.trim());
-        let ascii = needle.is_ascii();
-        let finds = |text: &str| contains_ci(&fold(text), &needle, ascii);
         let mut total_highlights = 0usize;
         let mut total_notes = 0usize;
         let mut by_book: FastMap<BookId, (i64, Vec<usize>)> = FastMap::default();
         for (i, h) in self.data.highlights.iter().enumerate() {
-            if !needle.is_empty() && !finds(&h.text) && !finds(&h.note) {
+            if !needle.is_empty() && !contains_ci(&h.text, &needle) && !contains_ci(&h.note, &needle) {
                 continue;
             }
             total_highlights += 1;
