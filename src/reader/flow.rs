@@ -11,6 +11,7 @@ use std::cell::{OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Type {
@@ -230,6 +231,7 @@ impl Laid {
     }
 }
 
+#[derive(Clone)]
 pub struct Column {
     pub blocks: Vec<Laid>,
     pub tops: Vec<f32>,
@@ -393,21 +395,10 @@ impl FontMetrics {
         if pairs.is_empty() {
             return;
         }
-        let mut unique: Vec<(u8, u8)> = Vec::with_capacity(pairs.len().min(512));
-        for &(a, b) in pairs {
-            if is_f_lig_pair(a, b) || !self.adv[a as usize][b as usize].is_nan() {
-                continue;
-            }
-            self.adv[a as usize][b as usize] = 0.0;
-            unique.push((a, b));
-        }
-        if unique.is_empty() {
-            return;
-        }
-        self.warm_pairs += unique.len();
+        self.warm_pairs += pairs.len();
         let mut joined = String::with_capacity(320 * 6);
         let mut spots: Vec<(u8, u8, usize, usize)> = Vec::with_capacity(320);
-        for chunk in unique.chunks(320) {
+        for chunk in pairs.chunks(320) {
             joined.clear();
             spots.clear();
             joined.push(SEP);
@@ -663,14 +654,24 @@ struct MeasuredChapter {
     blocks: Vec<MeasuredBlock>,
 }
 
+/// A chapter with more blocks than this is laid out in pieces.
+const LONG: usize = 256;
+const PIECE: usize = 64;
+
 pub struct Flow {
     pub ty: Type,
     pub rev: u64,
+    pub changed: Instant,
     hyphenate: bool,
     english: bool,
     indented: bool,
     columns: Vec<Option<Rc<Column>>>,
-    measured: Vec<Option<MeasuredChapter>>,
+    /// The pieces of the long chapters that have no column yet, by chapter and number.
+    pieces: FastMap<(usize, usize), Rc<Column>>,
+    /// The old columns of the long chapters, until the new ones are complete. Only for the scroll layout.
+    last: FastMap<usize, Rc<Column>>,
+    /// The words of each part of a chapter that was laid out.
+    measured: Vec<FastMap<Range<usize>, MeasuredChapter>>,
     measured_epoch: u64,
     next_pending: usize,
     chapter_bytes: Vec<usize>,
@@ -1061,11 +1062,14 @@ impl Flow {
         Flow {
             ty,
             rev: 1,
+            changed: Instant::now(),
             hyphenate: ty.justify && english,
             english,
             indented: book.indented,
             columns: vec![None; count],
-            measured: (0..count).map(|_| None).collect(),
+            pieces: FastMap::default(),
+            last: FastMap::default(),
+            measured: (0..count).map(|_| FastMap::default()).collect(),
             measured_epoch: rune::text::font_epoch(),
             next_pending: 0,
             chapter_bytes,
@@ -1081,14 +1085,19 @@ impl Flow {
         let old = self.ty;
         self.ty = ty;
         self.rev += 1;
+        self.changed = Instant::now();
+        self.pieces.clear();
+        if ty.page.is_some() {
+            self.last.clear();
+        }
         self.hyphenate = ty.justify && self.english;
         self.page_prefix.clear();
 
         let epoch = rune::text::font_epoch();
         let same_font = old.family == ty.family && old.size == ty.size && self.measured_epoch == epoch;
         if !same_font {
-            for slot in &mut self.measured {
-                *slot = None;
+            for parts in &mut self.measured {
+                parts.clear();
             }
             self.measured_epoch = epoch;
         }
@@ -1108,6 +1117,9 @@ impl Flow {
                 let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. }));
                 let page_mode_changed = old.page.is_some() != ty.page.is_some();
                 if line_changed && (has_opening_or_pic || (page_mode_changed && labels_next(book, ch))) {
+                    if ty.page.is_none() && col_rc.blocks.len() > LONG {
+                        self.last.insert(ch, col_rc.clone());
+                    }
                     *slot = None;
                     if ch < self.next_pending {
                         self.next_pending = ch;
@@ -1153,14 +1165,21 @@ impl Flow {
             return;
         }
 
-        for slot in &mut self.columns {
-            *slot = None;
+        for (chapter, slot) in self.columns.iter_mut().enumerate() {
+            if let Some(column) = slot.take() && ty.page.is_none() && column.blocks.len() > LONG {
+                self.last.insert(chapter, column);
+            }
         }
         self.next_pending = 0;
     }
 
     pub fn laid(&self, chapter: usize) -> Option<Rc<Column>> {
         self.columns.get(chapter).cloned().flatten()
+    }
+
+    /// The last full column of a chapter. Page numbers come from it.
+    pub fn last_column(&self, chapter: usize) -> Option<Rc<Column>> {
+        self.laid(chapter).or_else(|| self.last.get(&chapter).cloned())
     }
 
     pub fn page_counts(&mut self, chapter: usize, column_width: f32, height: f32, font_size: f32) -> (usize, usize) {
@@ -1171,7 +1190,7 @@ impl Flow {
             let mut sum = 0usize;
             self.page_prefix.push(0);
             for (c, col) in self.columns.iter().enumerate() {
-                let pages = match col {
+                let pages = match col.as_ref().or_else(|| self.last.get(&c)) {
                     Some(column) => column.pages(height),
                     None => ((self.chapter_bytes.get(c).copied().unwrap_or(0) as f32 / per_page).ceil() as usize).max(1),
                 };
@@ -1188,7 +1207,17 @@ impl Flow {
         if let Some(column) = self.laid(chapter) {
             return column;
         }
-        let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(chapter, &c.blocks, size)).unwrap_or_default();
+        let source = book.chapters.get(chapter).map_or(&[][..], |c| &c.blocks);
+        let mut blocks: Vec<Laid> = Vec::new();
+        if self.pieces.keys().any(|piece| piece.0 == chapter) {
+            for n in 0..source.len().div_ceil(PIECE) {
+                let piece = self.piece(book, chapter, n, size);
+                self.pieces.remove(&(chapter, n));
+                blocks.extend(Rc::unwrap_or_clone(piece).blocks);
+            }
+        } else {
+            blocks = self.lay(chapter, source, 0..source.len(), size);
+        }
         if self.ty.page.is_none() && labels_next(book, chapter) {
             let label = &book.chapters[chapter].blocks[0];
             blocks[0] = CACHE.with_borrow_mut(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
@@ -1197,16 +1226,53 @@ impl Flow {
         let column = Rc::new(Column { blocks, tops, height });
         if let Some(slot) = self.columns.get_mut(chapter) {
             *slot = Some(column.clone());
+            self.last.remove(&chapter);
             self.page_prefix.clear();
         }
         column
+    }
+
+    /// The column that holds a block, and the index of the block in it. A long chapter with no full column gives one piece.
+    pub fn around(&mut self, book: &Book, chapter: usize, block: usize, size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> (Rc<Column>, usize) {
+        let long = book.chapters.get(chapter).is_some_and(|c| c.blocks.len() > LONG);
+        if long && self.laid(chapter).is_none() {
+            // The first text can start with small capitals. The widths at a smaller text size depend on them, so they come first, as in a full layout.
+            let first = book.chapters[chapter].blocks.iter().position(is_text).unwrap_or(0);
+            self.piece(book, chapter, first / PIECE, size);
+            (self.piece(book, chapter, block / PIECE, size), block % PIECE)
+        } else {
+            (self.column(book, chapter, size), block)
+        }
+    }
+
+    /// The first piece that a long chapter still needs for its column.
+    pub fn missing(&self, book: &Book, chapter: usize) -> Option<usize> {
+        let blocks = book.chapters[chapter].blocks.len();
+        if blocks <= LONG {
+            return None;
+        }
+        (0..blocks.div_ceil(PIECE)).find(|n| !self.pieces.contains_key(&(chapter, *n)))
+    }
+
+    pub fn piece(&mut self, book: &Book, chapter: usize, n: usize, size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> Rc<Column> {
+        if let Some(piece) = self.pieces.get(&(chapter, n)) {
+            return piece.clone();
+        }
+        let source = &book.chapters[chapter].blocks;
+        let blocks = self.lay(chapter, source, n * PIECE..((n + 1) * PIECE).min(source.len()), size);
+        let (tops, height) = stack_blocks(&blocks, None);
+        let piece = Rc::new(Column { blocks, tops, height });
+        self.pieces.insert((chapter, n), piece.clone());
+        piece
     }
 
     pub fn pending(&mut self) -> Option<usize> {
         while self.next_pending < self.columns.len() && self.columns[self.next_pending].is_some() {
             self.next_pending += 1;
         }
-        (self.next_pending < self.columns.len()).then_some(self.next_pending)
+        // The chapter on the screen comes first. This order also decides which word widths are measured together.
+        let started = self.pieces.keys().map(|(chapter, _)| *chapter).min();
+        started.or((self.next_pending < self.columns.len()).then_some(self.next_pending))
     }
 
     fn prewarm_blocks(&self, blocks: &[Block], cache: &mut SharedCache, epoch: u64) {
@@ -1226,8 +1292,15 @@ impl Flow {
         ) {
             let key = FaceKey::of(style, family, epoch);
             let metrics = fonts.entry(key).or_insert_with(|| FontMetrics::new(ts, style));
-            let adv = &metrics.adv;
-            let words = &metrics.words;
+            let (pairs, special) = by_key.entry(key).or_default();
+            // A pair gets a width at once, so that a long chapter lists it only one time.
+            let mut list = |a: u8, b: u8| {
+                let width = &mut metrics.adv[a as usize][b as usize];
+                if width.is_nan() {
+                    *width = 0.0;
+                    pairs.push((a, b));
+                }
+            };
             let bytes = slice.as_bytes();
             let len = bytes.len();
             let mut at = 0usize;
@@ -1244,8 +1317,8 @@ impl Flow {
                         if prev != NO_PREV as u8 {
                             if is_f_lig_pair(prev, b) {
                                 table_ok = false;
-                            } else if adv[prev as usize][b as usize].is_nan() {
-                                by_key.entry(key).or_default().0.push((prev, b));
+                            } else {
+                                list(prev, b);
                             }
                         }
                         prev = b;
@@ -1254,8 +1327,8 @@ impl Flow {
                     }
                     if let Some(decoded) = decode_slot(bytes, &mut p) {
                         if let Ok(cur) = decoded {
-                            if prev != NO_PREV as u8 && adv[prev as usize][cur as usize].is_nan() {
-                                by_key.entry(key).or_default().0.push((prev, cur));
+                            if prev != NO_PREV as u8 {
+                                list(prev, cur);
                             }
                             prev = cur;
                         }
@@ -1270,8 +1343,8 @@ impl Flow {
                 }
                 if !table_ok && p > at {
                     let word = &slice[at..p];
-                    if !words.contains_key(word) {
-                        by_key.entry(key).or_default().1.push(word);
+                    if !metrics.words.contains_key(word) {
+                        special.push(word);
                     }
                 }
                 at = (p + 1).min(len);
@@ -1315,8 +1388,16 @@ impl Flow {
         }
     }
 
-    fn lay(&mut self, chapter: usize, blocks: &[Block], size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> Vec<Laid> {
-        let mut out: Vec<Laid> = Vec::with_capacity(blocks.len());
+    /// Lays out a part of the blocks of a chapter. Each block comes out as it does when the part is the full chapter.
+    fn lay(&mut self, chapter: usize, blocks: &[Block], part: Range<usize>, size: &mut dyn FnMut(&str) -> Option<(f32, f32)>) -> Vec<Laid> {
+        // The look of a block depends on the blocks before it, back to the last text, and on the next block.
+        let from = blocks[..part.start].iter().rposition(is_text).unwrap_or(0);
+        let to = (part.end + 1).min(blocks.len());
+        let mut out: Vec<Laid> = Vec::with_capacity(to - from);
+        if blocks.len() > LONG {
+            // The first use of the cache changes the font epoch, and the next layout then measures the full chapter again.
+            CACHE.with(|_| ());
+        }
         let epoch = rune::text::font_epoch();
         let ty = self.ty;
         let small_ty = ty.small();
@@ -1327,35 +1408,37 @@ impl Flow {
         let hyphenate = self.hyphenate;
         let extra = self.space();
         if self.measured_epoch != epoch {
-            for slot in &mut self.measured {
-                *slot = None;
+            for parts in &mut self.measured {
+                parts.clear();
             }
             self.measured_epoch = epoch;
         }
-        let existing_measured = self.measured.get_mut(chapter).and_then(Option::take);
+        let existing_measured = self.measured.get_mut(chapter).and_then(|parts| parts.remove(&part));
         let building = existing_measured.is_none();
-        let mut new_words: Vec<WordRun> = if building { Vec::with_capacity(blocks.len() * 16) } else { Vec::new() };
-        let mut new_blocks: Vec<MeasuredBlock> = if building { Vec::with_capacity(blocks.len()) } else { Vec::new() };
+        let mut new_words: Vec<WordRun> = if building { Vec::with_capacity((to - from) * 16) } else { Vec::new() };
+        let mut new_blocks: Vec<MeasuredBlock> = if building { Vec::with_capacity(to - from) } else { Vec::new() };
 
         let joined = match blocks {
             [label, title, ..] => matches!(label.kind, Kind::Heading(1..=5)) && matches!(title.kind, Kind::Heading(_)) && !label.text.contains('\n') && (numbers_a_part(&label.text) || !numbers_a_part(&title.text)),
             _ => false,
         };
-        let mut text_blocks = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
+        let mut text_blocks = blocks.iter().filter(|block| is_text(block)).peekable();
         let middle = text_blocks.peek().is_some() && text_blocks.all(|block| block.align == Align::Center);
 
         CACHE.with_borrow_mut(|cache| {
-            if building {
+            // The widths of the words depend a little on the words measured with them, so the first part measures those of the full chapter.
+            if building && self.measured.get(chapter).is_none_or(|parts| parts.is_empty()) {
                 self.prewarm_blocks(blocks, cache, epoch);
             }
             let SharedCache { ts, fonts, hyphens, raw_cuts, cuts_buf } = cache;
             fonts.entry(body_key).or_insert_with(|| FontMetrics::new(ts, body_style));
             let hangs = compute_hangs(blocks, ty, small_ty, epoch, ts, fonts);
 
-            for (i, block) in blocks.iter().enumerate() {
+            for i in from..to {
+                let block = &blocks[i];
                 let after_text = out.last().is_some_and(|l| matches!(l.shape, Shape::Text { .. }));
                 let opens = out.iter().rposition(|l| l.height > 0.0).is_some_and(|last| matches!(out[last].shape, Shape::Opening { .. }));
-                let cached_block = existing_measured.as_ref().and_then(|m| m.blocks.get(i).copied());
+                let cached_block = existing_measured.as_ref().and_then(|m| m.blocks.get(i - from).copied());
                 let mut laid = match block.kind {
                     Kind::Heading(_) if i == 0 && joined => {
                         lay_opening_cached(&block.text, &blocks[1].text, &blocks[1], title_style, ty.column, ty.line, ts, cached_block, building.then_some(&mut new_blocks))
@@ -1475,10 +1558,12 @@ impl Flow {
                 out.push(laid);
             }
         });
-        if let Some(slot) = self.measured.get_mut(chapter) {
-            *slot = existing_measured.or_else(|| Some(MeasuredChapter { words: new_words, blocks: new_blocks }));
+        if let Some(parts) = self.measured.get_mut(chapter) {
+            parts.insert(part.clone(), existing_measured.unwrap_or(MeasuredChapter { words: new_words, blocks: new_blocks }));
         }
-        apply_spacing(blocks, &mut out, indented, extra);
+        apply_spacing(&blocks[from..to], &mut out, indented, extra);
+        out.truncate(part.end - from);
+        out.drain(..part.start - from);
         out
     }
 
@@ -1948,6 +2033,10 @@ pub fn labels_next(book: &Book, chapter: usize) -> bool {
     alone(this) && !alone(next) && next.blocks.first().is_some_and(heading)
 }
 
+fn is_text(block: &Block) -> bool {
+    matches!(block.kind, Kind::Para | Kind::Quote)
+}
+
 fn linked(block: &Block) -> bool {
     block.links.first().is_some_and(|link| link.range.start == 0) && block.links.last().is_some_and(|link| link.range.end == block.text.len())
 }
@@ -2178,6 +2267,82 @@ mod tests {
                 let fast = metrics.measure(&mut ts, word);
                 let exact = rune::text::measure(word, &[], style, None).0;
                 assert!((fast - exact).abs() < 0.1, "{family} {word:?}: fast={fast} exact={exact}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_leaves_the_same_widths_as_the_full_chapter() {
+        rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
+        let para = |text: &str| Block { text: text.into(), ..Block::default() };
+        let opening = [Block { kind: Kind::Heading(1), text: "Chapter 1".into(), ..Block::default() }, para("Pedestrians in the vicinity of London may recollect it.")];
+        let rest = vec![para("They take care of the ships, the barques and the jolly schooners."); 300];
+        let last = [para("PEDESTRIANS IN THE STATION LONDON ROADS WATER LONDON")];
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: [&opening[..], &rest, &last].concat() }], indented: true, ..Book::default() };
+        // The capitals of the opening have a size of 15 when the text has a size of 19.
+        let widths = |full: bool| {
+            let mut flow = Flow::new(Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: None, tallest: 700.0 }, &book);
+            for size in [18.0, 19.0, 15.0] {
+                flow.retype(Type { size, ..flow.ty }, &book);
+                if full {
+                    let blocks = &book.chapters[0].blocks;
+                    flow.lay(0, blocks, 0..blocks.len(), &mut |_| None);
+                } else {
+                    flow.around(&book, 0, 302, &mut |_| None);
+                }
+            }
+            let blocks = book.chapters[0].blocks.len();
+            let part = if full { 0..blocks } else { 4 * PIECE..blocks };
+            flow.measured[0][&part].words.iter().rev().take(8).map(|word| word.width).collect::<Vec<_>>()
+        };
+        // Each thread has its own tables.
+        let [full, piece] = [true, false].map(|full| std::thread::scope(|s| s.spawn(|| widths(full)).join().unwrap()));
+        assert_eq!(full, piece);
+    }
+
+    #[test]
+    fn a_long_chapter_in_pieces_is_the_same_as_in_one_pass() {
+        rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
+        let para = |text: &str| Block { text: format!("{text}, and then some more words that run onto a second line."), paragraph: true, ..Block::default() };
+        let item = |marker: &str| Block { marker: marker.len(), ..para(&format!("{marker}An item")) };
+        let picture = |name: &str| Block { kind: Kind::Image, image: Some(name.into()), ..Block::default() };
+        let heading = Block { kind: Kind::Heading(3), text: "A heading".into(), align: Align::Center, ..Block::default() };
+        let verse = Block { align: Align::Center, small: true, ..para("A line of verse") };
+        let quote = Block { kind: Kind::Quote, ..para("A quote") };
+        let cycle = [
+            para("Plain text"),
+            item("9. "),
+            item("1000. "),
+            quote.clone(),
+            Block { align: Align::End, ..para("The name under a quote") },
+            Block { hang: 2.0, spaced: true, ..para("A hung entry") },
+            heading.clone(),
+            Block { kind: Kind::Break, ..Block::default() },
+            para("The first words"),
+            picture("plate"),
+            verse.clone(),
+        ];
+        // 11 blocks and a piece have no common factor, so 11 pieces put each pair of neighbours on a cut.
+        let mixed = cycle.iter().cycle().take(11 * PIECE).cloned().collect();
+        let list = (1..=300).map(|n| item(&format!("{n}. "))).collect();
+        let poem = [vec![heading.clone(); 2], vec![verse; 100], vec![heading.clone()], vec![quote; 200]].concat();
+        let plates = [vec![heading], vec![picture("missing"); 100], vec![para("The first words"); 200]].concat();
+        let base = Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: None, tallest: 700.0 };
+        let size = &mut |name: &str| (name == "plate").then_some((900.0, 600.0));
+        for blocks in [mixed, list, poem, plates] {
+            for indented in [true, false] {
+                let book = Book { chapters: vec![Chapter { title: String::new(), blocks: Vec::clone(&blocks) }], indented, ..Book::default() };
+                let mut pieces = Flow::new(base, &book);
+                for ty in [base, Type { column: 300.0, ..base }, Type { size: 20.0, line: 32.0, ..base }] {
+                    pieces.retype(ty, &book);
+                    pieces.around(&book, 0, 150, size);
+                    let whole = Flow::new(ty, &book).lay(0, &blocks, 0..blocks.len(), size);
+                    let column = pieces.column(&book, 0, size);
+                    assert_eq!(column.blocks.len(), whole.len());
+                    for (i, (a, b)) in column.blocks.iter().zip(&whole).enumerate() {
+                        assert_eq!(format!("{a:?}"), format!("{b:?}"), "block {i}");
+                    }
+                }
             }
         }
     }
