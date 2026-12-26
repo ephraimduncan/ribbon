@@ -8,7 +8,7 @@ use crate::hash::{FastHasher, FastMap};
 use crate::library::Library;
 use crate::library::db::{Highlight, Pen, Place, Stroke, Tint};
 use crate::state::{App, Screen, Sheet};
-use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, old_style, small_caps, tabular, tracked};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, old_style, small_caps, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
 use rune::shape::{Area, FillRule, Path};
@@ -183,6 +183,7 @@ fn no_picture(w: f32, h: f32, p: &Palette) -> El {
 
 fn toolbar(r: &Reader, p: &Palette) -> El {
     let back = row().key("back").role("button").h(28.0).gap(4.0).center_y().child(ui::back_arrow(p.ink)).child(ui::label("Library", p)).on_press_tx(close);
+    let return_to = r.back.map(|back| ui::word("go-back", &format!("Back to page {}", r.page_number(back.from)), false, p).on_press_tx(go_back));
     let contents = matches!(r.panel, Some(Panel::Contents | Panel::Bookmarks | Panel::Highlights));
     let search = r.panel == Some(Panel::Search);
     let bookmarked = r.bookmark_here().is_some();
@@ -224,7 +225,7 @@ fn toolbar(r: &Reader, p: &Palette) -> El {
         .child(text(&r.row.title).font(face(13.0, 500.0, 16.0)).color(p.ink).truncate())
         .child(text(r.label_at(r.place)).font(face(13.0, 400.0, 16.0)).color(p.label).truncate());
     row().key("toolbar").absolute(0.0, 0.0).w_full().h(BAR_HEIGHT).pl(20.0).pr(12.0).center_y().fill(p.wall).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline).window_drag()
-        .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back))
+        .child(row().grow(1.0).gap(20.0).center_y().child(el().w(52.0)).child(back).children(return_to))
         .child(title)
         .child(tools)
 }
@@ -827,7 +828,9 @@ fn scroll_row(s: &App, i: usize, notes: &RefCell<FastMap<usize, Vec<Beside>>>) -
     let p = r.look.palette();
     let line = r.look.line();
     if i == r.rows() {
-        return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).items_center().child(el().w(40.0).h(1.0).fill(p.leader));
+        return col().key("end").w_full().h((r.window.get().1 * 0.45).max(240.0)).pt(2.0 * line).gap(24.0).items_center()
+            .child(el().w(40.0).h(1.0).fill(p.leader))
+            .children(next_in_series(s, r, &p));
     }
     let (chapter, index) = r.block_of(i);
     let column = r.column(chapter);
@@ -909,6 +912,30 @@ fn notes_beside(r: &Reader, chapter: usize) -> Vec<Beside> {
     }).collect()
 }
 
+fn next_in_series(s: &App, r: &Reader, p: &Palette) -> Option<El> {
+    let read = &r.row;
+    if read.series.is_empty() || read.series_index <= 0.0 {
+        return None;
+    }
+    let next = s.data.books.iter().filter(|b| b.series == read.series && b.series_index > read.series_index).min_by(|a, b| a.series_index.total_cmp(&b.series_index))?;
+    let id = next.id;
+    let about = col().max_w(280.0).gap(2.0).pt(2.0)
+        .child(text(format!("Next in {}", next.series)).font(italic(12.0, 16.0)).color(p.label).truncate())
+        .child(text(&next.title).font(face(15.0, 500.0, 20.0)).color(p.ink).w_full().wrap().max_lines(2))
+        .child(text(&next.author).font(face(13.0, 400.0, 18.0)).color(p.label).truncate());
+    Some(ui::pressable(row().key("next-in-series").role("button").label(format!("Open {}, the next book in {}", next.title, next.series)).padding(10.0).gap(16.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+        .child(crate::views::cover(s, next, 56.0, 84.0, false))
+        .child(about))
+        .focus_ring(2.0, 2.0, p.ink)
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            close(s, tx);
+            // The book stays open when its note could not be saved.
+            if s.reader.is_none() {
+                crate::actions::open(s, id);
+            }
+        }))
+}
+
 fn side_panel(r: &Reader, p: &Palette) -> El {
     let choice = |key: &'static str, name: &'static str, panel: Panel| {
         tab(key, name, r.panel == Some(panel), p).on_press_tx(move |s: &mut App, tx: &mut Tx| {
@@ -961,15 +988,44 @@ pub(crate) fn tab(key: &'static str, name: &'static str, on: bool, p: &Palette) 
 
 fn go_to(place: Place) -> impl Fn(&mut App, &mut Tx) {
     move |s: &mut App, tx: &mut Tx| {
-        if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
-            tx.instant();
+        go(s, tx, |r| r.leap(place));
+        if let Some(r) = s.reader.as_mut().filter(|r| r.back.is_some()) {
+            glimpse_bar(r, tx);
         }
-        keep(s, |r, lib, now| {
-            let left = r.save(lib, now);
-            r.go(place);
-            left.and(r.save(lib, now))
-        });
     }
+}
+
+/// A scroll has no ribbon on the page, so the toolbar shows the change.
+pub fn bookmark(s: &mut App, tx: &mut Tx) {
+    keep(s, |r, lib, now| r.toggle_bookmark(lib, now));
+    if let Some(r) = s.reader.as_mut().filter(|r| !r.look.pages()) {
+        glimpse_bar(r, tx);
+    }
+}
+
+fn glimpse_bar(r: &mut Reader, tx: &mut Tx) {
+    if !r.zen.get() {
+        r.show_bar();
+        r.leave_bar(tx.clock(), tx);
+    }
+}
+
+pub fn go_back(s: &mut App, tx: &mut Tx) {
+    if let Some(back) = s.reader.as_mut().and_then(|r| r.back.take()) {
+        go(s, tx, |r| r.go(back.from));
+        tx.request_poll();
+    }
+}
+
+fn go(s: &mut App, tx: &mut Tx, to: impl FnOnce(&mut Reader)) {
+    if s.reader.as_ref().is_some_and(|r| r.look.pages()) {
+        tx.instant();
+    }
+    keep(s, |r, lib, now| {
+        let left = r.save(lib, now);
+        to(r);
+        left.and(r.save(lib, now))
+    });
 }
 
 struct Entry<'a> {
@@ -1160,7 +1216,12 @@ fn found(r: &Reader) -> El {
                         n if n < r.places => format!("First {n} of {} places", r.places),
                         n => crate::views::plural(n, "place", "places"),
                     };
-                    return col().w_full().gap(8.0).pb(8.0).child(field).child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label).px(8.0));
+                    let everywhere = (!words.is_empty() && s.text.is_some()).then(|| {
+                        let words = words.to_string();
+                        ui::word("find-everywhere", "Search all books", false, &p).on_press_tx(move |s: &mut App, tx: &mut Tx| crate::text_search::ask_from_reader(s, words.clone(), tx))
+                    });
+                    let state = row().w_full().h(28.0).pl(8.0).justify_between().center_y().child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)).children(everywhere);
+                    return col().w_full().gap(4.0).pb(4.0).child(field).child(state);
                 }
                 let Some(hit) = r.found.get(i - 1) else { return el() };
                 col().key(format!("found-{}", i - 1)).px(8.0).py(8.0).gap(4.0).radius(RADIUS_CONTROL).hover_fill(p.hover())

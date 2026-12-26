@@ -1,0 +1,60 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Puts the C runtime into the executable, because not every Windows computer has it.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: iscc scripts/windows-installer.iss
+      - uses: actions/upload-artifact@v7
+        with:
+          path: target/Ribbon-*-setup.exe
+          archive: false
+          if-no-files-found: error
+      - name: Install and open Ribbon
+        run: |
+          Start-Process (Get-Item target/Ribbon-*-setup.exe) -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          $app = Start-Process "$env:LOCALAPPDATA\Programs\Ribbon\Ribbon.exe" -PassThru
+          Start-Sleep -Seconds 20
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+          $picture.Save("$pwd\target\screen.png")
+          if ($app.HasExited) { throw "Ribbon stopped with exit code $($app.ExitCode)" }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          path: target/screen.png
+          archive: false

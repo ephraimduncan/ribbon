@@ -650,6 +650,8 @@ mod tests {
         let book = lib.db.books().unwrap().remove(0);
         assert_eq!(book.shelf(), "Sea stories");
         assert!(lib.root.join("Sea stories").join("Heart of Darkness, Joseph Conrad.fb2").exists());
+        // Windows can give the same creation time to two folders made one after the other.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         lib.add_shelf("Arctic").unwrap();
         assert_eq!(lib.shelves(), ["Sea stories", "Arctic"]);
     }
