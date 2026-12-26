@@ -38,6 +38,7 @@ fn library(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let chosen: Vec<i64> = s.selected.iter().copied().collect();
     match &event.key {
         Key::Command('f') => tx.focus(if s.nav == Nav::Text { "text-input" } else { "search-input" }, false),
+        Key::Command('o') => actions::pick_books(tx),
         Key::Command('a') if !matches!(s.nav, Nav::Highlights | Nav::Text | Nav::Stats) => s.tick_all(true),
         Key::Escape if !s.selected.is_empty() => s.tick_all(false),
         Key::Enter if chosen.len() == 1 => actions::open(s, chosen[0]),
@@ -88,6 +89,8 @@ fn reader(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
                 r.undo(lib);
             }
         }
+        Key::Command('[') => view::go_back(s, tx),
+        Key::Command('d') => view::bookmark(s, tx),
         Key::Command('f') if event.mods.shift => view::toggle_zen(s, tx),
         Key::Command('f') => {
             r.panel = Some(Panel::Search);

@@ -5,9 +5,10 @@ use rune::{El, FileDialogOptions, Tx, col, row, text};
 
 pub fn view(s: &App) -> El {
     let p = Palette::day();
+    let files = if cfg!(target_os = "macos") { "Finder" } else if cfg!(windows) { "File Explorer" } else { "the file manager" };
     let intro = col().gap(14.0)
         .child(text("Your library is a folder.").font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
-        .child(text("Open a book from anywhere and Ribbon copies it here. The original stays where it was. A shelf is a folder: make one in the app or in Finder, and it shows up in both.").font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
+        .child(text(format!("Open a book from anywhere and Ribbon copies it here. The original stays where it was. A shelf is a folder: make one in the app or in {files}, and it shows up in both.")).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
     let path = row().key("location").grow(1.0).min_w(0.0).h(32.0).px(12.0).center_y().radius(RADIUS_CONTROL).fill(p.wall).box_shadow(theme::inner_edge(p.field_edge()))
         .child(text(s.tilde(&s.location)).font(face(13.0, 400.0, 16.0)).color(p.ink).truncate_middle());
     let choose = ui::button("choose", "Choose…", s).on_press_tx(|_: &mut App, tx: &mut Tx| {

@@ -12,9 +12,13 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+const MOST_QUOTED: usize = 5;
+
 pub enum Found {
     Places(Vec<BookHits>),
     Quotes(Passage, Vec<BookCites>),
+    /// The answer to no words: the passages that the most books quote, with the number of books.
+    MostQuoted(Vec<(Passage, usize)>),
 }
 
 pub struct BookCites {
@@ -90,7 +94,7 @@ impl TextSearch {
 
 fn find(index: &TextIndex, words: &str) -> Option<Found> {
     if words.trim().is_empty() {
-        return None;
+        return index.most_quoted(MOST_QUOTED).ok().map(Found::MostQuoted);
     }
     if let Some(passage) = reference::whole(words) {
         let mut books: Vec<BookCites> = Vec::new();
@@ -107,11 +111,11 @@ fn find(index: &TextIndex, words: &str) -> Option<Found> {
 }
 
 /// Starts a search when the words change, and takes in the answers of the thread.
-pub fn poll(s: &mut App) -> bool {
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let Some(t) = &mut s.text else { return false };
     let mut changed = false;
     let reading = t.reading();
-    if t.words.text != t.asked || reading != t.seen {
+    if t.asks == 0 || t.words.text != t.asked || reading != t.seen {
         if t.words.text != t.asked {
             t.all.clear();
             t.open.clear();
@@ -128,10 +132,17 @@ pub fn poll(s: &mut App) -> bool {
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
             t.found = found;
+            hold_scroll(tx);
             changed = true;
         }
     }
     changed
+}
+
+/// Keeps the scroll position when the list gets other books. Without this, Rune scrolls the page to follow the book at the top of the view.
+/// The count is the first line of the page, so it moves only with the scroll position.
+pub fn hold_scroll(tx: &mut Tx) {
+    tx.keep_on_screen("text-count");
 }
 
 pub fn words_of(s: &mut App) -> &mut TextEdit {

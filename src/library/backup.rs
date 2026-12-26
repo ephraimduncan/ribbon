@@ -845,13 +845,25 @@ fn run_within(limit: Duration, root: &Path, program: &str, args: &[&str]) -> Res
     command.env("LANGUAGE", "en").env("GIT_TERMINAL_PROMPT", "0").env("SSH_ASKPASS", "/usr/bin/false").env("SSH_ASKPASS_REQUIRE", "force");
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: without it, each command shows a console window on Windows.
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        // Without this, Git for Windows refuses a path of more than 260 characters, and a book can have a long name.
+        command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "core.longpaths").env("GIT_CONFIG_VALUE_0", "true");
+    }
     let child = command.spawn().map_err(|e| format!("Could not run {program}: {e}"))?;
-    let group = format!("-{}", child.id());
+    let mut stop = if cfg!(windows) { Command::new("taskkill") } else { Command::new("kill") };
+    if cfg!(windows) {
+        stop.args(["/F", "/T", "/PID", &child.id().to_string()]);
+    } else {
+        stop.args(["-TERM", "--", &format!("-{}", child.id())]);
+    }
     let (send, done) = mpsc::channel();
     std::thread::spawn(move || send.send(child.wait_with_output()));
     let Ok(done) = done.recv_timeout(limit) else {
         // Git starts other programs, and they must stop too.
-        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+        let _ = stop.status();
         return Err(format!("{step}: it did not finish in {} minutes, so Ribbon stopped it. Examine the connection and try again.", limit.as_secs() / 60));
     };
     let done = done.map_err(|e| format!("Could not run {program}: {e}"))?;
@@ -1130,7 +1142,7 @@ mod tests {
         let column = lib.db.add_column("Source").unwrap();
         lib.db.set_cell(id, column, "Gutenberg").unwrap();
 
-        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
         for (key, value) in [("commit.gpgsign", "true"), ("gpg.format", "openpgp"), ("gpg.program", "false")] {
@@ -1173,7 +1185,7 @@ mod tests {
             lib.db.add_highlight(&Highlight { book: book.id, note: name.into(), ..Highlight::default() }).unwrap();
             lib.db.set_cover(book.id, name.as_bytes()).unwrap();
         }
-        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
         run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&first, "git", &["remote", "add", "origin", "../remote.git"]).unwrap();
         save(&lib, 40).unwrap();
@@ -1255,6 +1267,8 @@ mod tests {
         let lib = Library::open(&first).unwrap();
         for (shelf, book) in [("Sea", Some("a.fb2")), ("To lend", None), ("Re\u{301}cits", Some("b.fb2")), ("Arctic", Some("c.fb2"))] {
             lib.add_shelf(shelf).unwrap();
+            // Windows can give the same creation time to two folders made one after the other.
+            std::thread::sleep(Duration::from_millis(50));
             if let Some(book) = book {
                 fs::write(first.join(shelf).join(book), BOOK).unwrap();
             }
@@ -1309,7 +1323,7 @@ mod tests {
         let lib = Library::open(&root).unwrap();
         fs::create_dir_all(root.join("Sea/Atlas")).unwrap();
         fs::write(root.join("Sea/Atlas/[Map] caf\u{e9}.pdf"), "small").unwrap();
-        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
         git(&["init", "-q", "-b", "main"]);
         git(&["remote", "add", "origin", "../remote.git"]);
 
@@ -1382,7 +1396,7 @@ mod tests {
         let _ = fs::remove_dir_all(&scratch);
         let root = scratch.join("first");
         let lib = Library::open(&root).unwrap();
-        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
         run(&root, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&root, "git", &["remote", "add", "origin", "../remote.git"]).unwrap();
         save(&lib, 10).unwrap();
@@ -1462,7 +1476,7 @@ mod tests {
         let _ = fs::remove_dir_all(&scratch);
         let root = scratch.join("Ribbon");
         let lib = Library::open(&root).unwrap();
-        run(&scratch, "git", &["init", "-q", "--bare", "remote.git"]).unwrap();
+        run(&scratch, "git", &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
         run(&root, "git", &["init", "-q", "-b", "main"]).unwrap();
         run(&root, "git", &["remote", "add", "origin", "../remote.git"]).unwrap();
         fs::write(root.join(".gitignore"), "target/").unwrap();

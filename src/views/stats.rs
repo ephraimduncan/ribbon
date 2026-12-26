@@ -7,18 +7,18 @@ use crate::state::{App, Sheet};
 use crate::theme::{self, Palette, face, italic, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
-use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
-struct Tally {
-    seconds: i64,
-    words: i64,
-    days: BTreeSet<i32>,
+pub(super) struct Tally {
+    pub seconds: i64,
+    pub words: i64,
+    pub days: BTreeSet<i32>,
 }
 
-fn tally<'a>(reading: impl IntoIterator<Item = &'a Read>) -> Tally {
+pub(super) fn tally<'a>(reading: impl IntoIterator<Item = &'a Read>) -> Tally {
     reading.into_iter().fold(Tally::default(), |mut all, read| {
         all.seconds += read.seconds;
         all.words += read.words;
@@ -28,7 +28,7 @@ fn tally<'a>(reading: impl IntoIterator<Item = &'a Read>) -> Tally {
 }
 
 impl Tally {
-    fn speed(&self) -> Option<i64> {
+    pub fn speed(&self) -> Option<i64> {
         (self.seconds >= 60 && self.words > 0).then(|| self.words * 60 / self.seconds)
     }
 }
@@ -70,7 +70,7 @@ impl Pace {
     }
 }
 
-fn span(seconds: i64) -> String {
+pub(super) fn span(seconds: i64) -> String {
     match seconds / 60 {
         0 if seconds == 0 => "0 min".into(),
         0 => "under a minute".into(),
@@ -86,11 +86,11 @@ pub fn hours_from_seconds(seconds: i64) -> String {
     }
 }
 
-fn date(day: i32) -> String {
+pub(super) fn date(day: i32) -> String {
     chrono::NaiveDate::from_num_days_from_ce_opt(day).map(|date| date.format("%-d %b").to_string()).unwrap_or_default()
 }
 
-fn grouped(n: i64) -> String {
+pub(super) fn grouped(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(n < 0));
     if n < 0 {
@@ -105,11 +105,11 @@ fn grouped(n: i64) -> String {
     out
 }
 
-fn dash<T: ToString>(value: Option<T>) -> String {
+pub(super) fn dash<T: ToString>(value: Option<T>) -> String {
     value.map_or("—".into(), |value| value.to_string())
 }
 
-fn figure(name: &str, value: String, p: &Palette) -> El {
+pub(super) fn figure(name: &str, value: String, p: &Palette) -> El {
     col().w(152.0).gap(2.0)
         .child(text(value).font(tabular(tracked(face(24.0, 400.0, 30.0), -0.01))).color(p.ink))
         .child(text(name).font(italic(12.0, 16.0)).color(p.label))
@@ -134,31 +134,37 @@ fn chart<'a>(reading: impl IntoIterator<Item = &'a Read>, today: i32, pointed: O
     chart_days(&seconds, today, pointed, p)
 }
 
-fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette) -> El {
-    const DAYS: usize = 30;
+/// The style of the scale and of the dates of a chart.
+pub(super) fn small() -> TextStyle {
+    tabular(face(11.0, 400.0, 14.0))
+}
+
+/// A thin bar for each period: its first day, and the seconds of reading if Ribbon counted them then. `now` is the period of today.
+pub(super) fn bars(title: &str, periods: &[(i32, Option<i64>)], now: i32, pointed: Option<i32>, dates: impl Iterator<Item = El>, said: El, p: &Palette) -> El {
     const HEIGHT: f32 = 120.0;
     const GUTTER: f32 = 56.0;
-    let day_of = |i: usize| today - (DAYS - 1 - i) as i32;
-    let most = seconds.iter().copied().max().unwrap_or(0);
-    let top = [10, 20, 30, 60, 90, 120, 180, 240, 360, 480, 720, 1440].into_iter().map(|minutes| minutes * 60).find(|top| *top >= most).unwrap_or(most);
-    let small = tabular(face(11.0, 400.0, 14.0));
+    let most = periods.iter().filter_map(|period| period.1).max().unwrap_or(0);
+    let top = [10, 20, 30, 60, 90, 120, 180, 240, 360, 480, 720, 1440, 2400, 4800, 10080].into_iter().map(|minutes| minutes * 60).find(|top| *top >= most).unwrap_or(most);
 
-    let bars = seconds.iter().enumerate().map(|(i, read)| {
-        let day = day_of(i);
-        let bar = match *read {
-            0 => el().size(3.0, 3.0).radius(1.5).mb(3.0).fill(p.leader),
-            read => el().w_full().max_w(8.0).h((HEIGHT * read as f32 / top as f32).max(3.0)).corners([2.0, 2.0, 0.0, 0.0]).fill(if day == today { theme::ribbon() } else { p.ink }),
+    let bars = periods.iter().map(|&(day, read)| {
+        let bar = match read {
+            None => el(),
+            Some(0) => el().size(3.0, 3.0).radius(1.5).mb(3.0).fill(p.leader),
+            Some(read) => el().w_full().max_w(8.0).h((HEIGHT * read as f32 / top as f32).max(3.0)).corners([2.0, 2.0, 0.0, 0.0]).fill(if day == now { theme::ribbon() } else { p.ink }),
         };
         let apart = pointed.is_some_and(|pointed| pointed != day);
-        col().grow(1.0).min_w(0.0).h(HEIGHT).px(2.0).justify_end().items_center()
-            .child(bar.opacity(if apart { 0.28 } else { 1.0 }))
-            .on_hover_change(move |s: &mut App, over, _| {
-                if over {
-                    s.pointed = Some(day);
-                } else if s.pointed == Some(day) {
-                    s.pointed = None;
-                }
-            })
+        let bar = col().grow(1.0).min_w(0.0).h(HEIGHT).px(2.0).justify_end().items_center()
+            .child(bar.opacity(if apart { 0.28 } else { 1.0 }));
+        if read.is_none() {
+            return bar;
+        }
+        bar.on_hover_change(move |s: &mut App, over, _| {
+            if over {
+                s.pointed = Some(day);
+            } else if s.pointed == Some(day) {
+                s.pointed = None;
+            }
+        })
     });
     let line = |from_top: f32| el().absolute(0.0, from_top).w_full().h(1.0).fill(p.hairline);
     let plot = el().grow(1.0).min_w(0.0).h(HEIGHT)
@@ -166,13 +172,24 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         .child(line(HEIGHT / 2.0))
         .child(row().w_full().h(HEIGHT).border_sides([0.0, 0.0, 1.0, 0.0], p.leader).border_layout().children(bars));
     let scale = el().w(GUTTER).h(HEIGHT)
-        .child(text(brief(top)).font(small).color(p.label).absolute(10.0, -7.0))
-        .child(text(brief(top / 2)).font(small).color(p.label).absolute(10.0, HEIGHT / 2.0 - 7.0));
+        .child(text(brief(top)).font(small()).color(p.label).absolute(10.0, -7.0))
+        .child(text(brief(top / 2)).font(small()).color(p.label).absolute(10.0, HEIGHT / 2.0 - 7.0));
+    col().gap(12.0)
+        .child(row().h(16.0).pr(GUTTER).justify_between().center_y()
+            .child(text(title).font(italic(12.0, 16.0)).color(p.label))
+            .child(said.font(tabular(face(12.0, 400.0, 16.0)))))
+        .child(row().child(plot).child(scale))
+        .child(row().pr(GUTTER).children(dates))
+}
+
+fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette) -> El {
+    const DAYS: usize = 30;
+    let day_of = |i: usize| today - (DAYS - 1 - i) as i32;
     let dates = (0..DAYS).map(|i| {
         let cell = row().grow(1.0).min_w(0.0).h(14.0);
         match DAYS - 1 - i {
-            0 => cell.justify_end().child(text("Today").font(small).color(p.ink).nowrap()),
-            ago if ago % 7 == 0 => cell.justify_center().child(text(date(day_of(i))).font(small).color(p.label).nowrap()),
+            0 => cell.justify_end().child(text("Today").font(small()).color(p.ink).nowrap()),
+            ago if ago % 7 == 0 => cell.justify_center().child(text(date(day_of(i))).font(small()).color(p.label).nowrap()),
             _ => cell,
         }
     });
@@ -183,12 +200,8 @@ fn chart_days(seconds: &[i64; 30], today: i32, pointed: Option<i32>, p: &Palette
         None if total == 0 => text("No reading counted yet").color(p.label),
         None => text(format!("{} · {} on a day of reading", span(total), span(total / days_read))).color(p.label),
     };
-    col().gap(12.0)
-        .child(row().h(16.0).pr(GUTTER).justify_between().center_y()
-            .child(text("Last 30 days").font(italic(12.0, 16.0)).color(p.label))
-            .child(said.font(tabular(face(12.0, 400.0, 16.0)))))
-        .child(row().child(plot).child(scale))
-        .child(row().pr(GUTTER).children(dates))
+    let days: Vec<_> = seconds.iter().enumerate().map(|(i, read)| (day_of(i), Some(*read))).collect();
+    bars("Last 30 days", &days, today, pointed, dates, said, p)
 }
 
 fn weekday(day: i32) -> String {
@@ -219,9 +232,17 @@ pub fn page(s: &App, p: &Palette) -> El {
             },
             move |s: &App, i| stats_row(s, i, today),
         );
+    let range = ui::segments("stats-range", ["All time", "Year"], usize::from(s.year.is_some()), |s, i| {
+        s.year = (i == 1).then(|| super::year::latest(s));
+        s.pointed = None;
+    });
+    let (key, body) = match s.year {
+        Some(year) => ("stats-year", super::year::page(s, year, p)),
+        None => ("stats-all", list),
+    };
     super::library::main("stats", 28.0)
-        .child(row().key("toolbar").h(32.0).center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)))
-        .child(col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec::default()))
+        .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(text("Statistics").font(face(15.0, 500.0, 20.0)).color(p.ink)).child(range))
+        .child(col().key(key).w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
 }
 
 fn stats_row(s: &App, i: usize, today: i32) -> El {
