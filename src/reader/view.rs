@@ -838,7 +838,7 @@ fn scroll_row(s: &App, i: usize, notes: &RefCell<FastMap<usize, Vec<Beside>>>) -
     let Some(laid) = column.blocks.get(index) else { return el() };
     let width = r.flow.borrow().ty.column;
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, block_key("text-", chapter, index)));
-    if (chapter, index) == (r.place.chapter, r.place.block) {
+    if chapter == r.place.chapter && index == r.shown_in(r.place) {
         cell = cell.child(el().key("here").absolute(0.0, laid.line_top(r.place.offset, line)));
     }
     let room = (r.window.get().0 - if r.panel.is_some() { SIDE } else { 0.0 } - r.bible_width() - width) / 2.0;
@@ -1406,6 +1406,24 @@ mod tests {
             assert!(top(&rt, "end").is_some_and(|end| end < 901.0), "{i}: the last block does not show in full");
             let _ = std::fs::remove_dir_all(&rt.state.home);
         }
+    }
+
+    #[test]
+    fn a_word_in_the_title_below_a_label_opens_with_the_title_in_view() {
+        let heading = |level: u8, text: &str| Block { kind: Kind::Heading(level), text: text.into(), ..Block::default() };
+        let text = || (0..30).map(|_| para("Call me Ishmael. ".repeat(20)));
+        let mut rt = scroll("title", vec![text().collect(), [heading(2, "Chapter 2"), heading(1, "The Carpet-Bag")].into_iter().chain(text()).collect()]);
+        rt.update(|s, _| {
+            let r = s.reader.as_mut().unwrap();
+            r.find = TextEdit::new("carpet");
+            r.search();
+            let opens = r.found[0].opens;
+            r.leap(opens);
+        });
+        settle(&mut rt);
+        let top = top(&rt, "text-b1-0").unwrap();
+        assert!((BAR_HEIGHT..450.0).contains(&top), "{top}");
+        let _ = std::fs::remove_dir_all(&rt.state.home);
     }
 
     #[test]

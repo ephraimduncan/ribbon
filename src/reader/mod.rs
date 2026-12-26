@@ -869,8 +869,9 @@ impl Reader {
     /// the line goes near the top. `self.place` must be the place, because only its row has the mark `here`.
     pub fn scroll_to(&mut self, place: Place, depth: f32, tx: &mut Tx) {
         let line = self.look.line();
-        let under = self.lead(place.chapter, place.block) + self.column(place.chapter).blocks.get(place.block).map_or(0.0, |laid| laid.line_top(place.offset, line));
-        let row = view::block_key("", place.chapter, place.block);
+        let block = self.shown_in(place);
+        let under = self.lead(place.chapter, block) + self.column(place.chapter).blocks.get(block).map_or(0.0, |laid| laid.line_top(place.offset, line));
+        let row = view::block_key("", place.chapter, block);
         if depth + under + line > self.window.get().1 - BAR_HEIGHT {
             tx.scroll_key_to(format!("{row}/here"), SCROLL_TOP);
         } else {
@@ -878,6 +879,13 @@ impl Reader {
         }
         // `scroll` is not new yet, so the auto-scroll waits.
         self.last_end = f32::NAN;
+    }
+
+    /// The block that shows a place. A title is in the block of the label above it, and its own block is an empty one below.
+    fn shown_in(&self, place: Place) -> usize {
+        let column = self.column(place.chapter);
+        let titled = matches!(column.blocks.as_slice(), [opening, title, ..] if matches!(opening.shape, flow::Shape::Opening { .. }) && title.shape == flow::Shape::Gap);
+        if titled && place.block == 1 { 0 } else { place.block }
     }
 
     /// The space above the first block of a chapter in the scroll layout.
