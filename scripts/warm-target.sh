@@ -15,6 +15,7 @@ git worktree list --porcelain | sed -n 's/^worktree //p' | while read -r other; 
   [ -d target ] || continue
   # Cargo gives Ribbon the same artifact names in each worktree and compares only file times.
   # Without these artifacts, cargo always compiles the code of this worktree.
-  rm -rf target/*/incremental target/*/.fingerprint/ribbon-* target/*/deps/Ribbon-* target/*/Ribbon target/*/Ribbon.d
+  # `find` divides the files between commands, because `deps` can hold too many for one `rm`.
+  find target -mindepth 2 -maxdepth 3 \( -name incremental -o -name 'ribbon-*' -o -name 'Ribbon*' \) -prune -exec rm -rf {} +
   break
 done
