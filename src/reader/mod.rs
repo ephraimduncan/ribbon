@@ -139,6 +139,8 @@ pub struct NoteDraft {
 
 pub struct Found {
     pub place: Place,
+    /// Where a press goes: to `place`, or to the quotation that stands before it.
+    pub opens: Place,
     /// The found words in the block.
     pub words: Vec<Range<usize>>,
     pub label: String,
@@ -210,7 +212,10 @@ impl Reach {
         self.marks.clear();
         if let Some(page) = self.copied() {
             let texts = selection.texts().iter().filter(|text| on(text, page));
-            self.marks.extend(texts.map(|text| TextMark::new(text.path().replace(&format!("/lines/{page}"), "/copy/copy-"), text.range(), text.mark().text())));
+            self.marks.extend(texts.filter_map(|text| {
+                let (leaf, inside) = text.path().split_once("/lines/")?;
+                Some(TextMark::new(format!("{leaf}/copy/{}", inside.replace(page, "copy-")), text.range(), text.mark().text()))
+            }));
         }
         *self != before
     }
@@ -573,6 +578,16 @@ impl Reader {
             self.jump = Some(self.place);
         }
         self.retype();
+    }
+
+    /// Sets the width after a drag of `dx` points from the width `from`, which can be wider than the window has room for.
+    /// Only a width that shows is kept.
+    pub fn drag_bible(&mut self, from: f32, dx: f32) {
+        self.bible.width = from;
+        let start = self.bible_width();
+        self.bible.width = start - dx;
+        let width = self.bible_width();
+        self.bible.width = if width == start { from } else { width };
     }
 
     fn margin_in(&self, room: f32) -> f32 {
@@ -968,7 +983,7 @@ impl Reader {
     }
 
     pub fn text_between(&self, start: Place, end: Place) -> String {
-        slices_between(&self.book, start, end).map(|(b, range)| b.text[range].replace('\n', " ")).collect::<Vec<_>>().join("\n")
+        slices_between(&self.book, start, end).map(|(b, range)| b.text[range].replace(['\n', '\u{a0}'], " ")).collect::<Vec<_>>().join("\n")
     }
 
     /// Marks the selected words, and gives the last mark. A mark is in one chapter, so words of two chapters get two.
@@ -1099,7 +1114,7 @@ impl Reader {
                     let place = Place { chapter, block, offset: words.start };
                     let words = vec![words];
                     let (snippet, marks) = clip_to(&b.text, &words, 40, 110);
-                    found.push(Found { place, words, label: self.label_at(place), snippet, marks });
+                    found.push(Found { place, opens: place, words, label: self.label_at(place), snippet, marks });
                 }
             }
         }
@@ -1220,13 +1235,14 @@ pub fn slices_between(book: &Book, start: Place, end: Place) -> impl Iterator<It
 pub fn html_between(book: &Book, start: Place, end: Place) -> String {
     let mut out = String::new();
     for (block, range) in slices_between(book, start, end) {
-        out.push_str("<p>");
+        // Without this style, HTML drops the indents of preformatted text.
+        out.push_str(if block.text.contains('\u{a0}') { "<p style=\"white-space: pre-wrap\">" } else { "<p>" });
         for (part, face) in faces(&block.text, &block.marks, 0) {
             let part = part.start.max(range.start)..part.end.min(range.end);
             if part.is_empty() {
                 continue;
             }
-            let words = block.text[part].replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>");
+            let words = block.text[part].replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', " ").replace('\n', "<br>");
             out.push_str(&match face {
                 Face::Italic => format!("<em>{words}</em>"),
                 Face::Bold => format!("<strong>{words}</strong>"),
@@ -1513,6 +1529,16 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_of_preformatted_text_has_normal_spaces_and_its_indents() {
+        let book = prose(&[&["if a:\n\u{a0}\u{a0}b"]]);
+        let (start, end) = (Place::default(), Place { offset: usize::MAX, ..Place::default() });
+        assert_eq!(html_between(&book, start, end), "<p style=\"white-space: pre-wrap\">if a:<br>  b</p>");
+        let (dir, _, r) = open("copy", book, None);
+        assert_eq!(r.text_between(start, end), "if a:   b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_search_finds_what_the_page_shows() {
         let long = format!("{}he had little or no money\u{a0}in his purse{}", "Some years ago\u{a0}".repeat(12), " and nothing to do on shore".repeat(12));
         let mut book = prose(&[&["Don’t, said Brontë.", "one line\ntwo lines", "I am 7 years old", "Map of the whale grounds", &long, "İstanbul, İzmir, köy, iki"]]);
@@ -1699,5 +1725,49 @@ mod tests {
         assert_eq!(publisher_family(&[other.clone(), italic, regular]), Some("Inter"));
         assert_eq!(publisher_family(&[b"no font".to_vec(), other]), Some("Newsreader"));
         assert!(!is_regular(b"\0\x01\0\0\xff\xff"));
+    }
+
+    #[test]
+    fn a_full_last_page_is_the_end_of_the_book() {
+        let dir = std::env::temp_dir().join(format!("ribbon-reader-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.db.set_setting("look", &serde_json::to_string(&Look { layout: Layout::Pages, ..Look::default() }).unwrap()).unwrap();
+        lib.db.add_book("full.epub", "epub", &crate::book::Meta::default(), (10, 0), None, 1000).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        for (width, pages) in [(700.0, 1), (1440.0, 2)] {
+            let mut r = Reader::new(&lib, row.clone(), Book::default(), Place::default(), None);
+            r.window.set((width, 700.0));
+            let spread = r.spread();
+            assert_eq!(spread.pages, pages);
+            let rows = (spread.height / r.look.line()) as usize * pages * 2;
+            let blocks = vec![
+                crate::book::html::Block { text: vec!["whale"; rows].join("\n"), paragraph: true, ..Default::default() },
+                crate::book::html::Block { kind: Kind::Break, ..Default::default() },
+            ];
+            r = Reader::new(&lib, row.clone(), Book { chapters: vec![crate::book::Chapter { title: String::new(), blocks }], ..Book::default() }, Place::default(), None);
+            r.window.set((width, 700.0));
+            r.retype();
+            assert!(r.reading().0 < 1.0);
+            r.turn(true);
+            assert_eq!(r.local_page(r.place), pages);
+            assert_eq!(r.reading().0, 1.0);
+            assert_eq!(r.page_counts(0).1, pages * 2);
+            r.go(Place { chapter: 0, block: 1, offset: 0 });
+            assert_eq!(r.local_page(r.place), pages);
+
+            let rows = (spread.height / (r.look.line() * 0.8).round()) as usize * pages;
+            for (rows, turns) in [(rows, 0), (rows + 1, 1)] {
+                let blocks = vec![crate::book::html::Block { text: vec!["whale"; rows].join("\n"), small: true, ..Default::default() }];
+                r = Reader::new(&lib, row.clone(), Book { chapters: vec![crate::book::Chapter { title: String::new(), blocks }], ..Book::default() }, Place::default(), None);
+                r.window.set((width, 700.0));
+                r.retype();
+                assert_eq!(r.reading().0 < 1.0, turns > 0);
+                r.turn(true);
+                assert_eq!(r.local_page(r.place), turns * pages);
+                assert_eq!(r.reading().0, 1.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

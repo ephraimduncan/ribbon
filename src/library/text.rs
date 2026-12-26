@@ -1,32 +1,33 @@
 use super::db::{BookId, Place};
-use super::par_map;
+use super::{par_map, search};
 use crate::bible::books::Passage;
 use crate::bible::reference;
 use crate::book::{self, Block, Book, Kind};
-use crate::hash::FastMap;
+use crate::hash::{FastMap, FastSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 
 /// Raise this when the index keeps other text or other tokens. Each library then builds its index again.
-const VERSION: i64 = 1;
+const VERSION: i64 = 3;
 
 /// The rowid of a block holds the id of its book in the high bits, so that the blocks of one book are one range of rowids.
 const BOOK_BITS: u32 = 24;
 
+/// A citation has a row in `verses` for each unbroken run of its verses. `quote` is the block with its quotation, when that is not its own block.
 const SCHEMA: &str = "
 CREATE TABLE books (id INTEGER PRIMARY KEY, size INTEGER NOT NULL);
 CREATE TABLE heads (book INTEGER NOT NULL, chapter INTEGER NOT NULL, block INTEGER NOT NULL, title TEXT NOT NULL);
 CREATE INDEX heads_at ON heads(book, chapter, block);
 CREATE VIRTUAL TABLE blocks USING fts5(text, chapter UNINDEXED, block UNINDEXED, through UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2');
-CREATE TABLE verses (row INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, bible INTEGER NOT NULL, chapter INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL);
+CREATE TABLE verses (row INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, quote INTEGER, bible INTEGER NOT NULL, chapter INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL);
 CREATE INDEX verses_of ON verses(bible, chapter);
 CREATE INDEX verses_row ON verses(row);
 ";
 
 /// A quotation of more verses than this counts for its first verses only, so that "Psalm 119:1-176" does not fill the list.
-const MOST_VERSES: u16 = 40;
+const MOST_VERSES: usize = 40;
 
 /// Books parsed at the same time while the index is built.
 const AT_ONCE: usize = 4;
@@ -38,10 +39,20 @@ pub struct Listed {
     pub size: u64,
 }
 
+impl Listed {
+    fn file(&self, root: &Path) -> PathBuf {
+        self.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Progress {
     pub done: usize,
     pub total: usize,
+    /// Books that the last run could not put in the index.
+    pub failed: usize,
+    /// The runs that came to an end, so that a short run is news too.
+    pub runs: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +65,8 @@ pub struct Hit {
     pub marks: Vec<Range<usize>>,
     /// The found words as bytes of the whole block, where `marks` are bytes of `text`.
     pub found: Vec<Range<usize>>,
+    /// Where the book opens: at `place`, or at the quotation that stands before it.
+    pub opens: Place,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -99,11 +112,12 @@ impl TextIndex {
         let tx = self.conn.unchecked_transaction()?;
         self.forget(listed.id)?;
         let mut put = self.conn.prepare_cached("INSERT INTO blocks (rowid, text, chapter, block, through) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-        let mut cite = self.conn.prepare_cached("INSERT INTO verses (row, start, end, bible, chapter, first, last) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+        let mut cite = self.conn.prepare_cached("INSERT INTO verses (row, start, end, quote, bible, chapter, first, last) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
         let total = book.words().max(1);
         let mut words = 0;
         let mut row = listed.id << BOOK_BITS;
         for (chapter, c) in book.chapters.iter().enumerate() {
+            let mut above = None;
             for (block, b) in c.blocks.iter().enumerate() {
                 let through = words * 1000 / total;
                 words += b.words();
@@ -111,10 +125,21 @@ impl TextIndex {
                     continue;
                 }
                 put.execute(params![row, b.text, chapter as i64, block as i64, through as i64])?;
-                for (at, passage) in reference::all(&b.text).filter(|(at, passage)| cites_verses(&b.text[at.start..], passage)) {
-                    let (first, last) = (passage.verses.iter().min(), passage.verses.iter().max());
-                    cite.execute(params![row, at.start as i64, at.end as i64, passage.book as i64, passage.chapter, first, last])?;
+                let heading = matches!(b.kind, Kind::Heading(_));
+                let mut quotation = !heading;
+                let cited: Vec<_> = reference::all(&b.text).filter(|(at, passage)| cites_verses(&b.text[at.start..], passage)).collect();
+                // The passages of one reference start at the same byte, and the last one ends where the reference ends.
+                for passages in cited.chunk_by(|a, b| a.0.start == b.0.start) {
+                    let alone = passages.last().is_some_and(|(at, _)| quotes_alone(&b.text, at.clone()));
+                    quotation &= !alone;
+                    let quote = above.filter(|_| !heading && alone);
+                    for (at, passage) in passages {
+                        for (first, last) in passage.runs() {
+                            cite.execute(params![row, at.start as i64, at.end as i64, quote, passage.book as i64, passage.chapter, first, last])?;
+                        }
+                    }
                 }
+                above = quotation.then_some(row);
                 row += 1;
             }
         }
@@ -138,6 +163,8 @@ impl TextIndex {
     /// The books that answer the words, with the most answers first, and the best `per_book` answers in each.
     pub fn search(&self, words: &str, per_book: usize) -> rusqlite::Result<Vec<BookHits>> {
         let Some(asked) = expression(words) else { return Ok(Vec::new()) };
+        // The indexer can remove a book between two reads, so all of them read one state of the index.
+        let _read = self.conn.unchecked_transaction()?;
         let mut best = self.conn.prepare_cached(&format!(
             "SELECT id, count FROM (
                 SELECT id, row_number() OVER books AS n, count(*) OVER books AS count, min(score) OVER books AS top FROM (
@@ -168,40 +195,47 @@ impl TextIndex {
 
     /// The places in the books that cite the passage, or any verse of its chapter when the passage has no verse.
     pub fn citing(&self, passage: &Passage) -> rusqlite::Result<Vec<Cite>> {
-        let low = passage.verses.iter().min().copied().unwrap_or(0);
-        let high = passage.verses.iter().max().copied().unwrap_or(u16::MAX);
+        let _read = self.conn.unchecked_transaction()?;
         let mut find = self.conn.prepare_cached(
-            "SELECT v.row, v.start, v.end, v.first, v.last, b.chapter, b.block, b.through, b.text FROM verses v JOIN blocks b ON b.rowid = v.row
-             WHERE v.bible = ?1 AND v.chapter = ?2 AND v.last >= ?3 AND v.first <= ?4 ORDER BY v.row, v.start",
+            "SELECT v.row, v.start, v.end, v.quote, v.first, v.last, b.chapter, b.block, b.through, b.text FROM verses v JOIN blocks b ON b.rowid = v.row
+             WHERE v.bible = ?1 AND v.chapter = ?2 ORDER BY v.row, v.start, v.rowid",
         )?;
-        type Row = (i64, usize, usize, u16, u16, i64, i64, i64, String);
+        type Row = (i64, usize, usize, Option<i64>, u16, u16, i64, i64, i64, String);
         let rows: Vec<Row> = find
-            .query_map(params![passage.book as i64, passage.chapter, low, high], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
+            .query_map(params![passage.book as i64, passage.chapter], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut cites = Vec::with_capacity(rows.len());
-        for (row, start, end, first, last, chapter, block, through, text) in rows {
+        let mut cites = Vec::new();
+        for runs in rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let verses: Vec<u16> = runs.iter().flat_map(|run| run.4..=run.5).collect();
+            if !passage.verses.is_empty() && !passage.verses.iter().any(|verse| verses.contains(verse)) {
+                continue;
+            }
+            let &(row, start, _, quote, _, _, chapter, block, through, ref text) = &runs[0];
+            let end = runs[runs.len() - 1].2;
             let book = row >> BOOK_BITS;
             let place = Place { chapter: chapter as usize, block: block as usize, offset: start };
-            let quote = if quotes_alone(&text, start..end) { self.before(row)? } else { None };
             let found: Vec<Range<usize>> = std::iter::once(start..end).collect();
-            let (text, marks) = match quote {
-                Some(quote) => clip(&quote, &[]),
-                None => clip(&text, &found),
+            let (opens, (text, marks)) = match quote {
+                Some(quote) => {
+                    let (block, text) = self.quotation(quote)?;
+                    (Place { block, offset: 0, ..place }, clip(&text, &[]))
+                }
+                None => (place, clip(text, &found)),
             };
-            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found };
-            cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses: (first..=last).collect() }, hit });
+            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found, opens };
+            cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses }, hit });
         }
         Ok(cites)
     }
 
     /// Each verse of a chapter that the books quote, with the number of books that quote it.
     pub fn quoted(&self, bible: usize, chapter: u16) -> rusqlite::Result<Vec<(u16, usize)>> {
-        let mut books: std::collections::BTreeMap<u16, crate::hash::FastSet<BookId>> = std::collections::BTreeMap::new();
-        let mut find = self.conn.prepare_cached(&format!("SELECT DISTINCT row >> {BOOK_BITS}, first, last FROM verses WHERE bible = ?1 AND chapter = ?2"))?;
-        for row in find.query_map(params![bible as i64, chapter], |r| Ok((r.get::<_, BookId>(0)?, r.get::<_, u16>(1)?, r.get::<_, u16>(2)?)))? {
-            let (book, first, last) = row?;
-            for verse in first..=last.min(first.saturating_add(MOST_VERSES)) {
-                books.entry(verse).or_default().insert(book);
+        let mut books: std::collections::BTreeMap<u16, FastSet<BookId>> = std::collections::BTreeMap::new();
+        let mut find = self.conn.prepare_cached("SELECT row, start, first, last FROM verses WHERE bible = ?1 AND chapter = ?2 ORDER BY row, start, rowid")?;
+        let rows: Vec<(i64, i64, u16, u16)> = find.query_map(params![bible as i64, chapter], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        for runs in rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            for verse in runs.iter().flat_map(|run| run.2..=run.3).take(MOST_VERSES) {
+                books.entry(verse).or_default().insert(runs[0].0 >> BOOK_BITS);
             }
         }
         Ok(books.into_iter().map(|(verse, books)| (verse, books.len())).collect())
@@ -224,7 +258,7 @@ impl TextIndex {
         let book = row >> BOOK_BITS;
         let place = Place { chapter: chapter as usize, block: block as usize, offset: found.first().map_or(0, |m| m.start) };
         let (text, marks) = clip(&whole, &found);
-        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found })
+        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found, opens: place })
     }
 
     fn head(&self, book: BookId, place: Place) -> rusqlite::Result<String> {
@@ -236,19 +270,23 @@ impl TextIndex {
         Ok(title.unwrap_or_default())
     }
 
-    fn before(&self, row: i64) -> rusqlite::Result<Option<String>> {
-        if row & ((1 << BOOK_BITS) - 1) == 0 {
-            return Ok(None);
-        }
-        self.conn.prepare_cached("SELECT text FROM blocks WHERE rowid = ?1")?.query_row([row - 1], |r| r.get(0)).optional()
+    /// The block and the text of a quotation, which is in the chapter of its reference.
+    fn quotation(&self, row: i64) -> rusqlite::Result<(usize, String)> {
+        self.conn.prepare_cached("SELECT block, text FROM blocks WHERE rowid = ?1")?.query_row([row], |r| Ok((r.get::<_, i64>(0)? as usize, r.get(1)?)))
+    }
+
+    /// The books that the index does not have in their present size.
+    fn missing<'a>(&self, books: &'a [Listed]) -> rusqlite::Result<Vec<&'a Listed>> {
+        let known = self.sizes()?;
+        Ok(books.iter().filter(|b| known.get(&b.id) != Some(&b.size)).collect())
     }
 }
 
 /// Brings the index level with the books of the library: it reads the new and changed books, and forgets the books that went.
+/// A book that it cannot read, or that has no file, stays missing, so that the next update tries it again.
 pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Progress)) -> rusqlite::Result<()> {
-    let known = index.sizes()?;
-    let listed: FastMap<BookId, u64> = books.iter().map(|b| (b.id, b.size)).collect();
-    let gone: Vec<BookId> = known.keys().filter(|id| !listed.contains_key(id)).copied().collect();
+    let listed: FastSet<BookId> = books.iter().map(|b| b.id).collect();
+    let gone: Vec<BookId> = index.sizes()?.into_keys().filter(|id| !listed.contains(id)).collect();
     if !gone.is_empty() {
         let tx = index.conn.unchecked_transaction()?;
         for id in gone {
@@ -256,17 +294,14 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
         }
         tx.commit()?;
     }
-    let todo: Vec<&Listed> = books.iter().filter(|b| known.get(&b.id) != Some(&b.size)).collect();
+    let todo: Vec<&Listed> = index.missing(books)?.into_iter().filter(|listed| listed.file(root).exists()).collect();
     if todo.is_empty() {
         return Ok(());
     }
-    let mut progress = Progress { done: 0, total: todo.len() };
+    let mut progress = Progress { total: todo.len(), ..Progress::default() };
     tell(progress);
     for some in todo.chunks(AT_ONCE) {
-        let parsed = par_map(some, |listed| {
-            let file = listed.path.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
-            Some((*listed, book::open(&file).unwrap_or_default()))
-        });
+        let parsed = par_map(some, |listed| Some((*listed, book::open(&listed.file(root)).ok()?)));
         for (listed, book) in &parsed {
             index.add(listed, book)?;
         }
@@ -282,29 +317,38 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
 /// Keeps the index of one library level with it on a thread of its own.
 pub struct Indexer {
     ask: Sender<Vec<Listed>>,
-    sent: Vec<Listed>,
 }
 
 impl Indexer {
     pub fn start(file: PathBuf, root: PathBuf, tell: impl Fn(Progress) + Send + 'static) -> Indexer {
         let (ask, asked) = channel::<Vec<Listed>>();
         std::thread::spawn(move || {
-            let Ok(index) = TextIndex::open(&file) else { return };
+            let mut index = None;
+            let mut level = None;
+            let mut away: Vec<PathBuf> = Vec::new();
+            let mut runs = 0;
             while let Ok(mut books) = asked.recv() {
                 while let Ok(newer) = asked.try_recv() {
                     books = newer;
                 }
-                let _ = update(&index, &root, &books, &tell);
+                if level.as_ref() == Some(&books) && !away.iter().any(|file| file.exists()) {
+                    continue;
+                }
+                index = index.or_else(|| TextIndex::open(&file).ok());
+                let done = index.as_ref().is_some_and(|index| update(index, &root, &books, &tell).is_ok());
+                let missing = index.as_ref().and_then(|index| index.missing(&books).ok()).unwrap_or_else(|| books.iter().collect());
+                away = missing.iter().map(|listed| listed.file(&root)).filter(|file| !file.exists()).collect();
+                runs += 1;
+                tell(Progress { failed: missing.len(), runs, ..Progress::default() });
+                level = done.then_some(books);
             }
         });
-        Indexer { ask, sent: Vec::new() }
+        Indexer { ask }
     }
 
-    pub fn keep(&mut self, books: Vec<Listed>) {
-        if books != self.sent {
-            let _ = self.ask.send(books.clone());
-            self.sent = books;
-        }
+    /// Asks for an index of these books. The same list runs again after a run that failed, or when the file of a book is back.
+    pub fn keep(&self, books: Vec<Listed>) {
+        let _ = self.ask.send(books);
     }
 }
 
@@ -343,7 +387,7 @@ fn quotes_alone(text: &str, reference: Range<usize>) -> bool {
 /// a word with `-` before it must not be there, `OR` gives a second choice, and `pray*` is a word that starts with "pray".
 fn expression(words: &str) -> Option<String> {
     let mut groups: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
-    for word in split(words) {
+    for word in search::words(words) {
         if word == "OR" {
             groups.push((Vec::new(), Vec::new()));
             continue;
@@ -369,24 +413,6 @@ fn phrase(word: &str) -> Option<String> {
     let prefix = word.ends_with('*');
     let inner = word.trim_end_matches('*').trim_matches('"');
     inner.chars().any(char::is_alphanumeric).then(|| format!("\"{}\"{}", inner.replace('"', "\"\""), if prefix { "*" } else { "" }))
-}
-
-fn split(words: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut quoted = false;
-    for c in words.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                word.push(c);
-            }
-            c if c.is_whitespace() && !quoted => out.extend((!word.is_empty()).then(|| std::mem::take(&mut word))),
-            c => word.push(c),
-        }
-    }
-    out.extend((!word.is_empty()).then_some(word));
-    out
 }
 
 fn unmark(marked: &str) -> (String, Vec<Range<usize>>) {
@@ -442,16 +468,12 @@ fn floor(text: &str, mut at: usize) -> usize {
 mod tests {
     use super::*;
     use crate::book::{Block, Chapter, TocEntry};
+    use crate::library::tests::{Scratch, scratch};
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ribbon-text-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn index(name: &str) -> TextIndex {
-        TextIndex::open(&scratch(name).join("search.db")).unwrap()
+    fn index(name: &str) -> (Scratch, TextIndex) {
+        let dir = scratch(name);
+        let index = TextIndex::open(&dir.join("search.db")).unwrap();
+        (dir, index)
     }
 
     fn book(chapters: &[(&str, &[&str])]) -> Book {
@@ -473,7 +495,7 @@ mod tests {
 
     #[test]
     fn a_word_finds_its_other_forms_and_the_place_they_are_at() {
-        let index = index("forms");
+        let (_dir, index) = index("forms");
         let text = "A man who prays will see answers. Praying men are rare.";
         index.add(&listed(1), &book(&[("Chapter 1: The Call", &["Nothing here."]), ("Chapter 2: Prayer", &["Still nothing.", text])])).unwrap();
         let found = index.search("pray", 3).unwrap();
@@ -489,12 +511,14 @@ mod tests {
 
     #[test]
     fn phrases_exclusions_and_second_choices() {
-        let index = index("phrases");
+        let (_dir, index) = index("phrases");
         let blocks = ["Enter by the narrow gate.", "The gate is wide and the way is narrow.", "Love is patient.", "Mercy triumphs over judgment."];
         index.add(&listed(1), &book(&[("One", &blocks)])).unwrap();
         let blocks_of = |words: &str| -> Vec<usize> { index.hits_in(1, words).unwrap().iter().map(|hit| hit.place.block).collect() };
         assert_eq!(blocks_of("narrow gate"), [0, 1]);
         assert_eq!(blocks_of("\"narrow gate\""), [0]);
+        assert_eq!(blocks_of("“narrow gate”"), [0]);
+        assert_eq!(blocks_of("gate -“is wide”"), [0]);
         assert_eq!(blocks_of("gate -wide"), [0]);
         assert_eq!(blocks_of("love OR mercy"), [2, 3]);
         assert_eq!(blocks_of("pati*"), [2]);
@@ -503,7 +527,7 @@ mod tests {
 
     #[test]
     fn odd_words_never_break_the_query() {
-        let index = index("odd");
+        let (_dir, index) = index("odd");
         index.add(&listed(1), &book(&[("One", &["Don't fear: \"only believe\" (Mark 5:36)."])])).unwrap();
         for words in ["", "\"", "*", "-", "OR", "OR OR", "-fear", "a\"b", "NEAR(fear", "fear AND", "(believe", "don't", "\"only believe", "- -"] {
             assert!(index.search(words, 3).is_ok(), "{words:?}");
@@ -515,7 +539,7 @@ mod tests {
 
     #[test]
     fn books_with_more_answers_come_first_with_their_best_answers() {
-        let index = index("rank");
+        let (_dir, index) = index("rank");
         index.add(&listed(1), &book(&[("One", &["Faith comes by hearing.", "Nothing."])])).unwrap();
         index.add(&listed(2), &book(&[("One", &["Faith.", "Faith and works.", "Faith, faith, faith.", "Works."])])).unwrap();
         let found = index.search("faith", 2).unwrap();
@@ -526,7 +550,7 @@ mod tests {
     #[test]
     fn the_contents_page_is_not_an_answer_but_a_heading_is() {
         use crate::book::html::Link;
-        let index = index("contents");
+        let (_dir, index) = index("contents");
         let mut book = book(&[("Contents", &["Chapter 2: Seeing Visions"]), ("Chapter 2: Seeing Visions", &["Chapter 2: Seeing Visions", "Visions come at night."])]);
         let link = |text: &str, to| vec![Link { range: 0..text.len(), href: "#".into(), to: Some(to) }];
         book.chapters[0].blocks[0].links = link("Chapter 2: Seeing Visions", (1, 0));
@@ -537,7 +561,7 @@ mod tests {
 
     #[test]
     fn a_heading_belongs_to_the_part_it_opens() {
-        let index = index("heads");
+        let (_dir, index) = index("heads");
         let mut book = book(&[("Chapter 8: Christ", &["Loyal to the end."]), ("Chapter 9: The Father", &["Chapter 9", "The Father", "A loyal father."])]);
         book.chapters[1].blocks[0].kind = Kind::Heading(2);
         book.chapters[1].blocks[1].kind = Kind::Heading(3);
@@ -549,7 +573,7 @@ mod tests {
 
     #[test]
     fn a_long_block_is_cut_around_its_first_answer() {
-        let index = index("clip");
+        let (_dir, index) = index("clip");
         let text = format!("{} The anointing makes the difference. {}", "word ".repeat(60), "after ".repeat(60));
         index.add(&listed(1), &book(&[("One", &[&text])])).unwrap();
         let hit = &index.search("anointing", 1).unwrap()[0].hits[0];
@@ -557,6 +581,13 @@ mod tests {
         assert!(hit.text.len() < 300);
         assert_eq!(marked(hit), ["anointing"]);
         assert_eq!(&text[hit.place.offset..hit.place.offset + 9], "anointing");
+
+        let phrase = "whenever hypos ".repeat(20);
+        let text = format!("{}{phrase}then to sea.", "word ".repeat(60));
+        index.add(&listed(1), &book(&[("One", &[&text])])).unwrap();
+        let hit = &index.search(&format!("\"{phrase}\""), 1).unwrap()[0].hits[0];
+        let shown = marked(hit)[0];
+        assert!(hit.text == format!("…{}{shown}…", "word ".repeat(15)) && (shown.ends_with("hypos") || shown.ends_with("whenever")), "{}", hit.text);
     }
 
     #[test]
@@ -570,8 +601,12 @@ mod tests {
         };
         let (a, b) = (write("a.fb2", "The shepherd leads."), write("bb.fb2", "The shepherd feeds."));
         let mut told = std::cell::RefCell::new(Vec::new());
+        std::fs::rename(root.join("bb.fb2"), root.join("away")).unwrap();
+        update(&index, &root, std::slice::from_ref(&b), &|_| {}).unwrap();
+        assert!(index.sizes().unwrap().is_empty(), "a book with no file waits for it");
+        std::fs::rename(root.join("away"), root.join("bb.fb2")).unwrap();
         update(&index, &root, &[a.clone(), b.clone()], &|p| told.borrow_mut().push(p)).unwrap();
-        assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2 }));
+        assert_eq!(told.get_mut().last(), Some(&Progress { done: 2, total: 2, ..Progress::default() }));
         assert_eq!(index.search("shepherd", 1).unwrap().len(), 2);
 
         let a = write("a.fb2", "The sheep follow the voice they know.");
@@ -588,8 +623,106 @@ mod tests {
     }
 
     #[test]
+    fn a_book_or_an_index_that_cannot_be_read_is_told_and_tried_again() {
+        const FB2: &str = "<FictionBook><body><section><p>The shepherd leads.</p></section></body></FictionBook>";
+        let root = scratch("tried");
+        let file = root.join("search.db");
+        let (told, tells) = channel();
+        let indexer = Indexer::start(file.clone(), root.to_path_buf(), move |progress| told.send(progress).unwrap());
+        let end_of_run = || loop {
+            let progress: Progress = tells.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            if progress.total == 0 {
+                return (progress.runs, progress.failed);
+            }
+        };
+        let mut book = Listed { id: 1, path: "old/a.fb2".into(), size: FB2.len() as u64 };
+
+        std::fs::create_dir(&file).unwrap();
+        indexer.keep(vec![book.clone()]);
+        assert_eq!(end_of_run(), (1, 1));
+        std::fs::remove_dir(&file).unwrap();
+        indexer.keep(vec![book.clone()]);
+        assert_eq!(end_of_run(), (2, 1));
+        assert!(TextIndex::open(&file).unwrap().sizes().unwrap().is_empty());
+
+        std::fs::write(root.join("a.fb2"), FB2).unwrap();
+        book.path = "a.fb2".into();
+        indexer.keep(vec![book.clone()]);
+        assert_eq!(end_of_run(), (3, 0));
+        assert_eq!(TextIndex::open(&file).unwrap().search("shepherd", 1).unwrap().len(), 1);
+
+        let books = vec![book, Listed { id: 2, path: "b.fb2".into(), size: FB2.len() as u64 }];
+        indexer.keep(books.clone());
+        assert_eq!(end_of_run(), (4, 1));
+        std::fs::write(root.join("b.fb2"), FB2).unwrap();
+        indexer.keep(books);
+        assert_eq!(end_of_run(), (5, 0), "the file of a book is back");
+    }
+
+    #[test]
+    fn a_search_answers_while_books_go() {
+        let dir = scratch("race");
+        let file = dir.join("search.db");
+        let index = TextIndex::open(&file).unwrap();
+        let blocks: Vec<String> = (0..60).map(|i| format!("Faith number {i}.")).collect();
+        let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        for id in 1..40 {
+            index.add(&listed(id), &book(&[("One", &blocks)])).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let going = scope.spawn(|| {
+                let index = TextIndex::open(&file).unwrap();
+                (1..40).for_each(|id| index.forget(id).unwrap());
+            });
+            while !going.is_finished() {
+                index.search("faith", 3).unwrap();
+            }
+        });
+        assert!(index.search("faith", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_list_of_verses_keeps_its_gaps() {
+        let (_dir, index) = index("gaps");
+        index.add(&listed(1), &book(&[("One", &["Read 1 Kings 1:5, 7 again, and then John 3:20 in the evening."])])).unwrap();
+        let labels = |words: &str| -> Vec<String> { index.citing(&reference::whole(words).unwrap()).unwrap().iter().map(|c| c.passage.label()).collect() };
+        for words in ["1 Kings 1", "1 Kings 1:5", "1 Kings 1:7", "1 Kings 1:6-9", "John 3:20"] {
+            assert_eq!(labels(words).len(), 1, "{words}");
+        }
+        assert_eq!(labels("1 Kings 1:7"), ["1 Kings 1:5, 7"]);
+        assert!(labels("1 Kings 1:6").is_empty() && labels("John 3:16, 36").is_empty());
+        assert_eq!(index.quoted(reference::find("1 Kings 1").unwrap().book, 1).unwrap(), [(5, 1), (7, 1)]);
+    }
+
+    #[test]
+    fn a_reference_to_many_chapters_is_one_citation_in_each() {
+        let (_dir, index) = index("chapters");
+        let quotation = "For all have sinned, and come short of the glory of God.";
+        let list = "Rom. 3:23; 6:23; 3:25; 8:1; 10:9; 12:1";
+        index.add(&listed(1), &book(&[("One", &[quotation, list, "Read Rom. 5:8; 5:10; 6:4 before you go on with the rest of this page."])])).unwrap();
+        let cites = |words: &str| -> Vec<(String, String, Vec<String>)> {
+            let cites = index.citing(&reference::whole(words).unwrap()).unwrap();
+            cites.iter().map(|c| (c.passage.label(), c.hit.text.clone(), marked(&c.hit).iter().map(|m| m.to_string()).collect())).collect()
+        };
+        assert_eq!(cites("Romans 3:25"), [("Romans 3:23, 25".to_string(), quotation.to_string(), vec![])]);
+        assert_eq!(cites("Romans 12:1"), [("Romans 12:1".to_string(), quotation.to_string(), vec![])]);
+        let read = cites("Romans 5:10");
+        assert_eq!((read.len(), read[0].0.as_str(), &read[0].2[..]), (1, "Romans 5:8, 10", &["Rom. 5:8; 5:10".to_string()][..]));
+    }
+
+    #[test]
+    fn a_heading_has_no_quotation_and_is_none() {
+        let (_dir, index) = index("headings");
+        let mut book = book(&[("One", &["He went home."]), ("Two", &["John 3:16", "John 3:17", "For God sent not his Son to condemn.", "John 3:18", "John 3:19"])]);
+        book.chapters[1].blocks[0].kind = Kind::Heading(2);
+        index.add(&listed(1), &book).unwrap();
+        let cites = index.citing(&reference::find("John 3").unwrap()).unwrap();
+        assert_eq!(cites.iter().map(|c| (c.hit.text.as_str(), c.hit.marks.len())).collect::<Vec<_>>(), [("John 3:16", 1), ("John 3:17", 1), ("For God sent not his Son to condemn.", 0), ("John 3:19", 1)]);
+    }
+
+    #[test]
     fn a_verse_is_cited_with_the_quotation_before_it() {
-        let index = index("verses");
+        let (_dir, index) = index("verses");
         let quotation = "Verily, verily, I say unto you, He that believeth on me, the works that I do shall he do also.";
         let blocks = [quotation, "John 14:12", "As Jesus said in John 14:13, ask in my name.", "acts 2:4 is not a citation, nor is Acts 2 alone."];
         index.add(&listed(7), &book(&[("Chapter 3: Greater Works", &blocks)])).unwrap();
@@ -601,9 +734,26 @@ mod tests {
         ]);
         assert_eq!(marked(&cites[1].hit), ["John 14:13"]);
         assert_eq!(cites[0].hit.head, "Chapter 3, Greater Works");
+        assert_eq!(cites.iter().map(|c| c.hit.opens.block).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(index.citing(&reference::find("John 14:13").unwrap()).unwrap().len(), 1);
         assert!(index.citing(&reference::find("Acts 2").unwrap()).unwrap().is_empty());
         index.add(&listed(8), &book(&[("One", &["See John 14:12-14."])])).unwrap();
         assert_eq!(index.quoted(john.book, 14).unwrap(), [(12, 2), (13, 2), (14, 1)]);
+
+        let mut apart = book(&[("One", &["He went home."]), ("Two", &["John 14:12", quotation, "", "John 14:12"])]);
+        apart.chapters[1].blocks[2].kind = Kind::Break;
+        index.add(&listed(7), &apart).unwrap();
+        let opens: Vec<_> = index.citing(&john).unwrap().iter().filter(|c| c.hit.book == 7).map(|c| (c.hit.text.clone(), c.hit.opens.chapter, c.hit.opens.block)).collect();
+        assert_eq!(opens, [("John 14:12".to_string(), 1, 0), (quotation.to_string(), 1, 1)]);
+    }
+
+    #[test]
+    fn a_long_quotation_counts_for_its_first_verses() {
+        let (_dir, index) = index("long");
+        index.add(&listed(1), &book(&[("One", &["Read Psalm 37:1-40, then Psalm 119:1-176 and Psalm 78:1-39, 41, 43."])])).unwrap();
+        for (chapter, last) in [(37, 40), (119, 40), (78, 41)] {
+            let counted = index.quoted(reference::find("Psalm 119").unwrap().book, chapter).unwrap();
+            assert_eq!((counted.len(), counted.last()), (40, Some(&(last, 1))), "{chapter}");
+        }
     }
 }

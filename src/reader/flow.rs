@@ -7,7 +7,7 @@ use crate::hash::{FastMap, FastSet};
 use crate::library::db::Place;
 use crate::theme::{face, small_caps, tracked};
 use hyphenation::{Hyphenator, Language, Load, Standard};
-use rune::text::{Run, TextSystem};
+use rune::text::{Run, Span, TextDir, TextInput, TextSystem};
 use rune::{Family, TextStyle};
 use std::cell::{OnceCell, RefCell};
 use std::ops::Range;
@@ -39,8 +39,8 @@ impl Type {
         match face {
             Face::Regular => body,
             Face::Italic => body.italic(),
-            Face::Bold => TextStyle { weight: 700.0, ..body },
-            Face::BoldItalic => TextStyle { weight: 700.0, ..body }.italic(),
+            Face::Bold => TextStyle { weight: 600.0, ..body },
+            Face::BoldItalic => TextStyle { weight: 600.0, ..body }.italic(),
             Face::Caps => TextStyle { size: self.caps(), ..body },
         }
     }
@@ -63,12 +63,16 @@ impl Type {
     }
 
     pub fn small(&self) -> Type {
-        Type { size: (self.size * 0.8).round(), line: (self.line * 0.8).round(), ..*self }
+        Type { size: (self.size * 0.8).round(), line: small_line(self.line), ..*self }
     }
 
     pub fn heading(&self) -> TextStyle {
         TextStyle { line_height: self.line, ..TextStyle::new((self.size * 1.15).round(), 600.0) }.family(Family::Named(self.family))
     }
+}
+
+fn small_line(line: f32) -> f32 {
+    (line * 0.8).round()
 }
 
 pub fn label_style() -> TextStyle {
@@ -80,11 +84,12 @@ pub const TITLE_FOOT: f32 = 38.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
-    Opening { label: String, title: String, italic: Vec<Range<usize>>, hang: f32 },
+    Opening { label: String, title: String, italic: Vec<Range<usize>>, struck: Vec<Range<usize>>, hang: f32 },
     Heading,
     Text { quote: bool },
     Gap,
     Picture { name: String, width: f32, height: f32 },
+    Missing { words: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +125,8 @@ pub struct Composed {
     pub display: String,
     pub spans: Vec<(Range<usize>, Face)>,
     pub hyphens: Vec<Range<usize>>,
+    /// The spaces that only keep a last line from going up.
+    gaps: Vec<usize>,
     anchors: Vec<(usize, usize)>,
     pub links: Vec<(Range<usize>, String)>,
 }
@@ -138,6 +145,19 @@ impl Composed {
         let limit = self.anchors.get(at + 1).map_or(usize::MAX, |next| next.0);
         (from + display.saturating_sub(to)).min(limit)
     }
+
+    /// The parts of `range` that show text of the book.
+    pub fn parts(&self, range: Range<usize>) -> Vec<Range<usize>> {
+        let mut start = range.start;
+        let mut out = Vec::new();
+        for &gap in self.gaps.iter().filter(|gap| range.contains(gap)) {
+            out.push(start..gap);
+            start = gap + 1;
+        }
+        out.push(start..range.end);
+        out.retain(|part| !part.is_empty());
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,10 +169,14 @@ pub struct Laid {
     pub marker: String,
     pub marker_link: Option<String>,
     pub hang: f32,
+    /// The space at the left of an item in a list inside another list.
+    pub left: f32,
     pub height: f32,
     pub air: f32,
     pub align: Align,
     pub small: bool,
+    /// Small text in Pages: the room from its top to the end of the page, and the height of a page.
+    room: Option<(f32, f32)>,
     composed: OnceCell<Composed>,
 }
 
@@ -166,10 +190,12 @@ impl Laid {
             marker: String::new(),
             marker_link: None,
             hang: 0.0,
+            left: 0.0,
             height,
             air: 0.0,
             align: Align::Start,
             small: false,
+            room: None,
             composed: OnceCell::new(),
         }
     }
@@ -190,8 +216,33 @@ impl Laid {
     }
 
     pub fn line_top(&self, source: usize, line: f32) -> f32 {
-        let lead = if self.shape == Shape::Heading { line } else { 0.0 };
-        lead + self.line_of(source) as f32 * if self.small { (line * 0.8).round() } else { line }
+        self.row_top(self.line_of(source), line)
+    }
+
+    /// A line of small text that does not fit at the end of a page starts the next page.
+    fn row_top(&self, row: usize, line: f32) -> f32 {
+        if !self.small {
+            return row as f32 * line + if self.shape == Shape::Heading { line } else { 0.0 };
+        }
+        let step = small_line(line);
+        let Some((room, page)) = self.room else { return row as f32 * step };
+        let fit = |height: f32| ((height + 0.5) / step) as usize;
+        match row.checked_sub(fit(room)) {
+            Some(rest) => {
+                let each = fit(page).max(1);
+                room + (rest / each) as f32 * page + (rest % each) as f32 * step
+            }
+            None => row as f32 * step,
+        }
+    }
+
+    /// If only some lines of small text are between `from` and `to`: their top, their height, and the height of the lines before them.
+    pub fn part(&self, from: f32, to: f32, line: f32) -> Option<(f32, f32, f32)> {
+        self.room?;
+        let before = |y: f32| (0..self.lines.len()).take_while(|&row| self.row_top(row, line) < y - 0.5).count();
+        let (first, end) = (before(from), before(to));
+        let step = small_line(line);
+        (end - first < self.lines.len()).then(|| (self.row_top(first, line), (end - first) as f32 * step, first as f32 * step))
     }
 
     pub fn composed(&self, block: &Block) -> &Composed {
@@ -238,15 +289,20 @@ impl Laid {
 pub struct Column {
     pub blocks: Vec<Laid>,
     pub tops: Vec<f32>,
-    pub height: f32,
+    /// The top of the last line or picture. The space after it holds nothing to turn to.
+    pub last: f32,
 }
 
 impl Column {
+    pub fn height(&self) -> f32 {
+        self.tops.last().zip(self.blocks.last()).map_or(0.0, |(top, laid)| top + laid.height)
+    }
+
     pub fn pages(&self, page: f32) -> usize {
         if page <= 0.0 || !page.is_finite() {
             return 1;
         }
-        ((self.height / page).ceil() as usize).max(1)
+        ((self.last + 0.5) / page) as usize + 1
     }
 
     /// The top of the line of a place, which must be in this chapter.
@@ -259,19 +315,17 @@ impl Column {
             return 0;
         }
         let Some(laid) = self.blocks.get(block) else { return 0 };
-        ((self.tops[block] + laid.line_top(offset, line) + 0.5) / page).max(0.0) as usize
+        (((self.tops[block] + laid.line_top(offset, line)).min(self.last) + 0.5) / page).max(0.0) as usize
     }
 
     pub fn at(&self, y: f32, line: f32) -> (usize, usize) {
         let block = self.tops.partition_point(|top| *top <= y + 0.5).saturating_sub(1);
         let Some(laid) = self.blocks.get(block) else { return (0, 0) };
-        let lead = if laid.shape == Shape::Heading { line } else { 0.0 };
-        let step = if laid.small { (line * 0.8).round() } else { line };
-        let row = if step > 0.0 { ((y - self.tops[block] - lead - 0.5) / step).ceil().max(0.0) as usize } else { 0 };
-        if !laid.lines.is_empty() && row >= laid.lines.len() && block + 1 < self.blocks.len() {
-            return (block + 1, 0);
+        match (0..laid.lines.len()).find(|&row| laid.row_top(row, line) >= y - self.tops[block] - 0.5) {
+            Some(row) => (block, laid.lines[row].start()),
+            None if block + 1 < self.blocks.len() => (block + 1, 0),
+            None => (block, laid.last_line_start()),
         }
-        (block, laid.lines.get(row.min(laid.lines.len().saturating_sub(1))).map_or(0, |l| l.start()))
     }
 }
 
@@ -380,10 +434,6 @@ impl FontMetrics {
         singles.push_str("n n");
         let nn_space_end = singles.len();
         singles.push(SEP);
-        let nn_start = singles.len();
-        singles.push_str("nn");
-        let nn_end = singles.len();
-        singles.push(SEP);
 
         let rl = ts.run_layout(&Run::new(singles), style, 1.0);
         let mut adv: Box<[[f32; 128]; 128]> = vec![[f32::NAN; 128]; 128].into_boxed_slice().try_into().unwrap();
@@ -391,8 +441,7 @@ impl FontMetrics {
             adv[NO_PREV][slot as usize] = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
         }
         let w_n_n = rl.x(nn_space_end).unwrap_or(0.0) - rl.x(nn_space_start).unwrap_or(0.0);
-        let w_nn = rl.x(nn_end).unwrap_or(0.0) - rl.x(nn_start).unwrap_or(0.0);
-        let space = (w_n_n - w_nn).max(0.0);
+        let space = (w_n_n - 2.0 * adv[NO_PREV][b'n' as usize]).max(0.0);
         let hyphen = adv[NO_PREV][b'-' as usize];
         let min_alpha = (b'a'..=b'z').map(|b| adv[NO_PREV][b as usize]).fold(f32::INFINITY, f32::min);
         let min_hyphen_room = if min_alpha.is_finite() { hyphen + min_alpha * 1.5 } else { hyphen };
@@ -475,8 +524,9 @@ impl FontMetrics {
             }
             let rl = ts.run_layout(&Run::new(joined.clone()), self.style, 1.0);
             for &(w, start, end) in &spots {
-                let width = rl.x(end).unwrap_or(0.0) - rl.x(start).unwrap_or(0.0);
-                self.words.insert(w.into(), width);
+                if let Some((end, start)) = rl.x(end).zip(rl.x(start)) {
+                    self.words.insert(w.into(), end - start);
+                }
             }
         }
     }
@@ -562,7 +612,7 @@ fn is_ltr_simple(s: &str) -> bool {
     }
     !s.chars().any(|c| {
         let u = c as u32;
-        (0x0590..=0x08FF).contains(&u) || (0x200E..=0x206F).contains(&u) && u != 0x2060 || (0xFB1D..=0xFEFF).contains(&u)
+        (0x0590..=0x08FF).contains(&u) || (0x200E..=0x206F).contains(&u) && u != 0x2060 || (0xFB1D..=0xFEFF).contains(&u) || (0x10800..=0x10FFF).contains(&u) || (0x1E800..=0x1EFFF).contains(&u)
     })
 }
 
@@ -607,12 +657,24 @@ struct SharedCache {
 
 impl Default for SharedCache {
     fn default() -> SharedCache {
-        SharedCache { ts: TextSystem::default(), fonts: FastMap::default(), hyphens: FastMap::default(), raw_cuts: Vec::new(), cuts_buf: Vec::new() }
+        SharedCache { ts: TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES), fonts: FastMap::default(), hyphens: FastMap::default(), raw_cuts: Vec::new(), cuts_buf: Vec::new() }
     }
 }
 
 thread_local! {
     static CACHE: RefCell<SharedCache> = RefCell::new(SharedCache::default());
+}
+
+/// Runs `f` with the fonts that books have added, then drops old shapes from the cache.
+fn with_cache<R>(f: impl FnOnce(&mut SharedCache) -> R) -> R {
+    CACHE.with_borrow_mut(|cache| {
+        if cache.ts.follow_full_faces() {
+            cache.fonts.clear();
+        }
+        let result = f(cache);
+        cache.ts.end_commit();
+        result
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -858,7 +920,7 @@ fn break_single_face(
             while p < len {
                 let b = bytes[p];
                 if b > b' ' && b < 127 {
-                    if b == b'-' && p > at {
+                    if matches!(b, b'-' | b'?') && p > at {
                         maybe_dash = true;
                     }
                     whole += adv[prev][b as usize];
@@ -890,7 +952,12 @@ fn break_single_face(
                                 }
                                 6
                             }
-                            0xA6 => 7,
+                            0xA6 => {
+                                if p > at {
+                                    maybe_dash = true;
+                                }
+                                7
+                            }
                             _ => {
                                 if b2 == 0x90 && p > at {
                                     maybe_dash = true;
@@ -1112,10 +1179,9 @@ impl Flow {
             let grid = ty.line;
             let small_line = ty.small().line;
             let apart_space = self.space();
-            let page = ty.page;
             for (ch, slot) in self.columns.iter_mut().enumerate() {
                 let Some(col_rc) = slot else { continue };
-                let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. }));
+                let has_opening_or_pic = col_rc.blocks.iter().any(|l| matches!(l.shape, Shape::Opening { .. } | Shape::Picture { .. } | Shape::Missing { .. }));
                 let page_mode_changed = old.page.is_some() != ty.page.is_some();
                 if line_changed && (has_opening_or_pic || (page_mode_changed && labels_next(book, ch))) {
                     *slot = None;
@@ -1152,13 +1218,12 @@ impl Flow {
                                     laid.air = apart;
                                 }
                             }
-                            Shape::Opening { .. } | Shape::Picture { .. } => {}
+                            Shape::Opening { .. } | Shape::Picture { .. } | Shape::Missing { .. } => {}
                         }
                     }
                     apply_spacing(chapter_blocks, &mut blocks, self.indented, apart_space);
                 }
-                let (tops, height) = stack_blocks(&blocks, page);
-                *slot = Some(Rc::new(Column { blocks, tops, height }));
+                *slot = Some(Rc::new(stack_blocks(blocks, ty)));
             }
             return;
         }
@@ -1201,10 +1266,9 @@ impl Flow {
         let mut blocks: Vec<Laid> = book.chapters.get(chapter).map(|c| self.lay(chapter, &c.blocks, size)).unwrap_or_default();
         if self.ty.page.is_none() && labels_next(book, chapter) {
             let label = &book.chapters[chapter].blocks[0];
-            blocks[0] = CACHE.with_borrow_mut(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
+            blocks[0] = with_cache(|cache| lay_opening_cached(&label.text, "", label, self.ty.title(), self.ty.column, self.ty.line, &mut cache.ts, None, None));
         }
-        let (tops, height) = stack_blocks(&blocks, self.ty.page);
-        let column = Rc::new(Column { blocks, tops, height });
+        let column = Rc::new(stack_blocks(blocks, self.ty));
         if let Some(slot) = self.columns.get_mut(chapter) {
             *slot = Some(column.clone());
             self.page_prefix.clear();
@@ -1354,7 +1418,7 @@ impl Flow {
         let mut text_blocks = blocks.iter().filter(|block| matches!(block.kind, Kind::Para | Kind::Quote)).peekable();
         let middle = text_blocks.peek().is_some() && text_blocks.all(|block| block.align == Align::Center);
 
-        CACHE.with_borrow_mut(|cache| {
+        with_cache(|cache| {
             if building {
                 self.prewarm_blocks(blocks, cache, epoch);
             }
@@ -1422,7 +1486,10 @@ impl Flow {
                             new_blocks.push(MeasuredBlock::Other);
                         }
                         let caption = blocks.get(i + 1).is_some_and(|next| next.small && next.align == Align::Center);
-                        self.picture(block.image.as_deref().and_then(|name| Some((name, size(name)?))), block.wide, caption)
+                        match block.image.as_deref().and_then(|name| Some((name, size(name)?))) {
+                            Some((name, found)) => self.picture(name, found, block.wide, caption),
+                            None => self.missing_picture(&block.text, caption, ts),
+                        }
                     }
                     Kind::Quote => {
                         lay_text_block(
@@ -1496,28 +1563,41 @@ impl Flow {
         if self.ty.page.is_some() { self.ty.line } else { (self.ty.line * 0.6).round() }
     }
 
-    fn picture(&self, found: Option<(&str, (f32, f32))>, wide: bool, caption: bool) -> Laid {
+    fn picture(&self, name: &str, (width, height): (f32, f32), wide: bool, caption: bool) -> Laid {
         let ty = self.ty;
-        let Some((name, (width, height))) = found.filter(|(_, (w, h))| *w >= 1.0 && *h >= 1.0) else { return Laid::bare(Shape::Gap, 0.0) };
         let air = if caption { ty.line } else { 2.0 * ty.line };
         let spans = wide || width >= ty.column * 0.5;
         let widest = if spans { ty.column / width } else { (ty.column / width).min(1.0) };
         let scale = widest.min((ty.tallest - air).max(1.0) / height).clamp(0.0, 2.0);
-        let (width, height) = ((width * scale).round(), (height * scale).round());
+        let (width, height) = ((width * scale).round().max(1.0), (height * scale).round().max(1.0));
         Laid::bare(Shape::Picture { name: name.to_string(), width, height }, (height / ty.line).ceil() * ty.line + air)
+    }
+
+    fn missing_picture(&self, alt: &str, caption: bool, ts: &mut TextSystem) -> Laid {
+        let ty = self.ty;
+        let alt = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = match alt.char_indices().nth(200) {
+            _ if alt.is_empty() => "Ribbon cannot show this picture.".to_string(),
+            Some((end, _)) => format!("Ribbon cannot show this picture: {}…", &alt[..end]),
+            None => format!("Ribbon cannot show this picture: {alt}"),
+        };
+        let height = ts.layout_rich(&words, &[], ty.caption(), 1.0, Some(ty.column)).height();
+        let air = if caption { ty.line } else { 2.0 * ty.line };
+        Laid::bare(Shape::Missing { words }, (height / ty.line).ceil() * ty.line + air)
     }
 }
 
 pub fn link_target(link: &crate::book::html::Link) -> Option<String> {
-    match link.to {
-        Some((chapter, block)) => Some(format!("to:{chapter}:{block}")),
-        None if ["http://", "https://", "mailto:"].iter().any(|scheme| link.href.starts_with(scheme)) => Some(format!("web:{}", link.href)),
-        None => None,
+    if let Some((chapter, block)) = link.to {
+        return Some(format!("to:{chapter}:{block}"));
     }
+    let href = link.href.trim();
+    let web = ["http://", "https://", "mailto:"].iter().any(|scheme| href.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
+    web.then(|| format!("web:{href}"))
 }
 
 fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mut TextSystem, fonts: &mut FastMap<FaceKey, FontMetrics>) -> Vec<f32> {
-    let item = |block: &Block| block.marker > 0 && matches!(block.kind, Kind::Para | Kind::Quote);
+    let item = |block: &Block| (block.marker > 0 || block.continues) && matches!(block.kind, Kind::Para | Kind::Quote);
     let mut hangs: Vec<f32> = blocks
         .iter()
         .map(|block| {
@@ -1529,11 +1609,22 @@ fn compute_hangs(blocks: &[Block], ty: Type, small_ty: Type, epoch: u64, ts: &mu
             metrics.measure(ts, block.text[..block.marker].trim_end()) + bty.marker_gap()
         })
         .collect();
-    let mut at = 0;
+    let (mut at, mut hung) = (0, Vec::new());
     for list in blocks.chunk_by(|a, b| item(a) == item(b)) {
         let slice = &mut hangs[at..at + list.len()];
         if item(&list[0]) {
-            slice.fill(slice.iter().copied().fold(0.0, f32::max));
+            let mut widest = vec![0.0f32; list.iter().map(|block| block.level + 1).max().unwrap_or(0)];
+            for (block, hang) in list.iter().zip(slice.iter()).filter(|(block, _)| block.marker > 0) {
+                widest[block.level] = widest[block.level].max(*hang);
+            }
+            // After a picture in an item, the text goes on where it stood before.
+            hung.resize(hung.len().max(widest.len()), 0.0);
+            for (hung, widest) in hung.iter_mut().zip(widest).filter(|(_, widest)| *widest > 0.0) {
+                *hung = widest;
+            }
+            for (block, hang) in list.iter().zip(slice) {
+                *hang = hung[block.level];
+            }
         }
         at += list.len();
     }
@@ -1589,9 +1680,10 @@ fn lay_text_block(
     let small = block.small && !heading;
     let bty = if small { small_ty } else { ty };
     let quote = shape == Shape::Text { quote: true };
-    let width = bty.column - hang - if quote { 2.0 * bty.indent() } else { 0.0 };
+    let left = if heading { 0.0 } else { (block.level as f32 * ty.indent()).min(ty.column / 4.0) };
+    let width = ty.column - left - hang - if quote { 2.0 * ty.indent() } else { 0.0 };
     let skip = if hang > 0.0 && !heading { block.marker } else { 0 };
-    let indent = if hang > 0.0 { if skip > 0 { 0.0 } else { -hang } } else { indent };
+    let indent = if hang > 0.0 { if skip > 0 || block.continues { 0.0 } else { -hang } } else { indent };
     let base_style = if heading { ty.heading() } else { bty.body() };
     let base_key = FaceKey::of(base_style, bty.family, epoch);
     let has_marks = if heading { block.marks.iter().any(|m| m.italic) } else { !block.marks.is_empty() };
@@ -1686,10 +1778,12 @@ fn lay_text_block(
         marker,
         marker_link,
         hang,
+        left,
         height,
         air,
         align: if heading { Align::Start } else { block.align },
         small,
+        room: None,
         composed: OnceCell::new(),
     }
 }
@@ -1708,6 +1802,10 @@ fn lay_opening_cached(
 ) -> Laid {
     let hang = (from.hang * style.size).min(column / 3.0);
     let label_height = if label.is_empty() { 0.0 } else { ts.layout_rich(label, &[], label_style(), 1.0, Some(column)).height() + LABEL_GAP };
+    let start = from.text.len().saturating_sub(title.len());
+    let within = |range: &Range<usize>| (range.end > start).then(|| range.start.max(start) - start..range.end - start);
+    let italic: Vec<Range<usize>> = from.marks.iter().filter(|mark| mark.italic).filter_map(|mark| within(&mark.range)).collect();
+    let struck = from.struck.iter().filter_map(within).collect();
     let height = if title.is_empty() {
         if let Some(blocks) = out_blocks {
             blocks.push(MeasuredBlock::Other);
@@ -1718,12 +1816,13 @@ fn lay_opening_cached(
         let title_height = match cached {
             Some(MeasuredBlock::Opening { one_line_width, one_line_height }) if one_line_width <= avail - 1.0 => one_line_height,
             _ => {
-                let layout = ts.layout_rich(title, &[], style, 1.0, Some(avail));
+                let spans: Vec<Span> = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
+                let drawn = TextInput { content: title, spans: &spans, text_indent: -hang, style, blocks: &[], pills: &[], span_boxes: &[], inline_boxes: &[], no_wrap_ranges: &[], shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto };
+                let layout = ts.layout_for_spec(&drawn, 1.0, Some(avail), Default::default());
                 let h = layout.height();
                 if let Some(blocks) = out_blocks {
                     if !title.contains('\n') && h <= style.line_height + 0.5 {
-                        let w = ts.measure(title, style, 1.0).0;
-                        blocks.push(MeasuredBlock::Opening { one_line_width: w, one_line_height: h });
+                        blocks.push(MeasuredBlock::Opening { one_line_width: layout.width(), one_line_height: h });
                     } else {
                         blocks.push(MeasuredBlock::Other);
                     }
@@ -1733,14 +1832,7 @@ fn lay_opening_cached(
         };
         ((label_height + title_height + TITLE_FOOT) / line).ceil() * line
     };
-    let start = from.text.len().saturating_sub(title.len());
-    let italic = from
-        .marks
-        .iter()
-        .filter(|mark| mark.italic && mark.range.end > start)
-        .map(|mark| mark.range.start.max(start) - start..mark.range.end - start)
-        .collect();
-    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, hang }, height)
+    Laid::bare(Shape::Opening { label: label.to_string(), title: title.to_string(), italic, struck, hang }, height)
 }
 
 fn all_spaces_regular(text: &str, skip: usize, block_faces: &[(Range<usize>, Face)]) -> bool {
@@ -1934,21 +2026,61 @@ fn break_multi_from_words(
     lines
 }
 
-fn stack_blocks(blocks: &[Laid], page: Option<f32>) -> (Vec<f32>, f32) {
+fn stack_blocks(mut blocks: Vec<Laid>, ty: Type) -> Column {
     let mut tops = Vec::with_capacity(blocks.len());
     let mut height: f32 = 0.0;
-    for laid in blocks {
-        let whole = matches!(laid.shape, Shape::Picture { .. } | Shape::Opening { .. });
-        if let Some(page) = page {
+    let mut last: f32 = 0.0;
+    for i in 0..blocks.len() {
+        if let Some(page) = ty.page {
             let used = height % page;
-            if whole && used > 0.5 && used + laid.height > page + 0.5 {
-                height += page - used;
+            if used > 0.5 && used + together(&blocks[i..], ty.line, page) > page + 0.5 {
+                let start = height - used;
+                height = start + page;
+                if last < start - 0.5 {
+                    height = start;
+                    tops.iter_mut().for_each(|top: &mut f32| *top = top.min(start));
+                }
             }
         }
         tops.push(height);
+        let laid = &mut blocks[i];
+        if let Some(page) = ty.page.filter(|_| laid.small) {
+            laid.room = Some((page - height % page, page));
+            let inked = laid.row_top(laid.lines.len().saturating_sub(1), ty.line) + small_line(ty.line);
+            laid.height = (inked / ty.line).ceil() * ty.line + ty.line;
+        } else {
+            laid.room = None;
+        }
+        if laid.shape != Shape::Gap {
+            last = height + laid.line_top(laid.last_line_start(), ty.line);
+        }
         height += laid.height;
     }
-    (tops, height)
+    Column { blocks, tops, last }
+}
+
+/// The height at the start of `blocks` that a page holds whole: a picture with its caption, or a heading with the first line after it.
+fn together(blocks: &[Laid], line: f32, page: f32) -> f32 {
+    let mut height = 0.0;
+    let mut shown = blocks.iter().filter(|laid| laid.height > 0.0).peekable();
+    while let Some(laid) = shown.next() {
+        let own = match laid.shape {
+            Shape::Heading | Shape::Opening { .. } => laid.height,
+            Shape::Picture { .. } | Shape::Missing { .. } => {
+                let caption = shown.peek().filter(|next| next.small && next.align == Align::Center).map_or(0.0, |next| next.height - line);
+                if height + laid.height + caption > page + 0.5 { laid.height } else { laid.height + caption }
+            }
+            Shape::Text { .. } | Shape::Gap => line,
+        };
+        if height > 0.0 && height + own > page + 0.5 {
+            break;
+        }
+        height += own;
+        if laid.shape != Shape::Heading {
+            break;
+        }
+    }
+    height
 }
 
 pub fn labels_next(book: &Book, chapter: usize) -> bool {
@@ -1968,12 +2100,15 @@ fn opening_words(text: &str) -> usize {
 }
 
 pub const JOINER: char = '\u{2060}';
+pub const BREAK: char = '\u{200b}';
+pub const GAP: &str = "\u{200b} ";
 
 fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
     let mut display = String::with_capacity(text.len() + text.len() / 5 + lines.len() * 2);
     let mut anchors = Vec::with_capacity(text.len() / 6 + 2);
     anchors.push((0, 0));
     let mut hyphens = Vec::new();
+    let mut gaps = Vec::new();
     let mut note = |source: usize, shown: usize| {
         let (from, to) = anchors[anchors.len() - 1];
         if source - from != shown - to {
@@ -1992,6 +2127,12 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
             let mut at = 0usize;
             while at < len {
                 let b = bytes[at];
+                if at > 0 && can_break(bytes, at) {
+                    display.push_str(&slice[run_start..at]);
+                    display.push(JOINER);
+                    note(lstart + at, display.len());
+                    run_start = at;
+                }
                 if b == b' ' {
                     if at > run_start {
                         display.push_str(&slice[run_start..at]);
@@ -2000,31 +2141,6 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
                     at += 1;
                     note(lstart + at, display.len());
                     run_start = at;
-                } else if (b == b'-' || b == b'/') && at > 0 && at + 1 < len {
-                    display.push_str(&slice[run_start..=at]);
-                    display.push(JOINER);
-                    at += 1;
-                    note(lstart + at, display.len());
-                    run_start = at;
-                } else if b == 0xE2 && at + 2 < len && bytes[at + 1] == 0x80 && matches!(bytes[at + 2], 0x90 | 0x93 | 0x94) {
-                    let inside = at > 0 && at + 3 < len;
-                    if inside {
-                        let dash = matches!(bytes[at + 2], 0x93 | 0x94);
-                        if at > run_start {
-                            display.push_str(&slice[run_start..at]);
-                        }
-                        if dash {
-                            display.push(JOINER);
-                            note(lstart + at, display.len());
-                        }
-                        display.push_str(&slice[at..at + 3]);
-                        display.push(JOINER);
-                        at += 3;
-                        note(lstart + at, display.len());
-                        run_start = at;
-                    } else {
-                        at += 3;
-                    }
                 } else {
                     at += 1;
                 }
@@ -2036,9 +2152,7 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
             for (at, c) in slice.char_indices() {
                 let source = lstart + at;
                 let next_source = source + c.len_utf8();
-                let dash = matches!(c, '\u{2013}' | '\u{2014}');
-                let inside = at > 0 && next_source < lend;
-                if dash && inside {
+                if at > 0 && can_break(slice.as_bytes(), at) {
                     display.push(JOINER);
                     note(source, display.len());
                 }
@@ -2055,9 +2169,6 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
                         note(next_source, start_shown + rel);
                     }
                 }
-                if (dash || matches!(c, '-' | '\u{2010}' | '/')) && inside {
-                    display.push(JOINER);
-                }
                 note(next_source, display.len());
             }
         }
@@ -2067,14 +2178,43 @@ fn compose_spans(text: &str, lines: &[LineSpan], caps: usize) -> Composed {
         }
         if let Some(&next) = lines.get(i + 1) {
             let between = &text[lend..next.start()];
-            if between.contains('\n') {
+            if between.contains('\n') || text[next.start()..].starts_with(is_mark) {
                 display.push('\n');
-            } else if !between.is_empty() {
-                display.push(' ');
+            } else {
+                // The widths can differ by a few pixels, so a wider gap keeps a short last line from going up.
+                let gap = next.end() == text.len() || text[next.end()..].starts_with('\n');
+                if gap {
+                    display.push_str(GAP);
+                } else if between.is_empty() && !line.hyphen() {
+                    display.push(BREAK);
+                }
+                if !between.is_empty() {
+                    display.push(' ');
+                }
+                if gap {
+                    gaps.push(display.len() - 1);
+                }
             }
         }
     }
-    Composed { display, spans: Vec::new(), hyphens, anchors, links: Vec::new() }
+    Composed { display, spans: Vec::new(), hyphens, gaps, anchors, links: Vec::new() }
+}
+
+/// Rune can end a line before `at`, inside a word.
+fn can_break(text: &[u8], at: usize) -> bool {
+    let (before, after) = text.split_at(at);
+    let ends = |marks: &[&str]| marks.iter().any(|mark| before.ends_with(mark.as_bytes()));
+    match after[0] {
+        b'(' | b'[' | b'{' | b'<' if before[at - 1].is_ascii_punctuation() => true,
+        0xE2 if after.starts_with("–".as_bytes()) || after.starts_with("—".as_bytes()) => true,
+        b' ' => ends(&["-", "/", "‐", "–", "—"]),
+        _ => ends(&["-", "/", "‐", "–", "—", "…", "?"]),
+    }
+}
+
+/// A mark joins the space or dash before it, so a line cannot end there.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{64b}'..='\u{655}' | '\u{670}' | '\u{302a}'..='\u{302d}' | '\u{3099}'..='\u{309a}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200c}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}')
 }
 
 #[cfg(test)]
@@ -2094,13 +2234,13 @@ mod tests {
         let text = "like silent sentinels all";
         let lines = [Line { range: 0..15, hyphen: true }, Line { range: 15..25, hyphen: false }];
         let (laid, comp) = compose(text, &lines, 4);
-        assert_eq!(comp.display, "LIKE\u{a0}silent\u{a0}sen-tinels\u{a0}all");
+        assert_eq!(comp.display, format!("LIKE\u{a0}silent\u{a0}sen-{GAP}tinels\u{a0}all"));
         assert_eq!(comp.hyphens, [17..18]);
         assert_eq!(laid.lines.iter().map(|l| l.start()).collect::<Vec<_>>(), [0, 15]);
         assert_eq!(comp.display_at(5), 6);
         assert_eq!(comp.source_at(6), 5);
-        assert_eq!(comp.display_at(15), 18);
-        assert_eq!(comp.source_at(18), 15);
+        assert_eq!(comp.display_at(15), 18 + GAP.len());
+        assert_eq!(comp.source_at(18 + GAP.len()), 15);
         assert_eq!(comp.source_at(17), 15);
         assert_eq!(comp.display_at(text.len()), comp.display.len());
         assert_eq!((laid.line_of(14), laid.line_of(15)), (0, 1));
@@ -2110,11 +2250,33 @@ mod tests {
     fn a_dash_inside_a_line_cannot_end_it() {
         let text = "the Cenomanian-Turonian types—hard";
         let (_, comp) = compose(text, &[Line { range: 0..11, hyphen: true }, Line { range: 11..text.len(), hyphen: false }], 0);
-        assert_eq!(comp.display, "the\u{a0}Cenoman-ian-\u{2060}Turonian\u{a0}types\u{2060}—\u{2060}hard");
+        assert_eq!(comp.display, format!("the\u{a0}Cenoman-{GAP}ian-\u{2060}Turonian\u{a0}types\u{2060}—\u{2060}hard"));
         assert_eq!(comp.source_at(comp.display_at(15)), 15);
         assert_eq!(&text[15..], "Turonian types—hard");
         let dash = comp.display.find('—').unwrap();
         assert_eq!(&text[comp.source_at(dash)..comp.source_at(dash + '—'.len_utf8())], "—");
+    }
+
+    #[test]
+    fn a_later_paragraph_of_a_list_item_stands_below_its_text() {
+        let block = |text: &str, marker: usize, continues: bool| Block { text: text.into(), marker, continues, ..Block::default() };
+        let picture = Block { kind: Kind::Image, ..Block::default() };
+        let blocks = vec![block("9. One", 3, false), block("More", 0, true), block("10. Two", 4, false), picture, block("Last", 0, true), block("After", 0, false)];
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 500.0, justify: false, page: None, tallest: 600.0 };
+        let column = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+        let at = |i: usize| (column.blocks[i].hang, column.blocks[i].indent);
+        assert!(at(0).0 > 0.0);
+        assert_eq!([at(1), at(2), at(4)], [at(0); 3]);
+        assert_eq!(at(5), (0.0, 0.0));
+
+        let inner = Block { level: 1, ..block("• In", 4, false) };
+        let blocks = vec![block("10. One", 4, false), inner.clone(), block("More", 0, true), inner, Block { kind: Kind::Image, ..Block::default() }, block("Last", 0, true)];
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let column = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+        let at = |i: usize| (column.blocks[i].left, column.blocks[i].hang, column.blocks[i].indent);
+        assert_eq!([at(2), at(5)], [at(0); 2]);
+        assert!(at(1).0 > 0.0 && at(1).1 < at(0).1);
     }
 
     #[test]
@@ -2146,8 +2308,42 @@ mod tests {
     #[test]
     fn a_space_between_lines_stays_a_space() {
         let (_, comp) = compose("one two\nthree", &[Line { range: 0..3, hyphen: false }, Line { range: 4..7, hyphen: false }, Line { range: 8..13, hyphen: false }], 0);
-        assert_eq!(comp.display, "one two\nthree");
-        assert_eq!(comp.display_at(8), 8);
+        assert_eq!(comp.display, format!("one{GAP} two\nthree"));
+        assert_eq!(comp.source_at(comp.display_at(4)), 4);
+        assert_eq!(comp.source_at(comp.display_at(8)), 8);
+        let parts: Vec<&str> = comp.parts(comp.display_at(1)..comp.display_at(6)).into_iter().map(|part| &comp.display[part]).collect();
+        assert_eq!(parts, ["ne\u{200b} ", "tw"]);
+        for (text, end) in [("one \u{301}x", 3), ("one \u{64e}x", 3), ("one-\u{301}x", 4)] {
+            let (_, comp) = compose(text, &[Line { range: 0..end, hyphen: false }, Line { range: 4..7, hyphen: false }], 0);
+            assert_eq!(comp.display, format!("{}\n{}", &text[..end], &text[4..]));
+            assert_eq!(comp.source_at(comp.display_at(4)), 4);
+        }
+    }
+
+    #[test]
+    fn rune_draws_the_lines_that_ribbon_plans() {
+        let texts = [
+            "He was well…perhaps not quite so bad, and the “I…I cannot” of it …and then what?why not and so on to the end.",
+            "We saw a rise of 10%-20% in one year, and $5-$10 in the year--1850, with (pre-)history and -5 or (-5) degrees.",
+            "“But I never meant to—” she began, and he said—“go away”—to her. It was “that\u{2060}—” or “—never!” and no more.",
+            "See the note.[12] and the (first).(second) at x/y or a café–bar, and a well-known half-brother—not re-elected.",
+        ];
+        let blocks = [false, true].into_iter().flat_map(|quote| texts.map(|text| Block { kind: if quote { Kind::Quote } else { Kind::Para }, small: quote, text: text.into(), ..Block::default() })).collect();
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let mut window = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
+        for column in 200..500 {
+            let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: column as f32, justify: true, page: None, tallest: 667.0 };
+            let laid = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+            for (laid, block) in laid.blocks.iter().zip(&book.chapters[0].blocks) {
+                let shown = laid.composed(block);
+                let planned: Vec<usize> = laid.lines.iter().map(|line| shown.display_at(line.start())).collect();
+                let (font, width) = if laid.small { (ty.caption(), ty.column - 2.0 * ty.indent()) } else { (ty.body(), ty.column) };
+                let layout = window.layout_rich(&shown.display, &[], font, 1.0, Some(width));
+                let drawn: Vec<usize> = layout.lines().map(|line| line.text_range().start).collect();
+                assert_eq!(planned, drawn, "{column} {:?}", shown.display);
+                assert!(layout.width() <= width + 0.5, "{column} {:?} is {} wide", shown.display, layout.width());
+            }
+        }
     }
 
     #[test]
@@ -2158,9 +2354,6 @@ mod tests {
 
     #[test]
     fn fast_font_metrics_match_full_text_shaping() {
-        rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
-        rune::text::add_font(include_bytes!("../../assets/fonts/Newsreader.ttf").to_vec());
-        rune::text::add_font(include_bytes!("../../assets/fonts/Inter.ttf").to_vec());
         let samples = [
             "Ishmael,",
             "AVATAR",
@@ -2179,23 +2372,187 @@ mod tests {
             "of",
             "from",
             "afterwards)",
+            "naïve",
+            "\u{301}x",
+            "\u{301})",
+            "\u{200d}y",
+            "\u{1e922}\u{1e925}\u{1e929}\u{1e92e}",
+            "\u{10900}\u{10901}\u{10902}",
         ];
-        let mut ts = TextSystem::default();
+        let mut ts = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
         for family in ["Literata", "Newsreader", "Inter"] {
             let style = TextStyle { line_height: 29.0, ..TextStyle::new(18.0, 400.0) }.family(Family::Named(family));
             let mut metrics = FontMetrics::new(&mut ts, style);
+            let mut warmed = FontMetrics::new(&mut ts, style);
+            warmed.prewarm_words(&mut ts, &samples);
             for word in samples {
-                let fast = metrics.measure(&mut ts, word);
                 let exact = rune::text::measure(word, &[], style, None).0;
-                assert!((fast - exact).abs() < 0.1, "{family} {word:?}: fast={fast} exact={exact}");
+                for fast in [metrics.measure(&mut ts, word), warmed.measure(&mut ts, word)] {
+                    assert!((fast - exact).abs() < 0.1, "{family} {word:?}: fast={fast} exact={exact}");
+                }
             }
         }
     }
 
     #[test]
+    fn lines_break_by_the_widths_of_the_font_on_the_page() {
+        let text = "Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world. ".repeat(4);
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![Block { text: text.trim().into(), ..Block::default() }] }], ..Book::default() };
+        let mut window = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
+        let mut lines = |family| {
+            let ty = Type { family, size: 18.0, line: 29.0, column: 520.0, justify: true, page: None, tallest: 667.0 };
+            let lines = Flow::new(ty, &book).column(&book, 0, &mut |_| None).blocks[0].lines.clone();
+            window.follow_full_faces();
+            for line in &lines {
+                let shown = format!("{}{}", &text[line.start()..line.end()], if line.hyphen() { "-" } else { "" });
+                let width = window.measure(&shown, ty.body(), 1.0).0;
+                assert!(width <= ty.column, "{family} {shown:?} is {width} wide");
+            }
+            lines
+        };
+        let newsreader = lines("Newsreader");
+        assert_ne!(lines("Literata"), newsreader);
+
+        let mut embedded = include_bytes!("../../assets/fonts/Newsreader.ttf").to_vec();
+        for (name, other) in [(b"Newsreader".to_vec(), b"Newsreadex".to_vec()), ("Newsreader".bytes().flat_map(|b| [0, b]).collect(), "Newsreadex".bytes().flat_map(|b| [0, b]).collect())] {
+            while let Some(at) = embedded.windows(name.len()).position(|part| part == name) {
+                embedded[at..at + name.len()].copy_from_slice(&other);
+            }
+        }
+        assert_eq!(rune::text::add_font(embedded), ["Newsreadex"]);
+        assert_eq!(lines("Newsreadex"), newsreader);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_leaves_a_message() {
+        let picture = |alt: &str| Block { kind: Kind::Image, text: alt.into(), image: Some("map.svg".into()), ..Block::default() };
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![picture("A map\n of the island"), picture(""), picture(&"é map ".repeat(900))] }], ..Book::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: None, tallest: 667.0 };
+        let mut flow = Flow::new(ty, &book);
+        for ty in [ty, Type { line: 40.0, ..ty }] {
+            flow.retype(ty, &book);
+            let column = flow.column(&book, 0, &mut |_| None);
+            assert_eq!(column.blocks[0].shape, Shape::Missing { words: "Ribbon cannot show this picture: A map of the island".into() });
+            assert_eq!(column.blocks[1].shape, Shape::Missing { words: "Ribbon cannot show this picture.".into() });
+            assert_eq!(column.blocks[0].height, 3.0 * ty.line);
+            assert!(column.blocks[2].height < ty.tallest);
+        }
+    }
+
+    #[test]
+    fn a_picture_after_a_full_page_leaves_no_empty_page() {
+        let text = |rows: usize| Block { text: vec!["whale"; rows].join("\n"), paragraph: true, ..Block::default() };
+        let picture = || Block { kind: Kind::Image, image: Some("map.png".into()), ..Block::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: Some(290.0), tallest: 290.0 };
+        for (rows, tops) in [(10, [0.0, 290.0, 290.0]), (9, [0.0, 290.0, 290.0]), (11, [0.0, 348.0, 580.0])] {
+            let blocks = vec![text(rows), Block { kind: Kind::Break, ..Block::default() }, picture()];
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+            assert_eq!(Flow::new(ty, &book).column(&book, 0, &mut |_| Some((600.0, 400.0))).tops, tops, "{rows}");
+        }
+    }
+
+    #[test]
+    fn a_page_holds_whole_lines_of_small_text() {
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: Some(638.0), tallest: 638.0 };
+        let text = |rows: usize, small: bool| Block { text: vec!["whale"; rows].join("\n"), small, ..Block::default() };
+        for before in 0..25 {
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![text(before.max(1), false), text(60, true), text(1, false)] }], ..Book::default() };
+            let mut flow = Flow::new(Type { page: Some(580.0), ..ty }, &book);
+            flow.column(&book, 0, &mut |_| None);
+            flow.retype(ty, &book);
+            let column = flow.column(&book, 0, &mut |_| None);
+            let small = &column.blocks[1];
+            let mut last = f32::MIN;
+            for row in 0..60 {
+                let top = column.tops[1] + small.row_top(row, 29.0);
+                assert!(top % 638.0 + 23.0 <= 638.0, "{before} {row}");
+                assert!(top >= last + 23.0);
+                assert_eq!(column.at(top, 29.0), (1, row * 6));
+                last = top;
+            }
+            assert!(column.tops[2] >= last + 23.0 + 29.0);
+            let shown: f32 = (0..column.pages(638.0)).filter_map(|page| small.part(page as f32 * 638.0 - column.tops[1], (page + 1) as f32 * 638.0 - column.tops[1], 29.0)).map(|(_, height, _)| height).sum();
+            assert_eq!(shown, 60.0 * 23.0);
+        }
+    }
+
+    #[test]
+    fn the_height_of_a_title_follows_its_italic_and_its_hanging_indent() {
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 520.0, justify: true, page: None, tallest: 667.0 };
+        let height = |text: &str, italic: bool, hang: f32, column: f32| {
+            let marks = if italic { vec![Mark { range: 0..text.len(), italic: true, bold: false }] } else { Vec::new() };
+            let title = Block { kind: Kind::Heading(1), text: text.into(), marks, hang, ..Block::default() };
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![title] }], ..Book::default() };
+            let mut flow = Flow::new(ty, &book);
+            flow.column(&book, 0, &mut |_| None);
+            flow.retype(Type { column, ..ty }, &book);
+            flow.column(&book, 0, &mut |_| None).blocks[0].height
+        };
+        let love = "What We Talk About When We Talk About Love";
+        assert_eq!((height(love, false, 0.0, 521.0), height(love, true, 0.0, 521.0)), (203.0, 145.0));
+        let band = "The Adventure of the Speckled Band";
+        assert_eq!((height(band, false, 0.0, 700.0), height(band, true, 0.0, 700.0)), (145.0, 87.0));
+        assert_eq!((height(band, false, 0.0, 800.0), height(band, false, 2.0, 800.0)), (87.0, 87.0));
+    }
+
+    #[test]
+    fn a_list_inside_a_list_stands_further_in() {
+        let item = |text: &str, level: usize, kind: Kind| Block { kind, text: text.into(), marker: text.find(' ').unwrap() + 1, level, ..Block::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: None, tallest: 667.0 };
+        for kind in [Kind::Para, Kind::Quote] {
+            let blocks = vec![item("9. Plan", 0, kind), item("• Sort", 1, kind), item("• Draft", 2, kind), item("10. Write", 0, kind)];
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+            let column = Flow::new(ty, &book).column(&book, 0, &mut |_| None);
+            assert_eq!(column.blocks.iter().map(|laid| laid.left).collect::<Vec<_>>(), [0.0, 27.0, 54.0, 0.0]);
+            assert_eq!(column.blocks[0].hang, column.blocks[3].hang);
+            assert!(column.blocks[1].hang < column.blocks[0].hang);
+        }
+    }
+
+    #[test]
+    fn a_heading_stays_with_the_text_after_it() {
+        let text = |rows: usize| Block { text: vec!["whale"; rows].join("\n"), ..Block::default() };
+        let heading = || Block { kind: Kind::Heading(3), text: "Whales".into(), ..Block::default() };
+        let picture = || Block { kind: Kind::Image, image: Some("map.png".into()), ..Block::default() };
+        let caption = || Block { small: true, align: Align::Center, ..text(1) };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: Some(290.0), tallest: 290.0 };
+        for (blocks, tops) in [
+            (vec![text(7), heading(), text(3)], [0.0, 203.0, 261.0]),
+            (vec![text(8), heading(), text(3)], [0.0, 290.0, 348.0]),
+            (vec![text(6), heading(), heading(), text(3)], [0.0, 290.0, 348.0]),
+            (vec![text(3), heading(), picture()], [0.0, 290.0, 348.0]),
+            (vec![text(5), picture(), caption()], [0.0, 290.0, 435.0]),
+            (vec![text(4), picture(), caption()], [0.0, 116.0, 261.0]),
+        ] {
+            let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], indented: true, ..Book::default() };
+            assert_eq!(Flow::new(ty, &book).column(&book, 0, &mut |_| Some((300.0, 100.0))).tops[..3], tops);
+        }
+    }
+
+    #[test]
+    fn a_very_thin_picture_keeps_a_visible_size() {
+        let picture = Block { kind: Kind::Image, image: Some("rule.png".into()), ..Block::default() };
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks: vec![picture] }], ..Book::default() };
+        let ty = Type { family: "Literata", size: 18.0, line: 29.0, column: 652.0, justify: true, page: None, tallest: 667.0 };
+        for (size, shown) in [((1400.0, 1.0), (652.0, 1.0)), ((1.0, 1400.0), (1.0, 609.0))] {
+            let column = Flow::new(ty, &book).column(&book, 0, &mut |_| Some(size));
+            assert_eq!(column.blocks[0].shape, Shape::Picture { name: "rule.png".into(), width: shown.0, height: shown.1 });
+        }
+    }
+
+    #[test]
+    fn web_links_open_in_any_letter_case() {
+        let target = |href: &str| link_target(&crate::book::html::Link { range: 0..1, href: href.into(), to: None });
+        assert_eq!(target("HTTP://www.example.com/A").as_deref(), Some("web:HTTP://www.example.com/A"));
+        assert_eq!(target(" https://example.com\n").as_deref(), Some("web:https://example.com"));
+        assert_eq!(target("Mailto:a@b.com").as_deref(), Some("web:Mailto:a@b.com"));
+        for other in ["javascript:x", "http:x", "é", "ch2.xhtml"] {
+            assert_eq!(target(other), None);
+        }
+    }
+
+    #[test]
     fn retype_matches_fresh_layout_across_width_height_justify_and_size() {
-        rune::text::add_font(include_bytes!("../../assets/fonts/Literata.ttf").to_vec());
-        rune::text::add_font(include_bytes!("../../assets/fonts/Literata-Italic.ttf").to_vec());
         let book = Book {
             chapters: vec![crate::book::Chapter {
                 title: "Loomings".into(),
@@ -2250,7 +2607,7 @@ mod tests {
             let a = reused.column(&book, 0, &mut |_| None);
             let b = fresh.column(&book, 0, &mut |_| None);
             assert_eq!(a.tops, b.tops);
-            assert_eq!(a.height, b.height);
+            assert_eq!(a.last, b.last);
             assert_eq!(a.blocks.len(), b.blocks.len());
             for (i, (la, lb)) in a.blocks.iter().zip(&b.blocks).enumerate() {
                 assert_eq!(la.lines, lb.lines);

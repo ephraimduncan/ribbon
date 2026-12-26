@@ -1,5 +1,5 @@
 use super::db::{BookRow, Status};
-use crate::book::html::{find_ascii_ci, find_byte, find_byte2};
+use crate::book::html::find_ascii_ci;
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,34 +37,30 @@ enum Field {
     Rating(Option<(Cmp, f64)>),
     Status(Option<StatusAsk>),
     Added(Option<i64>),
-    Custom(String),
+    Custom,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Term {
     field: Field,
+    /// The custom columns with the name of the field. A column can have the name of a built-in field.
+    columns: Vec<i64>,
     value: String,
-    ascii: bool,
-    has_i: bool,
-    has_k: bool,
-    probe: Option<u8>,
     exact: bool,
     negate: bool,
 }
 
-pub struct Context<'a> {
-    pub columns: &'a [(i64, String)],
+pub struct Context {
     pub now: i64,
 }
 
 impl Query {
-    pub fn parse(input: &str) -> Query {
-        if input.trim().is_empty() {
-            return Query { any: Vec::new() };
-        }
+    /// `columns` holds the id of each custom column with its name from `column_name`.
+    pub fn parse(input: &str, columns: &[(i64, String)]) -> Query {
         let mut any = vec![Vec::new()];
         let mut negate = false;
-        for word in words(input) {
+        let words = words(input);
+        for (at, word) in words.iter().enumerate() {
             if word.eq_ignore_ascii_case("or") {
                 any.push(Vec::new());
                 negate = false;
@@ -73,47 +69,19 @@ impl Query {
             if word.eq_ignore_ascii_case("and") {
                 continue;
             }
-            if word.eq_ignore_ascii_case("not") {
+            // Before a plain word, "not" is a word too, as in the title "Why I Am Not a Christian".
+            if word.eq_ignore_ascii_case("not")
+                && let Some(next) = words[at + 1..].iter().find(|w| !w.eq_ignore_ascii_case("not"))
+                && (next.starts_with('-') && next.len() > 1 || named(next).is_some_and(|(_, value)| !value.is_empty() || Term::parse(next, columns).field != Field::Any))
+            {
                 negate = !negate;
                 continue;
             }
             let (minus, word) = word.strip_prefix('-').filter(|w| !w.is_empty()).map_or((false, word.as_str()), |w| (true, w));
-            let (field_name, value) = match word.split_once(':') {
-                Some((field, value)) if !field.is_empty() && !field.contains('"') => (Some(field.to_lowercase()), value),
-                _ => (None, word),
-            };
-            let (exact, value) = value.strip_prefix('=').map_or((false, value), |v| (true, v));
-            let value = value.trim_matches('"').to_lowercase();
-            let ascii = value.is_ascii();
-            let has_i = value.as_bytes().contains(&b'i');
-            let has_k = value.as_bytes().contains(&b'k');
-            let probe = if ascii {
-                None
-            } else {
-                value.as_bytes().iter().copied().find(|&b| b < 0x80 && b != b'i' && b != b'k')
-            };
-            let field = match field_name.as_deref() {
-                None => Field::Any,
-                Some("title") => Field::Title,
-                Some("author" | "authors") => Field::Author,
-                Some("series") => Field::Series,
-                Some("tag" | "tags") => Field::Tag,
-                Some("format") => Field::Format,
-                Some("shelf") => Field::Shelf,
-                Some("translator") => Field::Translator,
-                Some("rating") => Field::Rating(parse_cmp(&value)),
-                Some("is" | "status") => Field::Status(match value.as_str() {
-                    "unread" => Some(StatusAsk::Unread),
-                    "reading" => Some(StatusAsk::Reading),
-                    "want" => Some(StatusAsk::Want),
-                    "finished" | "read" => Some(StatusAsk::Finished),
-                    _ => None,
-                }),
-                Some("added") => Field::Added(since(&value)),
-                Some(_) => Field::Custom(field_name.unwrap()),
-            };
+            let mut term = Term::parse(word, columns);
+            term.negate = negate ^ minus;
             if let Some(terms) = any.last_mut() {
-                terms.push(Term { field, value, ascii, has_i, has_k, probe, exact, negate: negate ^ minus });
+                terms.push(term);
             }
             negate = false;
         }
@@ -133,20 +101,60 @@ impl Query {
     pub fn matches(&self, book: &BookRow, cx: &Context) -> bool {
         self.any.is_empty() || self.any.iter().any(|terms| terms.iter().all(|t| t.matches(book, cx) != t.negate))
     }
+
+    /// The first moment after `since` at which one of the books gets too old for an `added:` term.
+    pub fn changes_at(&self, books: &[BookRow], since: i64) -> Option<i64> {
+        let spans = self.any.iter().flatten().filter_map(|t| if let Field::Added(span) = t.field { span } else { None });
+        spans.flat_map(|span| books.iter().map(move |b| b.added.saturating_add(span).saturating_add(1))).filter(|&at| at > since).min()
+    }
 }
 
 impl Term {
+    fn parse(word: &str, columns: &[(i64, String)]) -> Term {
+        let (name, rest) = named(word).unwrap_or(("", word));
+        let name = fold(name);
+        let columns: Vec<i64> = columns.iter().filter(|(_, column)| *column == name).map(|(id, _)| *id).collect();
+        let (exact, value) = asked(rest);
+        let field = match name.as_str() {
+            "title" => Field::Title,
+            "author" | "authors" => Field::Author,
+            "series" => Field::Series,
+            "tag" | "tags" => Field::Tag,
+            "format" => Field::Format,
+            "shelf" => Field::Shelf,
+            "translator" => Field::Translator,
+            "rating" if !value.is_empty() => Field::Rating(parse_cmp(&value)),
+            "is" | "status" if !value.is_empty() => Field::Status(match value.as_str() {
+                "unread" => Some(StatusAsk::Unread),
+                "reading" => Some(StatusAsk::Reading),
+                "want" => Some(StatusAsk::Want),
+                "finished" | "read" => Some(StatusAsk::Finished),
+                _ => None,
+            }),
+            "added" if !value.is_empty() => Field::Added(since(&value)),
+            _ if !columns.is_empty() => Field::Custom,
+            _ => {
+                let (exact, value) = asked(word);
+                return Term { field: Field::Any, columns, value, exact, negate: false };
+            }
+        };
+        Term { field, columns, value, exact, negate: false }
+    }
+
     fn cost(&self) -> u8 {
         match self.field {
             Field::Rating(_) | Field::Status(_) | Field::Added(_) => 0,
             Field::Format | Field::Shelf => 1,
             Field::Title | Field::Author | Field::Series | Field::Translator => 2,
-            Field::Tag | Field::Custom(_) => 3,
+            Field::Tag | Field::Custom => 3,
             Field::Any => 4,
         }
     }
 
     fn matches(&self, book: &BookRow, cx: &Context) -> bool {
+        if self.columns.iter().any(|id| book.custom.get(id).is_some_and(|v| self.text(v))) {
+            return true;
+        }
         match &self.field {
             Field::Any => {
                 self.text(&book.title)
@@ -180,26 +188,12 @@ impl Term {
                 None => false,
             },
             Field::Added(span) => span.is_some_and(|span| cx.now.saturating_sub(book.added) <= span),
-            Field::Custom(name) => cx.columns.iter().find(|(_, column)| column == name).is_some_and(|(id, _)| book.custom.get(id).is_some_and(|v| self.text(v))),
+            Field::Custom => false,
         }
     }
 
     fn text(&self, field: &str) -> bool {
-        if self.exact {
-            if self.ascii {
-                if field.len() == self.value.len() && field.as_bytes().eq_ignore_ascii_case(self.value.as_bytes()) {
-                    return true;
-                }
-                if !has_special_ascii_lower(field.as_bytes(), self.has_i, self.has_k) {
-                    return false;
-                }
-            } else if field.is_ascii() {
-                return false;
-            }
-            field.to_lowercase() == self.value
-        } else {
-            contains_ci_prepared(field, &self.value, self.ascii, self.has_i, self.has_k, self.probe)
-        }
+        if self.exact { fold(field) == self.value } else { contains_ci(field, &self.value) }
     }
 }
 
@@ -224,137 +218,37 @@ pub fn fold_char(c: char, out: &mut String) {
     }
 }
 
-/// Only two non-ASCII code points in all of Unicode produce an ASCII byte under `.to_lowercase()`:
-/// `'İ'` (U+0130, `C4 B0` -> `"i\u{307}"`) and `'K'` (U+212A, `E2 84 AA` -> `"k"`).
-#[inline]
-pub(crate) fn has_special_ascii_lower(hay: &[u8], has_i: bool, has_k: bool) -> bool {
-    if has_i {
-        let mut pos = 1;
-        while pos < hay.len() {
-            let Some(rel) = find_byte(&hay[pos..], 0xB0) else { break };
-            let at = pos + rel;
-            if hay[at - 1] == 0xC4 {
-                return true;
-            }
-            pos = at + 1;
-        }
-    }
-    if has_k {
-        let mut pos = 2;
-        while pos < hay.len() {
-            let Some(rel) = find_byte(&hay[pos..], 0xAA) else { break };
-            let at = pos + rel;
-            if hay[at - 2] == 0xE2 && hay[at - 1] == 0x84 {
-                return true;
-            }
-            pos = at + 1;
-        }
-    }
-    false
+/// The name of a custom column in a query: "Lent to" is `lent-to`.
+pub fn column_name(name: &str) -> String {
+    fold(name).replace(' ', "-")
 }
 
-#[inline]
-fn starts_with_ci_unicode(tail: &str, needle: &str) -> bool {
-    let tb = tail.as_bytes();
-    let nb = needle.as_bytes();
-    let mut i = 0;
-    let lim = tb.len().min(nb.len());
-    while i < lim && tb[i] < 0x80 && nb[i] < 0x80 {
-        if tb[i].to_ascii_lowercase() != nb[i] {
-            return false;
-        }
-        i += 1;
-    }
-    if i == nb.len() {
-        return true;
-    }
-    let mut h_chars = tail[i..].chars().flat_map(char::to_lowercase);
-    for nc in needle[i..].chars() {
-        match h_chars.next() {
-            Some(hc) if hc == nc => {}
-            _ => return false,
-        }
-    }
-    true
+/// Looks for a folded needle.
+pub fn contains_ci(haystack: &str, needle: &str) -> bool {
+    find_ascii_ci(haystack.as_bytes(), needle.as_bytes()).is_some() || fold(haystack).contains(needle)
 }
 
-#[inline]
-fn contains_ci_prepared(haystack: &str, needle: &str, needle_ascii: bool, has_i: bool, has_k: bool, probe: Option<u8>) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let h = haystack.as_bytes();
-    if needle_ascii {
-        if find_ascii_ci(h, needle.as_bytes()).is_some() {
-            return true;
-        }
-        if !has_special_ascii_lower(h, has_i, has_k) {
-            return false;
-        }
-        return haystack.to_lowercase().contains(needle);
-    }
-    if haystack.is_ascii() {
-        return false;
-    }
-    if let Some(p) = probe
-        && find_byte2(h, p, p.to_ascii_uppercase()).is_none()
-    {
-        return false;
-    }
-    // Greek final sigma (`Σ` -> `ς` at word end) is context-sensitive; fall back only if `Σ` (`CE A3`) is present.
-    if find_byte(h, 0xCE).is_some() && haystack.contains('Σ') {
-        return haystack.to_lowercase().contains(needle);
-    }
-    let nb = needle.as_bytes();
-    let first = nb[0];
-    if first < 0x80 && first != b'i' && first != b'k' {
-        let hi = first.to_ascii_uppercase();
-        let mut pos = 0;
-        while pos < h.len() {
-            let Some(rel) = find_byte2(&h[pos..], first, hi) else { return false };
-            pos += rel;
-            if starts_with_ci_unicode(&haystack[pos..], needle) {
-                return true;
-            }
-            pos += 1;
-        }
-        return false;
-    }
-    if first >= 0x80 {
-        for (pos, ch) in haystack.char_indices() {
-            if !ch.is_ascii() && starts_with_ci_unicode(&haystack[pos..], needle) {
-                return true;
-            }
-        }
-        return false;
-    }
-    haystack.to_lowercase().contains(needle)
+/// The two sides of a `field:value` term.
+fn named(word: &str) -> Option<(&str, &str)> {
+    word.split_once(':').filter(|(name, _)| !name.is_empty() && !name.contains('"'))
 }
 
-pub fn contains_ci(haystack: &str, needle: &str, needle_ascii: bool) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle_ascii {
-        let n = needle.as_bytes();
-        let has_i = n.contains(&b'i');
-        let has_k = n.contains(&b'k');
-        contains_ci_prepared(haystack, needle, true, has_i, has_k, None)
-    } else {
-        let probe = needle.as_bytes().iter().copied().find(|&b| b < 0x80 && b != b'i' && b != b'k');
-        contains_ci_prepared(haystack, needle, false, false, false, probe)
-    }
+/// Reads `=` and the quotation marks of a value.
+fn asked(value: &str) -> (bool, String) {
+    let (exact, value) = value.strip_prefix('=').map_or((false, value), |v| (true, v));
+    (exact, fold(value.trim_matches('"')))
 }
 
-fn words(input: &str) -> Vec<String> {
+/// Splits a query at its spaces. A phrase in straight or curly quotation marks is one word, with straight marks.
+pub fn words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
     for c in input.chars() {
         match c {
-            '"' => {
+            '"' | '“' | '”' | '„' => {
                 quoted = !quoted;
-                word.push(c);
+                word.push('"');
             }
             c if c.is_whitespace() && !quoted => {
                 if !word.is_empty() {
@@ -419,8 +313,12 @@ mod tests {
     }
 
     fn hit(query: &str) -> bool {
-        let columns = [(7, "source".to_string())];
-        Query::parse(query).matches(&book(), &Context { columns: &columns, now: 1_000_000 + 10 * DAY })
+        finds(&book(), query)
+    }
+
+    fn finds(book: &BookRow, query: &str) -> bool {
+        let columns = [(6, "source"), (7, "source"), (8, "format")].map(|(id, name)| (id, name.to_string()));
+        Query::parse(query, &columns).matches(book, &Context { now: 1_000_000 + 10 * DAY })
     }
 
     #[test]
@@ -440,6 +338,7 @@ mod tests {
         assert!(hit("tag:=sea"));
         assert!(hit("shelf:sea format:epub"));
         assert!(hit(r#"source:"standard ebooks""#));
+        assert!(hit("source:“standard ebooks” “moby-dick”") && !hit("“sea moby”"));
         assert!(!hit("source:gutenberg"));
     }
 
@@ -450,8 +349,40 @@ mod tests {
         assert!(hit("not not tag:sea"));
         assert!(hit("not -tag:sea"));
         assert!(hit("not or tag:sea"));
+        assert!(hit("not lent-to:anna") && finds(&BookRow::default(), "not tag:"));
         assert!(hit("author:tolstoy or author:melville"));
         assert!(!hit("author:tolstoy or tag:poetry"));
+    }
+
+    #[test]
+    fn a_title_finds_its_book_as_it_is_written() {
+        for title in ["Why I Am Not a Christian", "Not Without Laughter", "Love Me Not - A Novel", "Not Yet: A Memoir", "Sapiens: A Brief History", "Status: Unknown", "Gulliver’s Travels"] {
+            let book = BookRow { title: title.into(), ..BookRow::default() };
+            assert!(finds(&book, title), "{title}");
+            assert!(finds(&book, &title.to_lowercase().replace('’', "'")), "{title}");
+            assert!(!finds(&book, &format!("{title} Tolstoy")), "{title}");
+        }
+        assert!(finds(&BookRow { title: "To Be or Not to Be".into(), ..BookRow::default() }, "to be or not to be"));
+        assert!(!hit("sapiens:sea"));
+    }
+
+    #[test]
+    fn columns_with_the_same_name_are_all_searched() {
+        let book = BookRow { custom: [(7, "Gutenberg".to_string()), (8, "Hardcover".to_string())].into(), ..book() };
+        assert!(finds(&book, "source:gutenberg") && finds(&book, "format:hardcover") && finds(&book, "format:epub"));
+        assert!(!finds(&book, "-source:gutenberg") && !finds(&book, "format:mobi"));
+        assert_eq!(column_name("Übersetzt von"), "ubersetzt-von");
+    }
+
+    #[test]
+    fn accents_and_apostrophes_find_their_plain_forms() {
+        for author in ["Charlotte Brontë O’Neill", "Charlotte Bronte\u{308} O'Neill"] {
+            let book = BookRow { author: author.into(), ..BookRow::default() };
+            for query in ["bronte", "author:Brontë", "author:bronte\u{308}", "o'neill", "author:o’neill", "author:=\"charlotte bronte o'neill\""] {
+                assert!(finds(&book, query), "{author}: {query}");
+            }
+            assert!(!finds(&book, "-author:bronte"));
+        }
     }
 
     #[test]
@@ -464,24 +395,23 @@ mod tests {
 
     #[test]
     fn case_insensitive_contains_handles_ascii_and_unicode() {
-        assert!(contains_ci("Herman Melville", "melville", true));
-        assert!(contains_ci("Moby-Dick", "", true));
-        assert!(!contains_ci("short", "longer than haystack", true));
-        assert!(contains_ci("aaab", "aab", true));
-        assert!(contains_ci("Charlotte Brontë", "brontë", false));
-        assert!(contains_ci("CHARLOTTE BRONTË", "brontë", false));
-        assert!(!contains_ci("Herman Melville", "brontë", false));
-        assert!(contains_ci("Über", "über", false));
-        assert!(contains_ci("ÜBER", "über", false));
-        assert!(contains_ci("İstanbul", "i", true));
-        assert!(contains_ci("Kelvin", "k", true));
-        assert!(contains_ci("ΟΔΥΣΣΕΥΣ", "οδυσσευς", false));
-        assert!(contains_ci("“Call me Ishmael”—he said.", "ishmael", true));
+        assert!(contains_ci("Herman Melville", "melville"));
+        assert!(contains_ci("Moby-Dick", ""));
+        assert!(!contains_ci("short", "longer than haystack"));
+        assert!(contains_ci("aaab", "aab"));
+        assert!(contains_ci("CHARLOTTE BRONTË", &fold("brontë")));
+        assert!(!contains_ci("Herman Melville", &fold("brontë")));
+        assert!(contains_ci("Über", &fold("über")));
+        assert!(contains_ci("İstanbul", "i"));
+        assert!(contains_ci("Kelvin", "k"));
+        assert!(contains_ci("ΟΔΥΣΣΕΥΣ", &fold("οδυσσευς")));
+        assert!(contains_ci("“Call me Ishmael”—he said.", "\"call me ishmael\""));
+        assert!(contains_ci("Two\nlines", "two lines"));
         for pad in 0..20 {
             let hay = format!("{}AbCdEfGh{}", "x".repeat(pad), "y".repeat(20 - pad));
-            assert!(contains_ci(&hay, "abcdefgh", true), "pad={pad}");
-            assert!(contains_ci(&hay, "ef", true), "pad={pad}");
-            assert!(!contains_ci(&hay, "abcdefgz", true), "pad={pad}");
+            assert!(contains_ci(&hay, "abcdefgh"), "pad={pad}");
+            assert!(contains_ci(&hay, "ef"), "pad={pad}");
+            assert!(!contains_ci(&hay, "abcdefgz"), "pad={pad}");
         }
     }
 }

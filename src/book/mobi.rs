@@ -2,7 +2,8 @@
 //! whose next records hold one long run of HTML, compressed a record at a time.
 
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta, TocEntry};
+use super::{Book, Chapter, ImageStore, Meta, TocEntry, read_parts, sheets, unread, year};
+use crate::hash::FastMap;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,14 +25,21 @@ fn be32(data: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
+/// An entry of an index: its name and the numbers of each of its tags.
+type Entry<'a> = (&'a str, FastMap<u8, Vec<usize>>);
+
 struct File<'a> {
     data: &'a [u8],
     starts: Vec<usize>,
     compression: usize,
     text_records: usize,
     utf8: bool,
+    version: usize,
     first_image: usize,
     huff: (usize, usize),
+    fragments: usize,
+    skeletons: usize,
+    language: usize,
     trailers: usize,
     name: String,
     exth: Vec<(u32, &'a [u8])>,
@@ -51,7 +59,8 @@ impl<'a> File<'a> {
         }
         let length = be32(head, 20).unwrap_or(0);
         let word = |at: usize| be32(head, at).filter(|_| at + 4 <= 16 + length);
-        let name = word(84).zip(word(88)).and_then(|(at, len)| head.get(at..at + len)).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+        let utf8 = word(28) == Some(65001);
+        let name = word(84).zip(word(88)).and_then(|(at, len)| head.get(at..at + len)).map(|n| label(n, utf8)).unwrap_or_default();
         let mut exth = Vec::new();
         let at = 16 + length;
         if word(128).is_some_and(|flags| flags & 0x40 != 0) && head.get(at..at + 4) == Some(b"EXTH") {
@@ -67,9 +76,13 @@ impl<'a> File<'a> {
             data,
             compression: be16(head, 0).ok_or_else(bad)?,
             text_records: be16(head, 8).ok_or_else(bad)?,
-            utf8: word(28) == Some(65001),
+            utf8,
+            version: word(36).unwrap_or(0),
             first_image: word(108).unwrap_or(NO_RECORD),
             huff: (word(112).unwrap_or(0), word(116).unwrap_or(0)),
+            fragments: word(248).unwrap_or(NO_RECORD),
+            skeletons: word(252).unwrap_or(NO_RECORD),
+            language: word(92).unwrap_or(0) & 0xFF,
             trailers: if length >= 0xE4 { be16(head, 0xF2).unwrap_or(0) } else { 0 },
             starts,
             name,
@@ -83,7 +96,7 @@ impl<'a> File<'a> {
     }
 
     fn exth(&self, kind: u32) -> impl Iterator<Item = String> + '_ {
-        self.exth.iter().filter(move |(k, _)| *k == kind).map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+        self.exth.iter().filter(move |(k, _)| *k == kind).map(|(_, value)| label(value, self.utf8))
     }
 
     fn text(&self) -> Result<Vec<u8>, String> {
@@ -101,6 +114,100 @@ impl<'a> File<'a> {
         }
         Ok(out)
     }
+
+    fn index(&self, number: usize) -> Option<Vec<Entry<'a>>> {
+        let first = self.record(number).filter(|r| r.starts_with(b"INDX"))?;
+        let at = be32(first, 4)?;
+        let (size, controls) = (be32(first, at + 4)?, be32(first, at + 8)?);
+        let table = first.get(at..at + size).filter(|t| t.starts_with(b"TAGX"))?.get(12..)?;
+        let mut entries = Vec::new();
+        for i in 1..=be32(first, 24)? {
+            let record = self.record(number + i)?;
+            let places = be32(record, 20)? + 4;
+            for n in 0..be32(record, 24)? {
+                let entry = record.get(be16(record, places + 2 * n)?..)?;
+                let (name, numbers) = entry.get(1..)?.split_at_checked(*entry.first()? as usize)?;
+                entries.push((std::str::from_utf8(name).ok()?, tags(table, controls, numbers)?));
+            }
+        }
+        Some(entries)
+    }
+
+    /// The text of a KF8 file with each page in one piece. The file holds the outer tags of a page first, and then
+    /// the fragments that go inside them. A page whose table is damaged stays as it is stored.
+    fn joined(&self, text: &[u8]) -> Option<Vec<u8>> {
+        let mut fragments = self.index(self.fragments)?.into_iter();
+        let mut out = Vec::with_capacity(text.len());
+        for (_, skeleton) in self.index(self.skeletons)? {
+            let count = *skeleton.get(&1)?.first()?;
+            let &[start, length, ..] = skeleton.get(&6)?.as_slice() else { return None };
+            if start != out.len() {
+                return None;
+            }
+            let mut end = start + length;
+            let mut page = Some(text.get(start..end)?.to_vec());
+            for (name, fragment) in fragments.by_ref().take(count) {
+                let length = *fragment.get(&6)?.get(1)?;
+                let part = text.get(end..end + length)?;
+                end += length;
+                let at = name.parse::<usize>().ok().and_then(|at| at.checked_sub(start));
+                page = page.zip(at).filter(|(page, at)| page.get(..*at).is_some_and(|before| !in_tag(before))).map(|(mut page, at)| {
+                    page.splice(at..at, part.iter().copied());
+                    page
+                });
+            }
+            out.extend(page.as_deref().unwrap_or(&text[start..end]));
+        }
+        out.extend(&text[out.len()..]);
+        Some(out)
+    }
+}
+
+fn in_tag(before: &[u8]) -> bool {
+    before.iter().rev().find(|b| matches!(b, b'<' | b'>')) == Some(&b'<')
+}
+
+/// The numbers of each tag of an index entry. The first bytes of the entry say how many numbers each tag has.
+fn tags(table: &[u8], controls: usize, entry: &[u8]) -> Option<FastMap<u8, Vec<usize>>> {
+    let (mut control, mut at) = (0, controls);
+    let mut counts = Vec::new();
+    for tag in table.chunks_exact(4) {
+        let (name, each, mask) = (tag[0], tag[1] as usize, tag[2]);
+        if tag[3] == 1 {
+            control += 1;
+            continue;
+        }
+        let bits = entry.get(control)? & mask;
+        if bits == mask && mask.count_ones() > 1 {
+            // All bits set: the size of the numbers in bytes comes first.
+            counts.push((name, usize::MAX, number(entry, &mut at)?));
+        } else if bits != 0 {
+            counts.push((name, (bits >> mask.trailing_zeros()) as usize * each, usize::MAX));
+        }
+    }
+    let mut found = FastMap::default();
+    for (name, count, size) in counts {
+        let (from, mut numbers) = (at, Vec::new());
+        while numbers.len() < count && at - from < size {
+            numbers.push(number(entry, &mut at)?);
+        }
+        found.insert(name, numbers);
+    }
+    Some(found)
+}
+
+/// A number in groups of seven bits. The last group has its high bit set.
+fn number(entry: &[u8], at: &mut usize) -> Option<usize> {
+    let mut value = 0;
+    for _ in 0..5 {
+        let byte = *entry.get(*at)? as usize;
+        *at += 1;
+        value = value << 7 | (byte & 0x7F);
+        if byte & 0x80 != 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// How many bytes at the end of a text record are not text. Each set bit of `flags` above the
@@ -266,42 +373,57 @@ impl Huff {
 pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let file = File::parse(&bytes)?;
     let raw = file.text()?;
-    // In a KF8 file the style sheets follow the text in the same stream; a table says where.
-    let flow = (0..file.starts.len()).filter_map(|i| file.record(i)).find(|r| r.starts_with(b"FDST")).and_then(|fdst| be32(fdst, be32(fdst, 4)? + 4));
-    let kf8 = flow.is_some();
-    let (body, sheets) = raw.split_at(flow.unwrap_or(raw.len()).min(raw.len()));
+    // In a KF8 file the style sheets follow the text in the same stream; a table says where each one is.
+    // A file with an old copy and a KF8 copy of the book has this table too, but only the old copy, which is first, is read.
+    let table = (0..file.starts.len()).filter_map(|i| file.record(i)).find(|r| file.version == 8 && r.starts_with(b"FDST"));
+    let flow = |number: u32| {
+        let at = be32(table?, 4)? + 8 * number as usize;
+        Some((be32(table?, at)?, be32(table?, at + 4)?))
+    };
+    let end = flow(0).map(|(_, end)| end);
+    let kf8 = end.is_some();
+    let body = &raw[..end.unwrap_or(raw.len()).min(raw.len())];
+    let joined = if kf8 { file.joined(body) } else { None };
+    let body = joined.as_deref().unwrap_or(body);
     let text = decode_bytes(body, file.utf8);
     let valid_utf8 = file.utf8 && matches!(text, Cow::Borrowed(_));
-    let styles = if sheets.is_empty() { html::Styles::default() } else { html::Styles::parse(&decode_bytes(sheets, file.utf8)) };
     let first = |kind: u32| file.exth(kind).next().unwrap_or_default();
     let meta = Meta {
         title: Some(first(EXTH_TITLE)).filter(|t| !t.is_empty()).unwrap_or_else(|| file.name.clone()),
         author: file.exth(EXTH_AUTHOR).collect::<Vec<_>>().join(", "),
         description: html::squash(&html::blocks(&first(EXTH_DESCRIPTION)).blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ")),
-        published: first(EXTH_DATE).chars().take(4).collect(),
-        language: first(EXTH_LANGUAGE),
+        published: year(&first(EXTH_DATE)),
+        language: Some(first(EXTH_LANGUAGE)).filter(|l| !l.is_empty()).unwrap_or_else(|| match file.language {
+            // The low byte of a Windows locale. A language that is not English must not be hyphenated as English.
+            0 => "",
+            9 => "en",
+            _ => "und",
+        }.to_string()),
         tags: file.exth(EXTH_SUBJECT).collect(),
         ..Meta::default()
     };
     let cover = file.exth.iter().find(|(kind, _)| *kind == EXTH_COVER).and_then(|(_, value)| be32(value, 0)).and_then(|at| file.record(file.first_image.checked_add(at)?));
-    let ranges = parts(&text, kf8);
-    let read: Vec<(usize, html::Parsed)> = if ranges.len() >= 4 {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(ranges.len()).min(8);
-        let chunk = ranges.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = ranges
-                .chunks(chunk)
-                .map(|part| scope.spawn(|| part.iter().map(|&(from, to)| (from, html::read_with(&text[from..to], &styles, |name| name))).collect::<Vec<_>>()))
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
-    } else {
-        ranges.into_iter().map(|(from, to)| (from, html::read_with(&text[from..to], &styles, |name| name))).collect()
-    };
+    let base = if kf8 { html::Styles::parse_kf8("") } else { html::Styles::mobi7() };
+    let sheet_named: fn(&str, &str) -> String = |_, address| address.to_string();
+    let pages: Vec<(usize, &str, Vec<String>)> = parts(&text, kf8)
+        .into_iter()
+        .map(|(from, to)| (from, &text[from..to], if kf8 { sheets::linked(&text[from..to], "", sheet_named, &base) } else { Vec::new() }))
+        .collect();
+    let styles = sheets::styles(pages.iter().map(|(.., linked)| linked.as_slice()), sheet_named, &base, |name| {
+        let (from, to) = flow(u32::from_str_radix(name.strip_prefix("kindle:flow:")?.split('?').next()?, 32).ok()?)?;
+        Some(decode_bytes(raw.get(from..to)?, file.utf8).into_owned())
+    });
+    let parsed = read_parts(&pages, |(_, page, linked)| html::read_with(page, &styles[linked.as_slice()], |name| name));
+    let read: Vec<(usize, html::Parsed)> = pages.iter().zip(parsed).map(|((from, page, _), parsed)| (*from, parsed.unwrap_or_else(|| {
+        let mut gap = unread();
+        gap.ends = vec![page.len()];
+        gap
+    }))).collect();
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     let images = ImageStore::mobi(file.first_image, file.starts.iter().map(|&s| s as u64).collect(), bytes.len() as u64);
-    // An old file has no style sheet and indents its paragraphs, as Mobipocket did.
-    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), images, indented: !kf8 || usual.indented, ..Book::default() };
+    // Mobipocket indents each paragraph that does not say otherwise.
+    let indented = if kf8 { usual.indented } else { !mostly_flat(read.iter().flat_map(|(_, parsed)| &parsed.blocks)) };
+    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), images, indented, ..Book::default() };
 
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for (from, mut parsed) in read {
@@ -312,7 +434,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         for block in &mut parsed.blocks {
             block.image = block.image.take().and_then(|src| record(&src));
         }
-        placed.extend(parsed.starts.iter().map(|s| (from + s, book.chapters.len())));
+        placed.extend(parsed.ends.iter().map(|end| (from + end, book.chapters.len())));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
     }
     if kf8 {
@@ -335,7 +457,8 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         decoded_offsets(body, file.utf8, wanted)
     };
     let find = |filepos: usize| {
-        let at = placed.partition_point(|(start, _)| *start <= *shifted.get(&filepos).unwrap_or(&filepos)).checked_sub(1)?;
+        let filepos = *shifted.get(&filepos).unwrap_or(&filepos);
+        let at = placed.partition_point(|(end, _)| *end <= filepos).min(placed.len().checked_sub(1)?);
         let chapter = placed[at].1;
         Some((chapter, at - placed.partition_point(|(_, c)| *c < chapter)))
     };
@@ -350,12 +473,27 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     Ok(book)
 }
 
+/// Whether most of the text stands in paragraphs that ask for no indent.
+fn mostly_flat<'a>(blocks: impl Iterator<Item = &'a html::Block>) -> bool {
+    let (mut flat, mut all) = (0, 0);
+    for block in blocks.filter(|block| block.kind == html::Kind::Para) {
+        all += block.text.len();
+        flat += if block.unindented { block.text.len() } else { 0 };
+    }
+    2 * flat > all
+}
+
 fn decode_bytes(bytes: &[u8], utf8: bool) -> Cow<'_, str> {
     if utf8 {
         String::from_utf8_lossy(bytes)
     } else {
         encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0
     }
+}
+
+/// A name in the header. Accents that are valid UTF-8 are not Windows-1252 by chance.
+fn label(bytes: &[u8], utf8: bool) -> String {
+    decode_bytes(bytes, utf8 || std::str::from_utf8(bytes).is_ok()).into_owned()
 }
 
 fn win1252_extra(byte: u8) -> usize {
@@ -515,9 +653,14 @@ fn toc_links_at(text: &str, mut toc_at: usize) -> Vec<(String, usize)> {
                     out.push((html::squash(&title), at));
                 }
             }
-            Token::Text(raw) => {
+            Token::Tag(tag) if tag.name == "br" || html::is_block(&tag.name) => {
                 if let Some((_, title)) = &mut link {
-                    title.push_str(&html_escape::decode_html_entities(raw));
+                    title.push(' ');
+                }
+            }
+            Token::Text(raw) | Token::Literal(raw) => {
+                if let Some((_, title)) = &mut link {
+                    title.push_str(&html::decoded(raw));
                 }
             }
             _ => {}
@@ -531,17 +674,29 @@ mod tests {
     use super::*;
 
     fn mobi(records: &[&[u8]], trailers: u16, codepage: u32) -> Vec<u8> {
-        let mut head = vec![0u8; 16 + 232];
+        mobi_about(records, trailers, codepage, b"Title", &[])
+    }
+
+    fn mobi_about(records: &[&[u8]], trailers: u16, codepage: u32, name: &[u8], exth: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut head = vec![0u8; 16 + 264];
         head[0..2].copy_from_slice(&1u16.to_be_bytes());
         head[8..10].copy_from_slice(&(records.len() as u16).to_be_bytes());
         head[16..20].copy_from_slice(b"MOBI");
-        head[20..24].copy_from_slice(&232u32.to_be_bytes());
+        head[20..24].copy_from_slice(&264u32.to_be_bytes());
         head[28..32].copy_from_slice(&codepage.to_be_bytes());
-        head[84..88].copy_from_slice(&248u32.to_be_bytes());
-        head[88..92].copy_from_slice(&5u32.to_be_bytes());
+        head[88..92].copy_from_slice(&(name.len() as u32).to_be_bytes());
         head[108..112].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
         head[0xF2..0xF4].copy_from_slice(&trailers.to_be_bytes());
-        head.extend(b"Title");
+        if !exth.is_empty() {
+            head[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+            head.extend([b"EXTH".as_slice(), &[0; 4], &(exth.len() as u32).to_be_bytes()].concat());
+            for (kind, value) in exth {
+                head.extend([&kind.to_be_bytes(), &(value.len() as u32 + 8).to_be_bytes(), *value].concat());
+            }
+        }
+        let name_at = head.len() as u32;
+        head[84..88].copy_from_slice(&name_at.to_be_bytes());
+        head.extend(name);
         let all: Vec<&[u8]> = std::iter::once(head.as_slice()).chain(records.iter().copied()).collect();
         let mut out = vec![0u8; 78 + 8 * all.len()];
         out[60..68].copy_from_slice(b"BOOKMOBI");
@@ -574,6 +729,24 @@ mod tests {
     }
 
     #[test]
+    fn a_link_opens_the_block_that_its_place_stands_in() {
+        let body = "<p><a filepos=0000000000>go</a></p><p>zero</p><h2><a name=\"c\"></a>Chapter</h2>It was dark.<div align=\"center\"><p>para</p>more</div><p><img recindex=\"1\"/>under it</p><mbp:pagebreak/><blockquote><p>part</p></blockquote>";
+        for (target, place) in [("<h2", (0, 2)), ("<a name", (0, 2)), ("It was", (0, 3)), ("<div", (0, 4)), ("<p>para", (0, 4)), ("more", (0, 5)), ("<p><img", (0, 6)), ("<img", (0, 6)), ("under", (0, 7)), ("<mbp", (1, 0)), ("<blockquote", (1, 0)), ("part", (1, 0))] {
+            let at = format!("filepos={:010}", body.find(target).unwrap());
+            let book = read(mobi(&[body.replacen("filepos=0000000000", &at, 1).as_bytes()], 0, 65001)).unwrap();
+            assert_eq!(book.chapters[0].blocks[0].links[0].to, Some(place), "{target}");
+        }
+    }
+
+    #[test]
+    fn an_old_book_indents_unless_its_paragraphs_say_no() {
+        let flat = "<p height=\"1em\" width=\"0pt\">A paragraph of text.</p>";
+        for (body, indented) in [(flat.to_string(), false), (format!("{flat}<p>One.</p>"), false), ("<p>A paragraph of text.</p>".into(), true), ("<p width=\"0pt\">Title</p><div>A paragraph of text.</div>".into(), true), ("<p width=\"1em\">One.</p>".into(), true)] {
+            assert_eq!(read(mobi(&[body.as_bytes()], 0, 65001)).unwrap().indented, indented, "{body}");
+        }
+    }
+
+    #[test]
     fn unpacks_palmdoc_compression() {
         let mut out = Vec::new();
         // "abc", then a copy of 3 bytes from 3 back, a space joined to "d", and two literals.
@@ -591,6 +764,26 @@ mod tests {
     }
 
     #[test]
+    fn a_kf8_page_gets_only_the_style_sheets_it_links() {
+        let page = |sheets: &str| format!("<html><head>{sheets}</head><body></body></html><p class='x'>One</p><p class='y'>Two</p>");
+        let link = |number: usize| format!("<link href='kindle:flow:000{number}?mime=text/css' rel='stylesheet' type='text/css'/>");
+        let text = [page(&link(1)), page(&link(2)), page(&link(3)), page("")].concat();
+        let flows = [text.as_str(), ".x { font-style: italic }", ".x { text-align: center } .y { display: none }", "@import url(kindle:flow:0001?mime=text/css); .x { text-align: center }"];
+        let book = read(kf8(&flows, &[])).unwrap();
+        let looks: Vec<_> = book.chapters.iter().map(|c| (c.blocks.len(), !c.blocks[0].marks.is_empty(), c.blocks[0].align == html::Align::Center)).collect();
+        assert_eq!(looks, [(2, true, false), (1, false, true), (2, true, true), (2, false, false)]);
+    }
+
+    #[test]
+    fn a_kf8_book_gets_the_rules_for_its_kind() {
+        let link = |media: &str| format!("<link href='kindle:flow:0001?mime=text/css' rel='stylesheet' media='{media}'/>");
+        let page = |media: &str| format!("<html><head>{}</head><body><p class='new'>New</p><p class='old'>Old</p></body></html>", link(media));
+        let text = [page(""), page("amzn-kf8"), page("amzn-mobi")].concat();
+        let book = read(kf8(&[&text, "@media amzn-kf8 { .old { display: none } } @media amzn-mobi { .new { display: none } }"], &[])).unwrap();
+        let texts: Vec<Vec<&str>> = book.chapters.iter().map(|c| c.blocks.iter().map(|b| b.text.as_str()).collect()).collect();
+        assert_eq!(texts, [vec!["New"], vec!["New"], vec!["New", "Old"]]);
+    }
+    #[test]
     fn picture_sources_name_a_record() {
         assert_eq!(record("recindex:00012").as_deref(), Some("recindex:12"));
         assert_eq!(record("kindle:embed:000C?mime=image/jpg").as_deref(), Some("recindex:12"));
@@ -599,11 +792,11 @@ mod tests {
 
     #[test]
     fn reads_the_contents_page_the_guide_points_to() {
-        let body = "<p>one</p><mbp:pagebreak/><p><a filepos=0000000009>Chapter <i>One</i></a></p><p><a filepos=15>Two</a></p><mbp:pagebreak/>";
+        let body = "<p>one</p><mbp:pagebreak/><p><a filepos=0000000009>Chapter <i>One</i></a></p><p><a filepos=15>Two<br/>Three</a></p><mbp:pagebreak/>";
         let at = 80 + body.find("<p><a").unwrap();
         let guide = format!("{:<80}", format!("<guide><reference type=\"toc\" filepos={at:010} /></guide>"));
         let text = format!("{guide}{body}<p>after</p>");
-        assert_eq!(toc_links(&text), [("Chapter One".to_string(), 9), ("Two".to_string(), 15)]);
+        assert_eq!(toc_links(&text), [("Chapter One".to_string(), 9), ("Two Three".to_string(), 15)]);
     }
 
     #[test]
@@ -647,5 +840,166 @@ mod tests {
         lossy.extend_from_slice(mid);
         let lossy_book = read(mobi(&[&lossy], 0, 65001)).unwrap();
         assert_eq!(lossy_book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
+    }
+
+    #[test]
+    fn the_names_of_a_windows_1252_book_keep_their_accents() {
+        let read = |codepage: u32, name: &[u8], author: &[u8], about: &[u8]| {
+            let meta = read(mobi_about(&[b"<p>One</p>"], 0, codepage, name, &[(EXTH_AUTHOR, author), (EXTH_DESCRIPTION, about), (EXTH_SUBJECT, author)])).unwrap().meta;
+            (meta.title, meta.author.clone(), meta.description, meta.tags == [meta.author])
+        };
+        let expected = ("Les Misérables".to_string(), "Charlotte Brontë".to_string(), "“Reader” — I".to_string(), true);
+        assert_eq!(read(1252, b"Les Mis\xE9rables", b"Charlotte Bront\xEB", b"<p>\x93Reader\x94 \x97 I</p>"), expected);
+        for codepage in [1252, 65001] {
+            assert_eq!(read(codepage, "Les Misérables".as_bytes(), "Charlotte Brontë".as_bytes(), "<p>“Reader” — I</p>".as_bytes()), expected, "{codepage}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_an_old_and_a_kf8_copy_is_read_as_the_old_one() {
+        let guide = |at: usize| format!("<guide><reference type=\"toc\" filepos={at:010} /></guide>");
+        let body = |at: usize| format!("{}<p><a filepos={at:010}>Two</a></p><mbp:pagebreak/>", guide(guide(0).len()));
+        let text = format!("{}<p>There</p>", body(body(0).len()));
+        let table = [b"FDST".as_slice(), &12u32.to_be_bytes(), &1u32.to_be_bytes(), &0u32.to_be_bytes(), &80u32.to_be_bytes()].concat();
+        let mut file = mobi(&[text.as_bytes(), b"BOUNDARY", &table], 0, 65001);
+        // The second copy is not in the text records of the first.
+        let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
+        file[head + 9] = 1;
+        file[head + 39] = 6;
+        let book = read(file).unwrap();
+        assert_eq!(book.chapters.iter().map(|c| c.blocks[0].text.as_str()).collect::<Vec<_>>(), ["Two", "There"]);
+        assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((1, 0)));
+        assert_eq!((book.toc.len(), book.toc[0].chapter), (1, 1));
+    }
+
+    /// A KF8 file: its text and style sheets, the table of where each is, and other records after that.
+    fn kf8(flows: &[&str], records: &[Vec<u8>]) -> Vec<u8> {
+        let mut table = [b"FDST".as_slice(), &12u32.to_be_bytes(), &(flows.len() as u32).to_be_bytes()].concat();
+        let mut at = 0;
+        for flow in flows {
+            table.extend((at as u32).to_be_bytes());
+            at += flow.len();
+            table.extend((at as u32).to_be_bytes());
+        }
+        let text = flows.concat();
+        let all: Vec<&[u8]> = [text.as_bytes(), &table].into_iter().chain(records.iter().map(Vec::as_slice)).collect();
+        let mut file = mobi(&all, 0, 65001);
+        let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
+        // Only the first record is text.
+        file[head + 8..head + 10].copy_from_slice(&1u16.to_be_bytes());
+        file[head + 39] = 8;
+        if !records.is_empty() {
+            file[head + 248..head + 256].copy_from_slice(&[0, 0, 0, 5, 0, 0, 0, 3]);
+        }
+        file
+    }
+
+    /// The two records of an index with one control byte: its tags, and then its entries.
+    fn index(tags: &[[u8; 4]], entries: &[(String, u8, Vec<usize>)]) -> [Vec<u8>; 2] {
+        let head = |start: usize, count: usize| {
+            let mut head = [b"INDX".as_slice(), &[0; 188]].concat();
+            head[4..8].copy_from_slice(&192u32.to_be_bytes());
+            head[20..24].copy_from_slice(&(start as u32).to_be_bytes());
+            head[24..28].copy_from_slice(&(count as u32).to_be_bytes());
+            head
+        };
+        let tags = [tags.concat(), vec![0, 0, 0, 1]].concat();
+        let first = [head(0, 1), b"TAGX".to_vec(), (12 + tags.len() as u32).to_be_bytes().to_vec(), 1u32.to_be_bytes().to_vec(), tags].concat();
+        let (mut body, mut table) = (Vec::new(), b"IDXT".to_vec());
+        for (name, control, numbers) in entries {
+            table.extend((192 + body.len() as u16).to_be_bytes());
+            body.push(name.len() as u8);
+            body.extend(name.bytes());
+            body.push(*control);
+            for number in numbers {
+                body.extend([(number >> 14 & 0x7F) as u8, (number >> 7 & 0x7F) as u8, (number & 0x7F) as u8 | 0x80]);
+            }
+        }
+        [first, [head(192 + body.len(), entries.len()), body, table].concat()]
+    }
+
+    #[test]
+    fn the_fragments_of_a_kf8_page_go_inside_its_outer_tags() {
+        // Each page is its outer tags with "|" at the places of the fragments, and then the fragments.
+        let read_pages = |pages: &[(&str, &[&str])], shift: usize| {
+            let (mut stored, mut whole, mut skeletons, mut fragments) = (String::new(), String::new(), Vec::new(), Vec::new());
+            for (outer, parts) in pages {
+                let (start, length, count) = (stored.len(), outer.replace('|', "").len(), parts.len());
+                skeletons.push((format!("SKEL{:010}", skeletons.len()), 0b1010, vec![count, count, start, length, start, length]));
+                stored += &outer.replace('|', "");
+                let mut outer = outer.split('|');
+                whole += outer.next().unwrap();
+                for (part, after) in parts.iter().zip(outer) {
+                    fragments.push((format!("{:010}", whole.len() + shift), 0b1111, vec![0, skeletons.len() - 1, fragments.len(), 0, part.len()]));
+                    stored += part;
+                    whole += part;
+                    whole += after;
+                }
+            }
+            let tables = [index(&[[1, 1, 3, 0], [6, 2, 12, 0]], &skeletons), index(&[[2, 1, 1, 0], [3, 1, 2, 0], [4, 1, 4, 0], [6, 2, 8, 0]], &fragments)].concat();
+            let looks = |flows: &str, tables: &[Vec<u8>]| read(kf8(&[flows], tables)).unwrap().chapters.into_iter().map(|c| format!("{:?}", c.blocks)).collect::<Vec<_>>();
+            (looks(&stored, &tables), looks(&whole, &[]), looks(&stored, &[]))
+        };
+        let pages: [(&str, &[&str]); 4] = [
+            ("<html><head><title>é</title></head><body><blockquote>|</blockquote></body></html>", &["<p>Said.</p><p>Said again.</p>"]),
+            ("<html><body><h1>|</h1><ol>|</ol></body></html>", &["Steps", "<li>First</li><li>Second</li>"]),
+            ("<html><body><p>No fragments.</p></body></html>", &[]),
+            ("<html><body><div style=\"font-style: italic; text-align: center\">||</div></body></html>", &["<p>One</p>", "<p>Two</p>"]),
+        ];
+        let (joined, whole, apart) = read_pages(&pages, 0);
+        assert_eq!(joined, whole);
+        assert_ne!(joined, apart);
+        // A table that points into a tag or past the page does not change the text.
+        for shift in [1, 9000] {
+            let (joined, _, apart) = read_pages(&pages, shift);
+            assert_eq!(joined, apart, "{shift}");
+        }
+    }
+
+    #[test]
+    fn a_position_with_no_text_before_the_next_block_opens_that_block() {
+        let opens = |body: &str| {
+            let (before, after) = body.split_once('|').unwrap();
+            let link = |at: usize| format!("<guide><reference type=\"toc\" filepos={:010} /></guide><p><a filepos={at:010}>Go</a></p><mbp:pagebreak/>", 58);
+            let text = format!("{}{before}{after}", link(link(0).len() + before.len()));
+            assert_eq!(text.find("<p>"), Some(58));
+            let book = read(mobi(&[text.as_bytes()], 0, 65001)).unwrap();
+            let opened = |(chapter, block): (usize, usize)| book.chapters[chapter].blocks[block].text.clone();
+            let linked = book.chapters[0].blocks[0].links[0].to.map(opened);
+            assert_eq!(book.toc.first().map(|entry| opened((entry.chapter, entry.block))), linked);
+            linked.unwrap_or_default()
+        };
+        let end = "<p>The end.</p><mbp:pagebreak/>";
+        for wrapped in ["<h1>Two</h1>", "<div><h1>Two</h1></div>", "<a ></a> <h1>Two</h1>", "<blockquote><p>Two</p></blockquote>", "<mbp:pagebreak/><p>&nbsp;</p><h1>Two</h1>", "<p><img recindex=\"1\" alt=\"Two\"/></p>"] {
+            assert_eq!(opens(&format!("{end}|{wrapped}")), "Two", "{wrapped}");
+        }
+        assert_eq!(opens("<p>The end.</p><p>|<a></a></p><mbp:pagebreak/><h1>Two</h1>"), "Two");
+        assert_eq!(opens("<p>The end.</p>|<mbp:pagebreak/><h1>Two</h1>"), "Two");
+        assert_eq!(opens("<p>The |end.</p><h1>Two</h1>"), "The end.");
+        assert_eq!(opens("<p>The end.|<a></a></p><mbp:pagebreak/><h1>Two</h1>"), "The end.");
+        assert_eq!(opens("<p>The <i>end.</i>|</p><h1>Two</h1>"), "The end.");
+        assert_eq!(opens("|<img recindex=\"1\" alt=\"One\"/><h1>Two</h1>"), "One");
+        assert_eq!(opens("<h1>Two</h1><p>The end.</p>|<p></p>"), "The end.");
+    }
+
+    #[test]
+    fn a_position_before_the_first_block_opens_that_block() {
+        let body = "<html><body><div><p><a filepos=0000000006>Go</a></p></div></body></html>";
+        assert_eq!(read(mobi(&[body.as_bytes()], 0, 65001)).unwrap().chapters[0].blocks[0].links[0].to, Some((0, 0)));
+    }
+
+    #[test]
+    fn the_year_and_the_language_come_from_the_header() {
+        let about = |exth: &[(u32, &[u8])], locale: u8| {
+            let mut file = mobi_about(&[b"<p>One</p>"], 0, 65001, b"Title", exth);
+            let head = u32::from_be_bytes(file[78..82].try_into().unwrap()) as usize;
+            file[head + 94..head + 96].copy_from_slice(&[4, locale]);
+            read(file).unwrap().meta
+        };
+        for date in ["2010-03-15T00:00:00+00:00", "15 March 2010", "03/15/2010", "March 2010"] {
+            assert_eq!(about(&[(EXTH_DATE, date.as_bytes())], 0).published, "2010", "{date}");
+        }
+        assert_eq!(about(&[(EXTH_LANGUAGE, b"fr")], 9).language, "fr");
+        assert_eq!([0, 9, 12].map(|locale| about(&[(EXTH_LANGUAGE, b"")], locale).language), ["", "en", "und"]);
     }
 }

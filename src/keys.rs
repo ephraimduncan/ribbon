@@ -674,6 +674,8 @@ mod tests {
         let last = points[points.len() - 1];
         // The user can hold the button for some time before the release.
         (0..60).for_each(|_| { rt.frame(0.016); });
+        let marks = open(rt).reach.marks.clone();
+        assert!(marks.iter().all(|mark| rt.elements().iter().any(|e| e.path == mark.path())), "{marks:?}");
         rt.pointer_move(last.0 + 1.0, last.1);
         rt.frame(0.016);
         rt.pointer_up(last.0 + 1.0, last.1);
@@ -760,16 +762,24 @@ mod tests {
         assert_eq!(selects(&[left, below, right]), [(1, 1), (6, 1)]);
         // The two ends are in one paragraph, which goes on from the left page to the right page.
         let numbers = (0..400).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
-        rewrite(&mut rt, |i| if i == 2 { numbers.clone() } else { "says that a whale is a large fish ".repeat(18) });
-        settle(&mut rt);
-        let [_, top, ..] = rect(&rt, "right-b0-2");
-        let (above, under) = (line(&rt, "left-b0-2", 0), line(&rt, "right-b0-2", ((112.0 - top) / 29.0) as usize));
-        let [down, up] = [[above, under], [under, above]].map(|points| {
-            drag(&mut rt, &points);
-            open(&mut rt).picked.clone().unwrap().text
-        });
-        assert_eq!(down, up);
-        assert!(numbers.contains(&down) && down.len() < 500, "{down}");
+        for (small, step) in [(false, 29.0), (true, 23.0)] {
+            std::rc::Rc::make_mut(&mut open(&mut rt).book).chapters[0].blocks[2].small = small;
+            rewrite(&mut rt, |i| if i == 2 { numbers.clone() } else { "says that a whale is a large fish ".repeat(18) });
+            settle(&mut rt);
+            let ([x, y, ..], [right, top, ..]) = (rect(&rt, "left-b0-2"), rect(&rt, "right-b0-2"));
+            let row = ((112.0 - top) / step) as usize;
+            assert!(row > 0);
+            let (above, under) = ((x + 150.0, y + step * 0.5), (right + 150.0, top + step * (row as f32 + 0.5)));
+            for points in [[above, under], [under, above]] {
+                drag(&mut rt, &points);
+                let copied = copy(&mut rt).text().to_string();
+                let picked = open(&mut rt).picked.clone().unwrap();
+                assert_eq!(copied, picked.text);
+                assert!(numbers.contains(&copied) && copied.len() < 500, "{copied}");
+                let column = open(&mut rt).column(0);
+                assert_eq!([picked.start, picked.end].map(|place| column.blocks[2].line_of(place.offset)), [0, row]);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

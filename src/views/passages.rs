@@ -1,4 +1,5 @@
-use super::{cover, plural};
+use super::stats::grouped;
+use super::{cover, notice, plural};
 use crate::library::db::{BookId, BookRow};
 use crate::library::text::{Hit, Progress};
 use crate::state::App;
@@ -21,20 +22,26 @@ const BEST: usize = 3;
 
 pub(super) fn page(s: &App, p: &Palette) -> El {
     let Some(t) = &s.text else {
-        return super::library::main("text", 28.0).child(words("Ribbon reads the text of the books when the library opens.", p));
+        return super::library::main("text", 28.0).children(notice(s)).child(words("Ribbon reads the text of the books when the library opens.", p));
     };
-    let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of);
+    let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of).shrink();
     let toolbar = row().key("toolbar").h(32.0).center_y().gap(12.0).window_drag().child(field).child(shelf_choice(t, p));
     let body = match &t.found {
         _ if t.words.text.trim().is_empty() => welcome(s, t, p),
         None => el(),
         Some(found) => results(s, t, found, p),
     };
-    super::library::main("text", 28.0).child(toolbar).child(col().key("text-results").w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
+    let key = format!("text-results-{:?}-{}", t.shelf, t.answered);
+    super::library::main("text", 28.0).child(col().gap(12.0).child(toolbar).children(notice(s))).child(col().key(key).px(10.0).mx(-10.0).grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
 }
 
 fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
     let books = s.data.books.len();
+    let all = match books {
+        0 => "your books".to_string(),
+        1 => "your book".to_string(),
+        n => format!("all {n} books"),
+    };
     let lead = "Ribbon finds each paragraph that has all of your words, in their other forms too: pray also finds prayed and praying. Select a place to open the book there.";
     let italics = ["pray ", "prayed", "praying"].iter().filter_map(|w| lead.find(w).map(|at| Span::new(at, at + w.trim().len()).italic())).collect();
     let examples = col().pt(20.0).children(EXAMPLES.iter().map(|&(shown, ask, what)| {
@@ -46,22 +53,34 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
     }));
     let words_read: u64 = s.data.books.iter().filter_map(|b| b.words).sum();
     let state = match t.reading() {
-        Progress { done, total } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
-        _ => format!("Ribbon has read all {}, {:.1} million words.", plural(books, "book", "books"), words_read as f64 / 1e6),
+        Progress { done, total, .. } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
+        Progress { failed, .. } if failed > 0 => format!("Ribbon could not read {failed} of {}. It tries again when you open the library.", plural(books, "book", "books")),
+        _ if books == 0 => String::new(),
+        _ if words_read < 1_000_000 => format!("Ribbon has read {all}, {} words.", grouped(words_read as i64)),
+        _ => format!("Ribbon has read {all}, {:.1} million words.", words_read as f64 / 1e6),
     };
+    let state = if t.is_closed() { format!("Ribbon could not open its index of the words, so it cannot search the books. {}", mend(s, t)) } else { state };
     col().key("text-welcome").max_w(620.0).pt(36.0).gap(12.0)
-        .child(text(format!("Search the words of all {}.", plural(books, "book", "books"))).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
+        .child(text(format!("Search the words of {all}.")).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
         .child(rich(lead, italics).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap())
         .child(examples)
-        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
+        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0).w_full().wrap())
 }
+
+const ELSEWHERE: &str = "There are places in other books. Choose “All books” in the menu beside the field to see them.";
 
 fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
     let shelved = |book: BookId| s.book(book).filter(|row| t.shelf.as_deref().is_none_or(|shelf| row.shelf() == shelf));
+    let elsewhere = found.books().into_iter().any(|book| s.book(book).is_some());
+    let here = if t.shelf.as_deref() == Some("") { "outside the shelves" } else { "on this shelf" };
     let (head, groups): (El, Vec<El>) = match found {
+        Found::Failed(why) => return nothing("Ribbon could not search your books.", &format!("The index of the words gave an error: {why}. {}", mend(s, t)), p),
         Found::Places(books) => {
             let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
             let places: usize = books.iter().map(|(_, b)| b.count).sum();
+            if books.is_empty() && elsewhere {
+                return nothing(&format!("No paragraph {here} has all of these words."), ELSEWHERE, p);
+            }
             if books.is_empty() {
                 return nothing("No paragraph has all of these words.", "Try fewer words. Put words in quotation marks only when they must be in that order.", p);
             }
@@ -78,6 +97,9 @@ fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
         Found::Quotes(passage, books) => {
             let books: Vec<_> = books.iter().filter_map(|b| shelved(b.book).map(|row| (row, b))).collect();
             let label = passage.label();
+            if books.is_empty() && elsewhere {
+                return nothing(&format!("No book {here} quotes {label}."), ELSEWHERE, p);
+            }
             if books.is_empty() {
                 return nothing(&format!("No book quotes {label}."), "Ribbon looks for a reference with a chapter and a verse, such as John 14:12, in the text of each book.", p);
             }
@@ -110,28 +132,32 @@ fn group(s: &App, t: &TextSearch, book: &BookRow, hits: Vec<(&Hit, Option<String
         ui::pressable(row().key(format!("text-more-{id}")).role("button").label(&title).h(28.0).px(10.0).ml(-10.0).center_y().radius(RADIUS_CONTROL).hover_fill(p.plinth).child(ui::label(title, p)))
             .on_press(move |s: &mut App| text_search::open_book(s, id))
     });
-    let passages = col().w(600.0).gap(16.0).children(hits.into_iter().map(|(hit, cite)| passage(hit, cite, p))).children(more);
-    row().key(format!("text-{id}")).gap(40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(passages)
+    let passages = col().grow(1.0).min_w(280.0).max_w(600.0).gap(16.0).children(hits.into_iter().map(|(hit, cite)| passage(hit, cite, p))).children(more);
+    row().key(format!("text-{id}")).flex_wrap().gaps(20.0, 40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(passages)
 }
 
 fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
     let bands = hit.marks.iter().map(|m| TextHighlight::new(m.clone(), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
-    let words = rich(&hit.text, Vec::new()).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().text_highlights(bands);
+    let words = rich(&hit.text, Vec::new()).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap_anywhere().text_highlights(bands);
     let mut meta: Vec<String> = cite.iter().cloned().collect();
     meta.extend([hit.head.clone(), format!("{:.0}%", hit.through * 100.0)].into_iter().filter(|part| !part.is_empty()));
     let line = meta.join(" · ");
     let italic_cite = cite.map(|c| Span::new(0, c.len()).italic()).into_iter().collect();
     let label = format!("{} ({line})", hit.text);
     let hit = hit.clone();
-    ui::pressable(col().key(format!("text-place-{}-{}-{}", hit.book, hit.place.chapter, hit.place.block)).role("link").label(label).gap(8.0).px(10.0).py(8.0).ml(-10.0).mr(-10.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+    ui::pressable(col().key(format!("text-place-{}-{}-{}-{}", hit.book, hit.place.chapter, hit.place.block, hit.place.offset)).role("link").label(label).gap(8.0).px(10.0).py(8.0).ml(-10.0).mr(-10.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
         .child(words)
         .child(rich(line, italic_cite).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| text_search::open_place(s, &hit, tx)))
 }
 
+fn mend(s: &App, t: &TextSearch) -> String {
+    format!("Quit Ribbon and open it again. If the error stays, quit Ribbon, delete {} and open Ribbon again. It then makes the index again from your books.", s.tilde(&t.file))
+}
+
 fn nothing(title: &str, more: &str, p: &Palette) -> El {
     col().key("text-nothing").max_w(560.0).pt(8.0).gap(8.0)
-        .child(text(title).font(face(20.0, 400.0, 28.0)).color(p.ink))
+        .child(text(title).font(face(20.0, 400.0, 28.0)).color(p.ink).w_full().wrap())
         .child(words(more, p))
 }
 
