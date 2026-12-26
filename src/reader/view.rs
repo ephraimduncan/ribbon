@@ -780,7 +780,8 @@ fn scrolled(r: &Reader, p: &Palette) -> El {
             let (Some(lib), Some(r)) = (&s.lib, &mut s.reader) else { return false };
             let shown = |r: &Reader| (r.standing_key(), r.toc_at(r.place), r.bookmark_here());
             let before = shown(r);
-            let ended = visible.end >= r.rows();
+            // The row after the last block comes into view with the end of that block.
+            let ended = visible.end > r.rows();
             let mut kept = Ok(());
             if ended != r.ended {
                 r.ended = ended;
@@ -1348,6 +1349,64 @@ pub fn block_in(path: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{Block, Book, Chapter};
+    use rune::{Env, Runtime};
+
+    fn scroll(name: &str, chapters: Vec<Vec<Block>>) -> Runtime<App> {
+        let home = std::env::temp_dir().join(format!("ribbon-scroll-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut app = App::blank(home);
+        app.demo = true;
+        app.create_library();
+        let lib = app.lib.as_ref().unwrap();
+        let book = Book { chapters: chapters.into_iter().map(|blocks| Chapter { title: String::new(), blocks }).collect(), ..Book::default() };
+        lib.db.add_book("a.epub", "epub", &book.meta, (10, book.words()), None, 1).unwrap();
+        let row = lib.db.books().unwrap().remove(0);
+        app.reader = Some(Reader::new(lib, row, book, Place::default(), None));
+        app.screen = Screen::Reader;
+        let mut rt = Runtime::new(app, crate::views::view, (1440.0, 900.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<App>) {
+        for _ in 0..3 {
+            rt.update(|s, tx| {
+                if let Some(r) = &mut s.reader {
+                    r.tick(0.0, tx);
+                }
+            });
+            rt.frame(0.0);
+            rt.settle_all();
+        }
+    }
+
+    fn top(rt: &Runtime<App>, key: &str) -> Option<f32> {
+        rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect[1])
+    }
+
+    fn para(text: String) -> Block {
+        Block { text, paragraph: true, ..Block::default() }
+    }
+
+    #[test]
+    fn a_book_ends_when_the_end_of_its_last_block_shows() {
+        let last = [para("The whale swam on. ".repeat(600)), para("The end.".into()), Block { kind: Kind::Image, text: "A map".into(), ..Block::default() }];
+        for (i, last) in last.into_iter().enumerate() {
+            let blocks = (0..30).map(|_| para("Call me Ishmael. ".repeat(20))).chain([last]).collect();
+            let mut rt = scroll("end", vec![blocks]);
+            let mut steps = 0;
+            while !rt.state.reader.as_ref().unwrap().ended {
+                assert!(top(&rt, "end").is_none_or(|end| end >= 899.0), "{i}: the end shows");
+                assert!(steps < 1000, "{i}: the book has no end");
+                steps += 1;
+                rt.wheel(700.0, 500.0, -40.0);
+                rt.frame(0.0);
+            }
+            assert!(top(&rt, "end").is_some_and(|end| end < 901.0), "{i}: the last block does not show in full");
+            let _ = std::fs::remove_dir_all(&rt.state.home);
+        }
+    }
 
     #[test]
     fn the_address_of_words_has_no_marks_of_an_address() {
