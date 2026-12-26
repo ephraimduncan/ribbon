@@ -91,6 +91,11 @@ impl Library {
     }
 
     pub fn sync(&self, now: i64) -> Result<(), String> {
+        self.sync_described(&FastMap::default(), now)
+    }
+
+    /// `described` has the path and the size of each file that needs no reading. Such a book gets an empty row.
+    fn sync_described(&self, described: &FastMap<&str, u64>, now: i64) -> Result<(), String> {
         let books = self.db.book_paths().map_err(|e| e.to_string())?;
         let disk_files = self.files();
         let mut on_disk: FastSet<String> = FastSet::with_capacity_and_hasher(disk_files.len(), Default::default());
@@ -129,7 +134,10 @@ impl Library {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        let to_add: Vec<(PathBuf, &'static str)> = strays
+        // Before the new books, because their covers and words come from the book or from the backup.
+        self.find_covers(&on_disk)?;
+        self.count_words(&on_disk)?;
+        let to_add: Vec<(&str, PathBuf, &'static str)> = strays
             .into_iter()
             .zip(matched)
             .filter_map(|(path, used)| {
@@ -138,22 +146,21 @@ impl Library {
                 }
                 let file = path.split('/').fold(self.root.clone(), |p, part| p.join(part));
                 let format = book::format_of(&file)?;
-                Some((file, format))
+                Some((path.as_str(), file, format))
             })
             .collect();
         if !to_add.is_empty() {
-            let parsed = open_many(&to_add);
+            let read = open_many(&to_add, described);
             self.db
                 .transaction(|db| {
-                    for (file, format, parsed, size, cover) in &parsed {
-                        db.add_book(&self.relative(file), format, &parsed.meta, (*size, parsed.words()), cover.as_deref(), now)?;
+                    for (path, format, meta, size, cover) in &read {
+                        db.add_book(path, format, meta, *size, cover.as_deref(), now)?;
                     }
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?;
         }
-        self.find_covers(&on_disk)?;
-        self.count_words(&on_disk)
+        Ok(())
     }
 
     fn path_from_rel(&self, rel: &str) -> PathBuf {
@@ -249,12 +256,16 @@ fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Option<U> + Sync) ->
     })
 }
 
-fn open_many(files: &[(PathBuf, &'static str)]) -> Vec<(PathBuf, &'static str, book::Book, u64, Option<Vec<u8>>)> {
-    par_map(files, |(file, format)| {
-        let parsed = book::open(file).ok()?;
+fn open_many<'a>(files: &[(&'a str, PathBuf, &'static str)], described: &FastMap<&str, u64>) -> Vec<(&'a str, &'static str, Meta, (u64, usize), Option<Vec<u8>>)> {
+    par_map(files, |(path, file, format)| {
         let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        if described.get(path) == Some(&size) {
+            return Some((*path, *format, Meta::default(), (size, 0), None));
+        }
+        let parsed = book::open(file).ok()?;
         let cover = parsed.cover.as_deref().and_then(thumbnail);
-        Some((file.clone(), *format, parsed, size, cover))
+        let words = parsed.words();
+        Some((*path, *format, parsed.meta, (size, words), cover))
     })
 }
 

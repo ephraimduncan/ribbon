@@ -28,7 +28,8 @@ pub fn view(s: &App) -> El {
     let foot = col().items_start().pin(Some(54.0), None, None, Some(28.0))
         .child(ui::word("import", "Import books from another library…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, true)))
         .child(ui::word("restore", "Restore a backup from GitHub…", false, &p).on_press(|s: &mut App| crate::actions::ask_restore(s, false)));
-    let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(location).child(create).child(foot);
+    let ready = |e: El| if s.is_restoring() { e.opacity(0.55).inert() } else { e };
+    let mut left = col().w(520.0).h_full().px(64.0).gap(28.0).justify_center().child(intro).child(ready(location)).child(ready(create)).child(ready(foot));
     if let Some(notice) = &s.notice {
         left = left.child(text(notice).font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap());
     }

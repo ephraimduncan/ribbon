@@ -231,6 +231,11 @@ impl Db {
         Ok(Db { conn })
     }
 
+    /// A library that was open once has settings, so an empty database never held one.
+    pub fn is_empty(&self) -> Result<bool> {
+        self.conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM books) AND NOT EXISTS (SELECT 1 FROM settings)", [], |r| r.get(0))
+    }
+
     pub fn transaction<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
         self.conn.prepare_cached("SAVEPOINT batch")?.execute([])?;
         match f(self) {
