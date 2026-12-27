@@ -6,11 +6,13 @@ pub mod text;
 use crate::book::{self, Meta};
 use crate::hash::{FastMap, FastSet};
 use db::{BookId, BookRow, Db};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 pub const DB_NAME: &str = "library.db";
 /// Why `Library::add` does not add a book that is there. The user can also see this text.
@@ -22,6 +24,14 @@ const SHELF_ORDER: &str = "shelves";
 pub struct Library {
     pub root: PathBuf,
     pub db: Db,
+    /// Each path that a book had, folded. Only the text of a path decides this, so it is never out of date.
+    folded: RefCell<FastMap<String, Rc<Folded>>>,
+}
+
+struct Folded {
+    path: String,
+    /// The name that `own_name` gives.
+    name: String,
 }
 
 /// What changed in the folder of the library outside Ribbon.
@@ -34,7 +44,7 @@ impl Library {
     pub fn open(root: &Path) -> Result<Library, String> {
         fs::create_dir_all(root).map_err(|e| format!("Could not make {}: {e}", root.display()))?;
         let db = Db::open(&root.join(DB_NAME)).map_err(|e| format!("Could not open {DB_NAME}: {e}"))?;
-        Ok(Library { root: root.to_path_buf(), db })
+        Ok(Library { root: root.to_path_buf(), db, folded: RefCell::default() })
     }
 
     /// Opens a library that was open before. A folder that the user moved does not come back as an empty library.
@@ -49,8 +59,11 @@ impl Library {
 
     pub fn add(&self, source: &Path, shelf: &str, now: i64) -> Result<BookId, String> {
         let found = Found::read(source)?;
-        let books = self.db.books().map_err(|e| e.to_string())?;
         let own = self.own_file(source);
+        let own_path = own.as_ref().map(|file| backup::fold(&self.relative(file)));
+        let paths = self.paths()?;
+        let alike: Vec<BookId> = paths.iter().filter(|(_, path)| path.name == found.name || Some(&path.path) == own_path.as_ref()).map(|(id, _)| *id).collect();
+        let books = self.db.books_like(found.size, &found.meta, &alike).map_err(|e| e.to_string())?;
         let lost = self.lost_book(&books, &found, shelf);
         let known = match own.as_ref().and_then(|file| file.canonicalize().ok()) {
             Some(file) => books.iter().any(|b| self.path_of(b).canonicalize().is_ok_and(|path| path == file)),
@@ -67,7 +80,7 @@ impl Library {
         }
         let shelf = lost.filter(|_| shelf.is_empty()).map_or(shelf, |b| b.shelf());
         let folder = self.folder(shelf)?;
-        let target = self.free_path(&folder, &file_stem(&found.meta), found.format, id)?;
+        let target = self.free_path(&paths, &folder, &file_stem(&found.meta), found.format, id);
         let copied = fs::copy(source, &target).map_err(|e| format!("Could not copy the book: {e}"));
         copied.and_then(|_| put(&target)).inspect_err(|_| drop(fs::remove_file(&target)))
     }
@@ -75,7 +88,7 @@ impl Library {
     fn lost_book<'a>(&self, books: &'a [BookRow], found: &Found, shelf: &str) -> Option<&'a BookRow> {
         books
             .iter()
-            .filter(|b| found.is_of(b, &own_name(b)) && !self.path_of(b).exists())
+            .filter(|b| found.is_of(b, &own_name(&b.path)) && !self.path_of(b).exists())
             .max_by_key(|b| (b.size == found.size, b.title == found.meta.title, b.shelf() == shelf))
     }
 
@@ -128,26 +141,43 @@ impl Library {
         Ok(real.file_name().filter(|_| real.parent() == Some(root.as_path())).map_or(folder, |name| self.root.join(name)))
     }
 
-    pub fn shelve(&self, book: &BookRow, shelf: &str) -> Result<(), String> {
-        let from = self.path_of(book);
+    /// Moves the books one after the other, and stops at the first one that it cannot move.
+    pub fn shelve(&self, books: &[BookRow], shelf: &str) -> Result<(), String> {
         let folder = self.folder(shelf)?;
-        if from.parent() == Some(folder.as_path()) {
-            return Ok(());
+        let mut paths = self.paths()?;
+        for book in books {
+            let from = self.path_of(book);
+            if from.parent() == Some(folder.as_path()) {
+                continue;
+            }
+            let stem = from.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let to = self.free_path(&paths, &folder, &stem, &book.format, Some(book.id));
+            fs::rename(&from, &to).map_err(|e| format!("Could not move {}: {e}", book.title))?;
+            let path = self.relative(&to);
+            self.db.set_path(book.id, &path).map_err(|e| e.to_string()).inspect_err(|_| drop(fs::rename(&to, &from)))?;
+            paths.insert(book.id, self.folded(path));
         }
-        let stem = from.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let to = self.free_path(&folder, &stem, &book.format, Some(book.id))?;
-        fs::rename(&from, &to).map_err(|e| format!("Could not move {}: {e}", book.title))?;
-        self.db.set_path(book.id, &self.relative(&to)).map_err(|e| e.to_string()).inspect_err(|_| drop(fs::rename(&to, &from)))
+        Ok(())
+    }
+
+    /// The path of each book.
+    fn paths(&self) -> Result<FastMap<BookId, Rc<Folded>>, String> {
+        let paths = self.db.book_paths().map_err(|e| e.to_string())?;
+        Ok(paths.into_iter().map(|(id, path)| (id, self.folded(path))).collect())
+    }
+
+    fn folded(&self, path: String) -> Rc<Folded> {
+        let mut folded = self.folded.borrow_mut();
+        folded.entry(path).or_insert_with_key(|path| Rc::new(Folded { path: backup::fold(path), name: own_name(path) })).clone()
     }
 
     /// A path with no file, that no other book has: a book whose file went away keeps its path.
-    fn free_path(&self, folder: &Path, stem: &str, ext: &str, of: Option<BookId>) -> Result<PathBuf, String> {
-        let books = self.db.book_paths().map_err(|e| e.to_string())?;
-        let taken: FastSet<String> = books.iter().filter(|(id, _)| Some(*id) != of).map(|(_, path)| backup::fold(path)).collect();
-        Ok((1..)
+    fn free_path(&self, paths: &FastMap<BookId, Rc<Folded>>, folder: &Path, stem: &str, ext: &str, of: Option<BookId>) -> PathBuf {
+        let taken = |path: String| paths.iter().any(|(id, other)| Some(*id) != of && other.path == path);
+        (1..)
             .map(|n| folder.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") }))
-            .find(|p| !p.exists() && !taken.contains(&backup::fold(&self.relative(p))))
-            .unwrap_or_else(|| folder.join(format!("{stem}.{ext}"))))
+            .find(|p| !p.exists() && !taken(backup::fold(&self.relative(p))))
+            .unwrap_or_else(|| folder.join(format!("{stem}.{ext}")))
     }
 
     pub fn remove(&self, book: &BookRow) -> Result<(), String> {
@@ -168,7 +198,7 @@ impl Library {
         let found: Vec<(&str, Found)> = par_map(&files, |(path, file)| Some((*path, Found::read(file).ok()?)));
         let mut pairs = Vec::new();
         for book in &lost {
-            let name = own_name(book);
+            let name = own_name(&book.path);
             for (path, file) in &found {
                 let own = book.path == *path;
                 if own || file.is_of(book, &name) {
@@ -220,7 +250,7 @@ impl Library {
             // The file of a different book is at the path of this one now.
             let path = self.path_of(book);
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            paths.push((book.id, self.relative(&self.free_path(&self.root.join(book.shelf()), &stem, &book.format, None)?)));
+            paths.push((book.id, self.relative(&self.free_path(&self.paths()?, &self.root.join(book.shelf()), &stem, &book.format, None))));
         }
         Ok(paths)
     }
@@ -408,8 +438,8 @@ impl Found {
 }
 
 /// The name of the file of a book, as Ribbon gives it to a new file at this time.
-fn own_name(book: &BookRow) -> String {
-    let name = book.file_name();
+fn own_name(path: &str) -> String {
+    let name = file_name(path);
     backup::fold(&clean(name.rsplit_once('.').map_or(name, |(stem, _)| stem)))
 }
 
@@ -574,7 +604,7 @@ mod tests {
         assert_eq!((lib.db.books().unwrap().len(), lib.files().len()), (2, 2));
 
         fs::remove_file(lib.path_of(&book(ids[0]))).unwrap();
-        lib.shelve(&book(ids[1]), "Moor").unwrap();
+        lib.shelve(&[book(ids[1])], "Moor").unwrap();
         assert_eq!(book(ids[1]).path, "Moor/Heart of Darkness, Joseph Conrad 2.fb2", "a lost book keeps its path");
     }
 
@@ -608,6 +638,52 @@ mod tests {
     }
 
     #[test]
+    fn a_new_edition_finds_its_lost_book_by_the_title_or_by_the_file_name() {
+        let (_dir, lib, source) = library("editions");
+        let jim = FB2.replace("Heart of Darkness", "Lord Jim");
+        fs::write(lib.root.join("saved.fb2"), FB2).unwrap();
+        let heart = lib.add(&lib.root.join("saved.fb2"), "", 10).unwrap();
+        fs::write(&source, &jim).unwrap();
+        let named = lib.add(&source, "", 11).unwrap();
+        lib.db.set_meta(named, &Meta { title: "My title".into(), ..Meta::default() }).unwrap();
+        fs::write(lib.root.join("saved.fb2"), jim.replace("Lord Jim", "Nostromo")).unwrap();
+        assert_eq!(lib.add(&lib.root.join("saved.fb2"), "", 12), Err(KNOWN.into()), "the file of a book can change");
+
+        for (id, text) in [(heart, FB2), (named, jim.as_str())] {
+            for file in lib.files() {
+                fs::remove_file(file).unwrap();
+            }
+            fs::write(&source, text.replace("The Nellie.", "The Nellie, a cruising yawl, swung to her anchor.")).unwrap();
+            assert_eq!(lib.add(&source, "", 13), Ok(id));
+        }
+    }
+
+    #[test]
+    fn a_move_of_many_books_stops_at_the_first_that_fails() {
+        let (_dir, lib, _) = library("many");
+        for (shelf, text) in [("A", "One."), ("B", "Two."), ("C", "Three."), ("D", "Four.")] {
+            fs::create_dir_all(lib.root.join(shelf)).unwrap();
+            fs::write(lib.root.join(shelf).join("x.fb2"), FB2.replace("The Nellie.", text)).unwrap();
+        }
+        lib.sync(10).unwrap();
+        let books = || {
+            let mut books = lib.db.books().unwrap();
+            books.sort_by_key(|b| b.id);
+            books
+        };
+        let paths = || books().into_iter().map(|b| b.path).collect::<Vec<_>>();
+        assert_eq!(paths(), ["A/x.fb2", "B/x.fb2", "C/x.fb2", "D/x.fb2"]);
+        fs::remove_file(lib.root.join("C/x.fb2")).unwrap();
+        assert!(lib.shelve(&books(), "Sea").is_err());
+        assert_eq!(paths(), ["Sea/x.fb2", "Sea/x 2.fb2", "C/x.fb2", "D/x.fb2"]);
+
+        lib.db.conn.execute_batch("CREATE TRIGGER full BEFORE UPDATE OF path ON books BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        assert!(lib.shelve(&books()[3..], "Sea").is_err());
+        assert_eq!(paths()[3], "D/x.fb2");
+        assert!(lib.root.join("D/x.fb2").exists() && !lib.root.join("Sea/x 3.fb2").exists(), "the file goes back");
+    }
+
+    #[test]
     fn a_book_that_cannot_be_recorded_leaves_nothing() {
         let (_dir, lib, source) = library("tags");
         fs::write(&source, FB2.replace("<book-title>", "<genre>sea</genre><book-title>")).unwrap();
@@ -626,7 +702,7 @@ mod tests {
         lib.add(&source, "Two  spaces", 10).unwrap();
         let shelf_of = |shelf: &str| {
             lib.add_shelf(shelf).unwrap();
-            lib.shelve(&lib.db.books().unwrap()[0], shelf).unwrap();
+            lib.shelve(&lib.db.books().unwrap(), shelf).unwrap();
             lib.db.books().unwrap()[0].path.clone()
         };
         assert_eq!(lib.db.books().unwrap()[0].shelf(), "Two  spaces");
@@ -649,8 +725,7 @@ mod tests {
         let (_dir, lib, source) = library("shelf");
         lib.add(&source, "", 10).unwrap();
         lib.add_shelf("Sea stories").unwrap();
-        let book = lib.db.books().unwrap().remove(0);
-        lib.shelve(&book, "Sea stories").unwrap();
+        lib.shelve(&lib.db.books().unwrap(), "Sea stories").unwrap();
         let book = lib.db.books().unwrap().remove(0);
         assert_eq!(book.shelf(), "Sea stories");
         assert!(lib.root.join("Sea stories").join("Heart of Darkness, Joseph Conrad.fb2").exists());
@@ -789,8 +864,7 @@ mod tests {
         assert_eq!(file_stem(&meta), "Either Or A Fragment, S. Kierkegaard");
         let meta = Meta { title: "What Is \"Art\"?".into(), author: "<Leo> Tolstoy|*".into(), ..Meta::default() };
         assert_eq!(file_stem(&meta), "What Is Art, Leo Tolstoy");
-        let older = BookRow { path: "Sea/What Is \"Art\"?, <Leo> Tolstoy|*.fb2".into(), ..BookRow::default() };
-        assert_eq!(own_name(&older), backup::fold(&file_stem(&meta)));
+        assert_eq!(own_name("Sea/What Is \"Art\"?, <Leo> Tolstoy|*.fb2"), backup::fold(&file_stem(&meta)));
         assert_eq!(clean(&"\u{6587}".repeat(130)), "\u{6587}".repeat(80));
         assert_eq!(clean("... ..."), "Untitled");
         assert_eq!(clean(". .hidden"), "hidden");
@@ -801,8 +875,7 @@ mod tests {
     fn shelve_stays_inside_the_library_and_sync_counts_moved_books() {
         let (_dir, lib, source) = library("inv");
         lib.add(&source, "", 10).unwrap();
-        let book = lib.db.books().unwrap().remove(0);
-        lib.shelve(&book, "../escaped").unwrap();
+        lib.shelve(&lib.db.books().unwrap(), "../escaped").unwrap();
         assert!(!lib.root.parent().unwrap().join("escaped").exists());
         assert_eq!(lib.db.books().unwrap()[0].shelf(), "escaped");
 

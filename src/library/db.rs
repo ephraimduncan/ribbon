@@ -281,6 +281,16 @@ impl Db {
         stmt.query_map([], |r| Ok(BookRow { id: r.get(0)?, path: r.get(1)?, size: r.get::<_, i64>(2)? as u64, format: r.get(3)?, ..BookRow::default() }))?.collect()
     }
 
+    /// The books with this size, with this title and author, or with one of these ids, and only what tells their files apart.
+    /// In a row, the words come after the cover. To read them for all books takes too long.
+    pub fn books_like(&self, size: u64, meta: &Meta, ids: &[BookId]) -> Result<Vec<BookRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, path, title, author, format, size, words FROM books WHERE size = ?1 OR title = ?2 AND author = ?3 OR id IN (SELECT value FROM json_each(?4)) ORDER BY title COLLATE NOCASE, id",
+        )?;
+        let row = |r: &Row| Ok(BookRow { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, author: r.get(3)?, format: r.get(4)?, size: r.get::<_, i64>(5)? as u64, words: Some(r.get::<_, i64>(6)? as u64), ..BookRow::default() });
+        stmt.query_map(params![size as i64, meta.title, meta.author, format!("{ids:?}")], row)?.collect()
+    }
+
     pub fn book_paths(&self) -> Result<Vec<(BookId, String)>> {
         self.conn.prepare_cached("SELECT id, path FROM books ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
