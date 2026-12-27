@@ -1,14 +1,19 @@
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, italic, tabular};
 use rune::shape::{Area, FillRule, Path};
-use rune::{Color, Curve, Easing, El, LineCap, Pixels, Shape, SurfaceFit, TextEdit, Transition, canvas, col, el, row, text, text_input};
+use rune::{Color, Current, Curve, Easing, El, LineCap, Pixels, PixelsWrap, ScrollSpec, Shape, TextEdit, Transition, Tx, canvas, col, el, row, text, text_input};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub fn pressable(e: El) -> El {
     let curve = Curve::tween(0.15, Easing::EASE_OUT);
-    e.press_scale(0.97).press_motion(curve, curve).focusable(true)
+    focusable(e.press_scale(0.97).press_motion(curve, curve))
+}
+
+/// Only the keyboard moves the focus here. After a click, Space must still turn the page of the book.
+pub fn focusable(e: El) -> El {
+    e.focusable(true).keyboard_focus_only()
 }
 
 fn focus_ring(e: El, p: &Palette) -> El {
@@ -55,60 +60,58 @@ pub fn segments<const N: usize>(key: &'static str, titles: [&'static str; N], ch
             item = theme::raised(false).into_iter().fold(item.fill(p.wall), El::box_shadow);
         }
         let ink = if i == chosen { p.ink } else { p.label };
-        track = track.child(focus_ring(item.focusable(true).on_press(move |s: &mut App| pick(s, i)).child(label(title, &p).color(ink)), &p));
+        track = track.child(focus_ring(focusable(item).on_press(move |s: &mut App| pick(s, i)).child(label(title, &p).color(ink)), &p));
     }
     track
 }
 
-const LEADER_WIDTH: usize = 480;
 const LEADER_DOT: usize = 2;
 const LEADER_STEP: usize = 4;
 
-fn leader_strip(color: Color) -> Pixels {
+fn leader_tile(color: Color) -> Pixels {
     const SCALE: usize = 2;
-    const W: usize = LEADER_WIDTH * SCALE;
+    const W: usize = LEADER_STEP * SCALE;
     const DOT: usize = LEADER_DOT * SCALE;
     const RADIUS: f32 = DOT as f32 / 2.0;
     let key = [color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), color.a.to_bits()];
     thread_local! {
-        static STRIPS: RefCell<HashMap<[u32; 4], Pixels>> = RefCell::new(HashMap::new());
+        static TILES: RefCell<HashMap<[u32; 4], Pixels>> = RefCell::new(HashMap::new());
     }
-    STRIPS.with_borrow_mut(|strips| {
-        if let Some(px) = strips.get(&key) {
+    TILES.with_borrow_mut(|tiles| {
+        if let Some(px) = tiles.get(&key) {
             return px.clone();
         }
         let srgb = |v: f32| (rune::color::srgb_encode(v.clamp(0.0, 1.0)) * 255.0).round().clamp(0.0, 255.0) as u8;
         let (r, g, b) = (srgb(color.r), srgb(color.g), srgb(color.b));
         let alpha_base = color.a.clamp(0.0, 1.0);
         let mut rgba = vec![0u8; W * DOT * 4];
-        for ox in (0..W).step_by(LEADER_STEP * SCALE) {
-            for py in 0..DOT {
-                let dy = py as f32 + 0.5 - RADIUS;
-                for px in 0..DOT {
-                    let dx = px as f32 + 0.5 - RADIUS;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let cov = (RADIUS - dist + 0.5).clamp(0.0, 1.0);
-                    let a = (cov * alpha_base * 255.0).round() as u8;
-                    if a > 0 {
-                        let off = (py * W + ox + px) * 4;
-                        rgba[off] = r;
-                        rgba[off + 1] = g;
-                        rgba[off + 2] = b;
-                        rgba[off + 3] = a;
-                    }
+        for py in 0..DOT {
+            let dy = py as f32 + 0.5 - RADIUS;
+            for px in 0..DOT {
+                let dx = px as f32 + 0.5 - RADIUS;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (RADIUS - dist + 0.5).clamp(0.0, 1.0);
+                let a = (cov * alpha_base * 255.0).round() as u8;
+                if a > 0 {
+                    let off = (py * W + px) * 4;
+                    rgba[off] = r;
+                    rgba[off + 1] = g;
+                    rgba[off + 2] = b;
+                    rgba[off + 3] = a;
                 }
             }
         }
         let pixels = Pixels::new();
         pixels.set(W as u32, DOT as u32, rgba);
-        strips.insert(key, pixels.clone());
+        tiles.insert(key, pixels.clone());
         pixels
     })
 }
 
 pub fn leader(p: &Palette) -> El {
-    let strip = leader_strip(p.leader);
-    el().grow(1.0).h(8.0).min_w(0.0).clip_soft(0.0).child(el().absolute(0.0, 6.0).size(LEADER_WIDTH as f32, LEADER_DOT as f32).pixels_fit(&strip, SurfaceFit::Fill))
+    let dots = el().pin(Some(0.0), Some(6.0), Some(0.0), None).h(LEADER_DOT as f32)
+        .pixels_wrap(&leader_tile(p.leader), [0.0, 0.0, LEADER_STEP as f32, LEADER_DOT as f32], PixelsWrap::Repeat);
+    el().grow(1.0).h(8.0).min_w(0.0).clip_soft(0.0).child(dots)
 }
 
 pub fn tick() -> El {
@@ -120,7 +123,7 @@ pub fn nav_row(key: String, name: &str, count: String, here: bool, p: &Palette) 
         .child(self::name(name, p).truncate())
         .child(leader(p))
         .child(text(count).font(tabular(face(12.0, 400.0, 16.0))).color(p.label));
-    let e = if here { theme::raised(false).into_iter().fold(e.fill(p.segment), El::box_shadow).child(tick()) } else { e.hover_fill(p.hover()) };
+    let e = if here { theme::raised(false).into_iter().fold(e.fill(p.segment), El::box_shadow).child(tick()).current(Current::True) } else { e.hover_fill(p.hover()) };
     e.focusable(true).focus_ring(2.0, -2.0, p.ink)
 }
 
@@ -175,14 +178,18 @@ pub fn search_field(key: &'static str, edit: &TextEdit, hint: &'static str, widt
         .child(input)
         .child(search_icon(p.label).absolute(10.0, 8.0));
     if !edit.text.is_empty() {
-        field = field.child(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross(p.label)).on_press(move |s: &mut App| *bind(s) = TextEdit::new("")));
+        let clear = focusable(el().key(format!("{key}-clear")).role("button").label("Clear").child(cross(p.label))).radius(RADIUS_CONTROL).focus_ring(2.0, 0.0, p.ink);
+        field = field.child(clear.preserve_focus_on_press(true).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            bind(s).clear();
+            tx.focus(format!("{key}-input"), false);
+        }));
     }
     field
 }
 
-pub fn field(key: impl Into<String>, edit: &TextEdit, hint: &str, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
+pub fn field(key: impl Into<String>, name: &str, edit: &TextEdit, hint: &str, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
     let p = Palette::day();
-    let input = text_input(edit, face(13.0, 400.0, 16.0)).key(key).label(hint).placeholder(hint, p.label).color(p.ink).grow(1.0).min_w(0.0).single_line().on_edit(bind);
+    let input = text_input(edit, face(13.0, 400.0, 16.0)).key(key).label(name).placeholder(hint, p.label).color(p.ink).grow(1.0).min_w(0.0).single_line().on_edit(bind);
     row().grow(1.0).h(32.0).px(12.0).center_y().radius(RADIUS_CONTROL).fill(p.wall).box_shadow(theme::inner_edge(p.field_edge())).focus_within_ring(2.0, 2.0, p.ink).child(input)
 }
 
@@ -216,15 +223,23 @@ pub fn bar_item(key: &'static str, title: &str) -> El {
     pressable(e).focus_ring(2.0, -2.0, p.wall).child(label(title, &p).color(p.wall))
 }
 
-pub fn sheet(key: &'static str, width: f32, body: El) -> El {
+/// The body scrolls if the window is too low for it. The buttons always stay in view.
+pub fn sheet(key: &'static str, width: f32, body: El, buttons: El) -> El {
     let p = Palette::day();
-    dialog(col().key(key).w(width).padding(28.0).gap(20.0).radius(RADIUS_SHEET).fill(p.wall).child(body), |s: &mut App| s.sheet = None)
+    // The scroll area cuts off what is outside it, so it has room for the focus rings.
+    let body = col().child(body.pt(SHEET_PAD).pb(4.0).px(SHEET_PAD)).shrink().min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(16.0);
+    let card = col().key(key).w(width).pb(SHEET_PAD).gap(16.0).shrink().min_h(0.0).radius(RADIUS_SHEET).fill(p.wall).child(body).child(buttons.px(SHEET_PAD));
+    dialog(card, |s: &mut App| s.sheet = None)
 }
+
+const SHEET_PAD: f32 = 28.0;
 
 pub fn dialog(card: El, dismiss: fn(&mut App)) -> El {
     let card = theme::sheet().into_iter().fold(card.continuous_corners(), El::box_shadow)
         .transition(Transition::scale(0.97).combined(Transition::opacity()))
         .transition_motion(Curve::tween(0.15, Easing::EASE_OUT), Curve::tween(0.12, Easing::EASE_OUT))
+        // After a click on a button, the typed text still goes into the same field.
+        .preserve_focus_on_press(true)
         .modal(true, dismiss);
     col().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).padding(24.0).center().fill(theme::scrim()).child(card)
 }

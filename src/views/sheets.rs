@@ -2,7 +2,7 @@ use super::plural;
 use crate::actions;
 use crate::library::db::Status;
 use crate::state::{App, EditForm, Naming, Sheet};
-use crate::theme::{Palette, face, tracked};
+use crate::theme::{Palette, RADIUS_CONTROL, face, tracked};
 use crate::ui;
 use rune::{El, TextEdit, col, row, text};
 
@@ -29,14 +29,14 @@ fn remove(s: &App, count: usize) -> El {
     let body = col().gap(8.0)
         .child(title(format!("Remove {}?", plural(count, "book", "books"))))
         .child(text("The files go to the Trash. Their highlights, notes and reading positions are deleted.").font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap());
-    ui::sheet("remove", 420.0, col().gap(20.0).child(body).child(buttons(s, ui::primary("confirm-remove", "Move to Trash").on_press(actions::remove))))
+    ui::sheet("remove", 420.0, body, buttons(s, ui::primary("confirm-remove", "Move to Trash").on_press(actions::remove)))
 }
 
 fn backup_failed(s: &App, why: &str) -> El {
     let p = Palette::day();
     let body = col().gap(8.0)
         .child(title("The backup failed"))
-        .child(text(why).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap())
+        .child(text(why).font(face(13.0, 400.0, 19.0)).color(p.ink).w_full().wrap_anywhere())
         .child(text("Your library is not changed. Ribbon tries again in ten minutes when the library has a repository on GitHub.").font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
     let again = ui::primary("backup-again", "Try again").on_press(|s: &mut App| {
         s.sheet = None;
@@ -44,7 +44,7 @@ fn backup_failed(s: &App, why: &str) -> El {
             actions::ask_backup(s);
         }
     });
-    ui::sheet("backup-failed", 420.0, col().gap(20.0).child(body).child(buttons(s, again)))
+    ui::sheet("backup-failed", 420.0, body, buttons(s, again))
 }
 
 fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
@@ -63,12 +63,12 @@ fn name(s: &App, naming: &Naming, edit: &TextEdit) -> El {
         _ => None,
     };
     let about = about.map(|words| text(words).font(face(13.0, 400.0, 19.0)).color(Palette::day().ink).w_full().wrap());
-    let field = ui::field("name", edit, hint, |s: &mut App| match &mut s.sheet {
+    let field = ui::field("name", hint, edit, hint, |s: &mut App| match &mut s.sheet {
         Some(Sheet::Name(_, edit)) => edit,
         _ => &mut s.search,
     });
     let field = row().child(field.autofocus());
-    ui::sheet("name-sheet", 380.0, col().gap(20.0).child(col().gap(8.0).child(title(heading)).children(about)).child(field).child(buttons(s, ui::primary("confirm-name", verb).on_press(actions::confirm_name))))
+    ui::sheet("name-sheet", 380.0, col().gap(20.0).child(col().gap(8.0).child(title(heading)).children(about)).child(field), buttons(s, ui::primary("confirm-name", verb).on_press(actions::confirm_name)))
 }
 
 fn form(s: &mut App) -> Option<&mut EditForm> {
@@ -84,7 +84,7 @@ fn edit(s: &App, f: &EditForm) -> El {
     let hint = if many { "Leave as it is" } else { "" };
     macro_rules! field {
         ($key:literal, $name:literal, $field:ident) => {
-            ui::form_row($name, ui::field($key, &f.$field, hint, |s: &mut App| match &mut s.sheet {
+            ui::form_row($name, ui::field($key, $name, &f.$field, hint, |s: &mut App| match &mut s.sheet {
                 Some(Sheet::Edit(form)) => &mut form.$field,
                 _ => &mut s.search,
             }))
@@ -92,7 +92,8 @@ fn edit(s: &App, f: &EditForm) -> El {
     }
     let rating = row().gap(4.0).center_y().children((1..=5u8).map(|n| {
         let lit = f.rating.is_some_and(|r| r >= n);
-        ui::stars(1, if lit { p.ink } else { p.leader }).key(format!("rate-{n}")).role("button").label(format!("{n} stars")).padding(3.0)
+        ui::focusable(ui::stars(1, if lit { p.ink } else { p.leader })).key(format!("rate-{n}")).role("button").label(plural(n.into(), "star", "stars")).checked(f.rating == Some(n)).padding(3.0)
+            .radius(RADIUS_CONTROL).focus_ring(2.0, 0.0, p.ink)
             .on_press(move |s: &mut App| {
                 if let Some(form) = form(s) {
                     form.rating = Some(if form.rating == Some(n) { 0 } else { n });
@@ -100,8 +101,8 @@ fn edit(s: &App, f: &EditForm) -> El {
             })
     }));
     let states = [(Status::None, "Not started"), (Status::Reading, "Reading"), (Status::Want, "Want to read"), (Status::Finished, "Finished")];
-    let status = row().gap(4.0).children(states.into_iter().map(|(status, name)| {
-        ui::word(name, name, f.status == Some(status), &p).on_press(move |s: &mut App| {
+    let status = row().key("status").role("radiogroup").label("Status").gap(4.0).children(states.into_iter().map(|(status, name)| {
+        ui::word(name, name, f.status == Some(status), &p).role("radio").checked(f.status == Some(status)).on_press(move |s: &mut App| {
             if let Some(form) = form(s) {
                 form.status = Some(status);
             }
@@ -116,7 +117,7 @@ fn edit(s: &App, f: &EditForm) -> El {
         .child(ui::form_row("Rating", rating))
         .child(ui::form_row("Status", status));
     for (i, (id, name, edit)) in f.columns.iter().enumerate() {
-        let field = ui::field(format!("edit-column-{id}"), edit, hint, move |s: &mut App| match &mut s.sheet {
+        let field = ui::field(format!("edit-column-{id}"), name, edit, hint, move |s: &mut App| match &mut s.sheet {
             Some(Sheet::Edit(form)) if i < form.columns.len() => &mut form.columns[i].2,
             _ => &mut s.search,
         });
@@ -127,5 +128,5 @@ fn edit(s: &App, f: &EditForm) -> El {
     if many {
         body = body.child(text("An empty field leaves each book as it is.").font(face(12.0, 400.0, 16.0)).color(p.label));
     }
-    ui::sheet("edit", 520.0, body.child(fields).child(buttons(s, ui::primary("confirm-edit", "Save").on_press(actions::save_edit))))
+    ui::sheet("edit", 520.0, body.child(fields), buttons(s, ui::primary("confirm-edit", "Save").on_press(actions::save_edit)))
 }
