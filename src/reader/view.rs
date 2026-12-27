@@ -605,7 +605,8 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
         Shape::Opening { label, title, italic, struck, hang } => {
             let blocks = &r.book.chapters[chapter].blocks;
             // The first two headings of a chapter can be one opening: a label and a title.
-            let titled = index + usize::from(r.column(chapter).blocks.get(index + 1).is_some_and(|next| next.shape == Shape::Gap) && matches!(blocks[index + 1].kind, Kind::Heading(_)));
+            let (column, next) = r.around(chapter, index + 1);
+            let titled = index + usize::from(column.blocks.get(next).is_some_and(|next| next.shape == Shape::Gap) && matches!(blocks[index + 1].kind, Kind::Heading(_)));
             let sought = r.sought.as_ref().filter(|sought| sought.place.chapter == chapter && (index..=titled).contains(&sought.place.block)).map(|sought| (sought.place.block, &sought.words));
             memo(key.clone(), (r.row.id, flow_rev, *p, sought), || {
                 let found = |block: usize, from: usize, len: usize| {
@@ -834,8 +835,8 @@ fn scroll_row(s: &App, i: usize, notes: &RefCell<FastMap<usize, Vec<Beside>>>) -
             .children(next_in_series(s, r, &p));
     }
     let (chapter, index) = r.block_of(i);
-    let column = r.column(chapter);
-    let Some(laid) = column.blocks.get(index) else { return el() };
+    let (column, at) = r.around(chapter, index);
+    let Some(laid) = column.blocks.get(at) else { return el() };
     let width = r.flow.borrow().ty.column;
     let mut cell = el().w(width).min_h(laid.height).child(block(r, &p, chapter, index, laid, block_key("text-", chapter, index)));
     if chapter == r.place.chapter && index == r.shown_in(r.place) {

@@ -109,7 +109,7 @@ mod tests {
     use super::*;
     use crate::book::{Book, Chapter, Kind, html::Block};
     use crate::library::{Library, db::Place};
-    use crate::reader::{NoteDraft, Picked, Reader};
+    use crate::reader::{NoteDraft, Panel, Picked, Reader};
     use rune::{Env, GesturePhase, Mods, Runtime, TextEdit};
 
     fn reading(name: &str, layout: Layout) -> (std::path::PathBuf, Runtime<App>) {
@@ -705,6 +705,37 @@ mod tests {
         tap(&mut rt, "tool-stats");
         assert!(rt.state.sheet.is_some());
         assert!(!open(&mut rt).auto);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frame_lays_out_only_a_part_of_a_long_chapter() {
+        let para = |i| Block { kind: Kind::Para, text: format!("Paragraph {i} says that a whale is a large fish with a horizontal tail."), paragraph: true, ..Block::default() };
+        let mut blocks: Vec<Block> = (0..6_000).map(para).collect();
+        blocks[0] = Block { kind: Kind::Heading(1), text: "Chapter 1".into(), ..Block::default() };
+        blocks[1] = Block { kind: Kind::Heading(2), text: "Loomings".into(), ..Block::default() };
+        let book = Book { chapters: vec![Chapter { title: String::new(), blocks }], ..Book::default() };
+        let (dir, mut rt) = opened("long", book, Layout::Scroll);
+        let in_part = |rt: &mut Runtime<App>| open(rt).flow.borrow().laid(0).is_none();
+        settle(&mut rt);
+        assert!(in_part(&mut rt), "the book opens");
+        let widths = &mut (1..).map(|n| 1440.0 - 10.0 * n as f32);
+        for (block, panel) in [(80, None), (80, Some(Panel::Contents)), (3_000, Some(Panel::Bookmarks)), (1, None)] {
+            let r = open(&mut rt);
+            r.place = Place { block, ..Place::default() };
+            r.column(0);
+            r.toggle_bookmark(&Library::open(&dir).unwrap(), 0).unwrap();
+            r.show_panel(panel);
+            r.jump = Some(r.place);
+            rt.set_viewport((widths.next().unwrap(), 900.0), 1.0);
+            settle(&mut rt);
+            assert!(in_part(&mut rt), "a jump to {block}");
+            assert!(rt.find(&format!("b0-{}", if block == 1 { 0 } else { block })).is_some());
+            rt.set_viewport((widths.next().unwrap(), 900.0), 1.0);
+            rt.frame(0.02);
+            rt.frame(0.02);
+            assert!(in_part(&mut rt), "a resize at {block}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
