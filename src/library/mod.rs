@@ -180,13 +180,23 @@ impl Library {
             .unwrap_or_else(|| folder.join(format!("{stem}.{ext}")))
     }
 
-    pub fn remove(&self, book: &BookRow) -> Result<(), String> {
+    pub fn remove(&self, books: &[BookRow]) -> Result<(), String> {
+        // On macOS each request starts a process and waits for Finder. All its paths go on one command line, which holds 1 MB.
+        let at_once = if cfg!(target_os = "macos") { 100 } else { 1 };
+        books.chunks(at_once).try_for_each(|some| self.remove_with(some, |files| trash::delete_all(files)))
+    }
+
+    fn remove_with(&self, books: &[BookRow], request: impl FnOnce(&[PathBuf]) -> Result<(), trash::Error>) -> Result<(), String> {
         self.is_there()?;
-        let file = self.path_of(book);
-        if file.exists() {
-            trash::delete(&file).map_err(|e| format!("Could not move {} to the Trash: {e}", book.title))?;
-        }
-        self.db.delete_book(book.id).map_err(|e| e.to_string())
+        let files: Vec<PathBuf> = books.iter().map(|book| self.path_of(book)).filter(|file| can_move(file)).collect();
+        let moved = if files.is_empty() { Ok(()) } else { request(&files) };
+        // A request that fails can still move some of the files.
+        let (left, gone): (Vec<&BookRow>, Vec<&BookRow>) = books.iter().partition(|book| self.path_of(book).try_exists().unwrap_or(true));
+        self.is_there()?;
+        self.db.transaction(|db| gone.iter().try_for_each(|book| db.delete_book(book.id))).map_err(|e| e.to_string())?;
+        let Some(book) = left.first() else { return Ok(()) };
+        let why = moved.map_or_else(|e| e.to_string(), |()| "the file is locked or not accessible".into());
+        Err(format!("Could not move {} to the Trash: {why}", book.title))
     }
 
     /// Brings the books level with the files, which the user can move, rename and change outside the app.
@@ -343,6 +353,15 @@ impl Library {
         }
         out
     }
+}
+
+/// Finder moves none of the files in a request if one of them is locked, which is the flag UF_IMMUTABLE (2).
+fn can_move(file: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let locked = fs::metadata(file).is_ok_and(|m| std::os::macos::fs::MetadataExt::st_flags(&m) & 2 != 0);
+    #[cfg(not(target_os = "macos"))]
+    let locked = false;
+    file.exists() && !locked
 }
 
 fn is_there(root: &Path) -> Result<(), String> {
@@ -856,6 +875,55 @@ mod tests {
         fs::write(lib.path_of(&book()), [0xff; 8]).unwrap();
         lib.sync(12).unwrap();
         assert_eq!((lib.db.books().unwrap().len(), book().id, book().words), (1, id, Some(9)));
+    }
+
+    #[test]
+    fn a_failed_request_removes_only_the_books_whose_file_is_gone() {
+        let (_dir, lib, source) = library("remove-some");
+        for now in 0..4 {
+            fs::write(&source, FB2.replace("The Nellie.", &format!("The Nellie {now}."))).unwrap();
+            lib.add(&source, "", now).unwrap();
+        }
+        let request = |files: &[PathBuf]| {
+            for file in [&files[0], &files[1], &files[3]] {
+                fs::remove_file(file).unwrap();
+            }
+            Err(trash::Error::TargetedRoot)
+        };
+        lib.remove_with(&lib.db.books().unwrap(), request).unwrap_err();
+        let left: Vec<String> = lib.db.books().unwrap().into_iter().map(|book| book.path).collect();
+        assert_eq!(left, ["Heart of Darkness, Joseph Conrad 3.fb2"]);
+    }
+
+    #[test]
+    fn a_library_that_is_not_there_keeps_its_books() {
+        let (_dir, lib, source) = library("remove-gone");
+        lib.add(&source, "", 10).unwrap();
+        let away = lib.root.with_extension("away");
+        lib.remove_with(&lib.db.books().unwrap(), |_| Ok(fs::rename(&lib.root, &away).unwrap())).unwrap_err();
+        assert_eq!(lib.db.books().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_locked_file_does_not_stop_the_other_books() {
+        let (_dir, lib, source) = library("remove-locked");
+        for now in 0..3 {
+            fs::write(&source, FB2.replace("The Nellie.", &format!("The Nellie {now}."))).unwrap();
+            lib.add(&source, "", now).unwrap();
+        }
+        let locked = lib.root.join("Heart of Darkness, Joseph Conrad 2.fb2");
+        let lock = |flag: &str| assert!(std::process::Command::new("chflags").arg(flag).arg(&locked).status().unwrap().success());
+        lock("uchg");
+        let request = |files: &[PathBuf]| {
+            files.iter().for_each(|file| fs::remove_file(file).unwrap());
+            Ok(())
+        };
+        let removed = lib.remove_with(&lib.db.books().unwrap(), request);
+        lock("nouchg");
+        removed.unwrap_err();
+        let left: Vec<String> = lib.db.books().unwrap().into_iter().map(|book| book.path).collect();
+        assert_eq!(left, ["Heart of Darkness, Joseph Conrad 2.fb2"]);
     }
 
     #[test]
