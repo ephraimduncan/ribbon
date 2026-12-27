@@ -427,6 +427,47 @@ mod tests {
     }
 
     #[test]
+    fn a_book_with_many_places_builds_only_the_places_near_the_screen() {
+        let folder = std::env::temp_dir().join(format!("ribbon-many-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut app = App::blank(folder.clone());
+        app.demo = true;
+        app.create_library();
+        let lines: String = (0..500).map(|n| format!("<p>The sea {n}.</p>")).collect();
+        std::fs::write(app.location.join("a.fb2"), format!("<FictionBook><body><section>{lines}</section></body></FictionBook>")).unwrap();
+        app.lib.as_ref().unwrap().sync(10).unwrap();
+        app.refresh();
+        let book = app.data.books[0].clone();
+        let file = folder.join("search.db");
+        update(&TextIndex::open(&file).unwrap(), &app.location, &[Listed { id: book.id, path: book.path, size: book.size }], &|_| {}).unwrap();
+        app.text = Some(TextSearch::start(&file, Arc::default(), None));
+        app.go(Nav::Text);
+        set_words(&mut app, "sea");
+        while app.text.as_ref().unwrap().answered != "sea" {
+            poll(&mut app, &mut Tx::default());
+            std::thread::yield_now();
+        }
+        open_book(&mut app, book.id);
+        let last = app.text.as_ref().unwrap().all[&book.id][499].place;
+        let mut rt = Runtime::new(app, crate::views::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let built = |rt: &Runtime<App>| rt.elements().iter().filter(|e| e.role == "link" && e.key.as_ref().is_some_and(|key| key.starts_with("text-place-"))).count();
+        assert!((3..50).contains(&built(&rt)));
+        for _ in 0..5 {
+            rt.wheel(900.0, 500.0, -1e6);
+            rt.frame(0.1);
+        }
+        assert!((3..50).contains(&built(&rt)));
+        assert!(rt.find(&format!("text-more-{}", book.id)).is_some_and(|at| at.1 < 900.0));
+        let (x, y) = rt.find(&format!("text-place-{}-{}-{}-{}", book.id, last.chapter, last.block, last.offset)).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert_eq!(rt.state.reader.as_ref().unwrap().sought.as_ref().unwrap().place, last);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn an_index_that_does_not_open_answers_with_the_error() {
         let folder = std::env::temp_dir().join(format!("ribbon-text-search-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);

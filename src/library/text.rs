@@ -180,7 +180,8 @@ impl TextIndex {
         let mut rows = find.query(params![asked, per_book as i64])?;
         let mut found: Vec<BookHits> = Vec::new();
         while let Some(r) = rows.next()? {
-            let hit = self.marked_hit(r.get(0)?, r.get(2)?, r.get(3)?, r.get(4)?, &r.get::<_, String>(5)?)?;
+            let (row, chapter, block) = (r.get(0)?, r.get(2)?, r.get(3)?);
+            let hit = marked_hit(row, chapter, block, r.get(4)?, &r.get::<_, String>(5)?, self.head(row >> BOOK_BITS, chapter, block)?);
             match found.last_mut() {
                 Some(last) if last.book == hit.book => last.hits.push(hit),
                 _ => found.push(BookHits { book: hit.book, count: r.get::<_, i64>(1)? as usize, hits: vec![hit] }),
@@ -195,7 +196,13 @@ impl TextIndex {
         let rows = rows_of(book);
         let mut find = self.conn.prepare_cached("SELECT rowid, chapter, block, through, highlight(blocks, 0, char(1), char(2)) FROM blocks WHERE blocks MATCH ?1 AND rowid >= ?2 AND rowid < ?3 ORDER BY rowid")?;
         let found: Vec<(i64, i64, i64, i64, String)> = find.query_map(params![asked, rows.start, rows.end], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
-        found.into_iter().map(|(row, chapter, block, through, marked)| self.marked_hit(row, chapter, block, through, &marked)).collect()
+        let heads: Vec<(i64, i64, String)> = self
+            .conn
+            .prepare_cached("SELECT chapter, block, title FROM heads WHERE book = ?1 ORDER BY chapter, block, rowid")?
+            .query_map([book], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let head = |chapter, block| heads[..heads.partition_point(|h| (h.0, h.1) <= (chapter, block))].last().map_or(String::new(), |h| h.2.clone());
+        Ok(found.into_iter().map(|(row, chapter, block, through, marked)| marked_hit(row, chapter, block, through, &marked, head(chapter, block))).collect())
     }
 
     /// The places in the books that cite the passage, or any verse of its chapter when the passage has no verse.
@@ -227,7 +234,7 @@ impl TextIndex {
                 }
                 None => (place, clip(text, &found)),
             };
-            let hit = Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found, opens };
+            let hit = Hit { book, place, head: self.head(book, chapter, block)?, through: through as f32 / 1000.0, text, marks, found, opens };
             cites.push(Cite { passage: Passage { book: passage.book, chapter: passage.chapter, verses }, hit });
         }
         Ok(cites)
@@ -275,19 +282,11 @@ impl TextIndex {
         self.conn.execute("INSERT INTO blocks (blocks) VALUES ('optimize')", []).map(drop)
     }
 
-    fn marked_hit(&self, row: i64, chapter: i64, block: i64, through: i64, marked: &str) -> rusqlite::Result<Hit> {
-        let (whole, found) = unmark(marked);
-        let book = row >> BOOK_BITS;
-        let place = Place { chapter: chapter as usize, block: block as usize, offset: found.first().map_or(0, |m| m.start) };
-        let (text, marks) = clip(&whole, &found);
-        Ok(Hit { book, place, head: self.head(book, place)?, through: through as f32 / 1000.0, text, marks, found, opens: place })
-    }
-
-    fn head(&self, book: BookId, place: Place) -> rusqlite::Result<String> {
+    fn head(&self, book: BookId, chapter: i64, block: i64) -> rusqlite::Result<String> {
         let title = self
             .conn
             .prepare_cached("SELECT title FROM heads WHERE book = ?1 AND (chapter < ?2 OR (chapter = ?2 AND block <= ?3)) ORDER BY chapter DESC, block DESC LIMIT 1")?
-            .query_row(params![book, place.chapter as i64, place.block as i64], |r| r.get(0))
+            .query_row([book, chapter, block], |r| r.get(0))
             .optional()?;
         Ok(title.unwrap_or_default())
     }
@@ -435,6 +434,13 @@ fn phrase(word: &str) -> Option<String> {
     let prefix = word.ends_with('*');
     let inner = word.trim_end_matches('*').trim_matches('"');
     inner.chars().any(char::is_alphanumeric).then(|| format!("\"{}\"{}", inner.replace('"', "\"\""), if prefix { "*" } else { "" }))
+}
+
+fn marked_hit(row: i64, chapter: i64, block: i64, through: i64, marked: &str, head: String) -> Hit {
+    let (whole, found) = unmark(marked);
+    let place = Place { chapter: chapter as usize, block: block as usize, offset: found.first().map_or(0, |m| m.start) };
+    let (text, marks) = clip(&whole, &found);
+    Hit { book: row >> BOOK_BITS, place, head, through: through as f32 / 1000.0, text, marks, found, opens: place }
 }
 
 fn unmark(marked: &str) -> (String, Vec<Range<usize>>) {
@@ -601,6 +607,19 @@ mod tests {
         index.add(&listed(1), &book).unwrap();
         let heads: Vec<String> = index.hits_in(1, "loyal OR father").unwrap().into_iter().map(|hit| hit.head).collect();
         assert_eq!(heads, ["Chapter 8, Christ", "Chapter 9, The Father", "Chapter 9, The Father"]);
+    }
+
+    #[test]
+    fn all_places_have_the_headings_that_the_best_places_have() {
+        let (_dir, index) = index("same-heads");
+        let mut book = book(&[("", &["The sea."]), ("One", &["The sea.", "The sea.", "The sea."]), ("Two", &["The sea."])]);
+        book.toc = [("One", 1, 1), ("Part of One", 1, 1), ("Two", 2, 0)].map(|(title, chapter, block)| TocEntry { title: title.into(), chapter, block, depth: 0 }).into();
+        index.add(&listed(1), &book).unwrap();
+        index.add(&listed(2), &book).unwrap();
+        let mut best = index.search("sea", 9).unwrap().remove(1).hits;
+        best.sort_by_key(|hit| hit.place);
+        assert_eq!(best.iter().map(|hit| hit.head.as_str()).collect::<Vec<_>>(), ["", "", "Part of One", "Part of One", "Two"]);
+        assert_eq!(index.hits_in(2, "sea").unwrap(), best);
     }
 
     #[test]

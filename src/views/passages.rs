@@ -136,20 +136,34 @@ fn found_book(s: &App, id: BookId) -> Option<El> {
     match t.found.as_ref()? {
         Found::Places(books) => {
             let b = books.iter().find(|b| b.book == id)?;
-            let hits = t.all.get(&id).unwrap_or(&b.hits).iter().map(|h| (h, None)).collect();
-            Some(group(s, t, book, hits, (b.count, "place", "places"), &p))
+            let listed = t.all.get(&id).unwrap_or(&b.hits).len();
+            Some(group(s, t, book, listed, (b.count, "place", "places"), &p))
         }
         Found::Quotes(_, books) => {
             let b = books.iter().find(|b| b.book == id)?;
-            let shown = if t.open.contains(&id) { b.cites.len() } else { BEST };
-            let hits = b.cites.iter().take(shown).map(|c| (&c.hit, Some(c.passage.label()))).collect();
-            Some(group(s, t, book, hits, (b.cites.len(), "quote", "quotes"), &p))
+            Some(group(s, t, book, b.cites.len(), (b.cites.len(), "quote", "quotes"), &p))
         }
         Found::MostQuoted(_) | Found::Failed(_) => None,
     }
 }
 
-fn group(s: &App, t: &TextSearch, book: &BookRow, hits: Vec<(&Hit, Option<String>)>, (count, one, many): (usize, &str, &str), p: &Palette) -> El {
+/// Place `i` in the list of one book, with its passage when it is a quotation.
+fn place(s: &App, id: BookId, i: usize) -> Option<(&Hit, Option<String>)> {
+    let t = s.text.as_ref()?;
+    match t.found.as_ref()? {
+        Found::Places(books) => {
+            let hits = t.all.get(&id).or_else(|| Some(&books.iter().find(|b| b.book == id)?.hits))?;
+            Some((hits.get(i)?, None))
+        }
+        Found::Quotes(_, books) => {
+            let c = books.iter().find(|b| b.book == id)?.cites.get(i)?;
+            Some((&c.hit, Some(c.passage.label())))
+        }
+        Found::MostQuoted(_) | Found::Failed(_) => None,
+    }
+}
+
+fn group(s: &App, t: &TextSearch, book: &BookRow, listed: usize, (count, one, many): (usize, &str, &str), p: &Palette) -> El {
     let about = row().w(296.0).gap(16.0)
         .child(cover(s, book, 56.0, 84.0, false))
         .child(col().max_w(224.0).gap(2.0).pt(2.0)
@@ -169,8 +183,28 @@ fn group(s: &App, t: &TextSearch, book: &BookRow, hits: Vec<(&Hit, Option<String
                 }
             })
     });
-    let passages = col().grow(1.0).min_w(280.0).max_w(600.0).gap(16.0).children(hits.into_iter().map(|(hit, cite)| passage(hit, cite, p))).children(more);
+    let places = if open { vec![every_place(id, listed)] } else { (0..BEST).filter_map(|i| place(s, id, i)).map(|(hit, cite)| passage(hit, cite, p)).collect() };
+    let passages = col().grow(1.0).min_w(280.0).max_w(600.0).gap(16.0).children(places).children(more);
     row().key(format!("text-{id}")).flex_wrap().gaps(20.0, 40.0).py(28.0).border_sides([1.0, 0.0, 0.0, 0.0], p.hairline).border_layout().child(about).child(passages)
+}
+
+fn every_place(id: BookId, listed: usize) -> El {
+    col()
+        .key("places")
+        .w_full()
+        .gap(16.0)
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.5, 0.25)
+        .virtual_rows(
+            listed,
+            120.0,
+            move |s: &App, i| Cow::Owned(place(s, id, i).map_or_else(String::new, |(hit, _)| place_key(hit))),
+            move |s: &App, i| place(s, id, i).map_or_else(el, |(hit, cite)| passage(hit, cite, &Palette::day())),
+        )
+}
+
+fn place_key(hit: &Hit) -> String {
+    format!("text-place-{}-{}-{}-{}", hit.book, hit.place.chapter, hit.place.block, hit.place.offset)
 }
 
 fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
@@ -182,7 +216,7 @@ fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
     let italic_cite = cite.map(|c| Span::new(0, c.len()).italic()).into_iter().collect();
     let label = format!("{} ({line})", hit.text);
     let hit = hit.clone();
-    ui::pressable(col().key(format!("text-place-{}-{}-{}-{}", hit.book, hit.place.chapter, hit.place.block, hit.place.offset)).role("link").label(label).gap(8.0).px(10.0).py(8.0).ml(-10.0).mr(-10.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
+    ui::pressable(col().key(place_key(&hit)).role("link").label(label).gap(8.0).px(10.0).py(8.0).ml(-10.0).mr(-10.0).radius(RADIUS_CONTROL).hover_fill(p.hover())
         .child(words)
         .child(rich(line, italic_cite).font(tabular(face(12.0, 400.0, 16.0))).color(p.label))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| text_search::open_place(s, &hit, tx)))
