@@ -103,7 +103,7 @@ fn zoomed(r: &Reader, p: &Palette, name: &str) -> El {
     let (window_w, window_h) = r.window.get();
     let (w, h) = r.picture_size(name).unwrap_or((1.0, 1.0));
     let scale = ((window_w - 48.0).max(1.0) / w.max(1.0)).min((window_h - 48.0).max(1.0) / h.max(1.0)).min(2.0);
-    let (w, h) = ((w * scale).round(), (h * scale).round());
+    let (w, h) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
     let picture = el().size(w, h).pixels_fit(&r.picture(name, w), SurfaceFit::Fill);
     row().key("zoomed").role("button").label("Close the picture").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(p.wall.alpha(0.97))
         .child(picture)
@@ -237,7 +237,11 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
         }
         let laid = &column.blocks[i];
         if y + laid.height > top {
-            frame = frame.child(block(r, p, chapter, i, laid, block_key(prefix, chapter, i)).absolute(0.0, y - top));
+            let shown = block(r, p, chapter, i, laid, block_key(prefix, chapter, i));
+            frame = frame.child(match laid.part(top - y, bottom - y, r.look.line()) {
+                Some((at, height, before)) => el().w(spread.column).h(height).clip_soft(0.0).child(shown.absolute(0.0, -before)).absolute(0.0, y - top + at),
+                None => shown.absolute(0.0, y - top),
+            });
         }
     }
     let mut leaf = selectable(el().key(format!("{prefix}page")).w(spread.column).h(spread.height).child(frame));
@@ -252,7 +256,7 @@ fn page(r: &Reader, p: &Palette, column: &Column, chapter: usize, number: usize,
 
 fn selectable(e: El) -> El {
     e.selection_group(true)
-        .selection_copy(|selection| Some(selection.text().replace('\u{a0}', " ").replace(super::flow::JOINER, "")))
+        .selection_copy(|selection| Some(selection.text().replace(super::flow::GAP, "").replace('\u{a0}', " ").replace([super::flow::JOINER, super::flow::BREAK], "")))
         .on_selection_change(|s: &mut App, change, tx: &mut Tx| {
             let Some(r) = &mut s.reader else { return };
             let picked = if change.dragging() { None } else { change.selection().and_then(|sel| r.pick(sel)) };
@@ -460,6 +464,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 });
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
+        Shape::Missing { words } => el().key(key).w(width).h(laid.height).pt(ty.line).child(text(words).font(ty.caption()).color(p.label).w_full().wrap().align(Align::Center)),
         Shape::Opening { label, title, italic, struck, hang } => {
             memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p), || {
                 let placed = |words: El| match laid.align {
@@ -503,7 +508,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                         Face::Italic => span.italic(),
                         Face::Bold => span.bold(),
                         Face::BoldItalic => span.bold().italic(),
-                        Face::Caps => span.size(ty.caps()),
+                        Face::Caps => span.size(if laid.small { ty.small() } else { ty }.caps()),
                         Face::Regular => span,
                     }
                 });
@@ -512,11 +517,10 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let marked: Vec<(std::ops::Range<usize>, &Highlight)> = if mark_count == 0 {
                     Vec::new()
                 } else {
-                    chapter_marks[..marks_end].iter().filter(|h| index <= h.end.block).filter_map(|h| {
+                    chapter_marks[..marks_end].iter().filter(|h| index <= h.end.block).flat_map(|h| {
                         let from = if h.start.block == index { h.start.offset } else { 0 };
                         let to = if h.end.block == index { h.end.offset } else { source.len() };
-                        let range = composed.display_at(from)..composed.display_at(to);
-                        (range.start < range.end).then_some((range, h))
+                        composed.parts(composed.display_at(from)..composed.display_at(to)).into_iter().map(move |range| (range, h))
                     }).collect()
                 };
                 let with = |stroke: Stroke| marked.iter().filter(move |(_, h)| h.stroke == stroke);
@@ -525,7 +529,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 let font = if heading { ty.heading() } else if laid.small { ty.caption() } else { ty.body() };
                 let hung = if laid.marker.is_empty() { laid.hang } else { 0.0 };
                 let mut words = rich(composed.display.clone(), spans.chain(rules).chain(underlines).collect()).font(font).color(p.ink)
-                    .w(width - 2.0 * inset - laid.hang + hung).pl(hung).wrap_greedy().selectable(true).selection_color(p.selection());
+                    .w(width - 2.0 * inset - laid.left - laid.hang + hung).pl(hung).wrap_greedy().selectable(true).selection_color(p.selection());
                 words = match laid.align {
                     Side::Center => words.align(Align::Center),
                     Side::End => words.align(Align::End),
@@ -547,9 +551,9 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 for hyphen in &composed.hyphens {
                     words = words.uncopied(hyphen.clone());
                 }
-                let found = sought.into_iter().flatten().map(|range| TextHighlight::new(composed.display_at(range.start)..composed.display_at(range.end), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
+                let found = sought.into_iter().flatten().flat_map(|range| composed.parts(composed.display_at(range.start)..composed.display_at(range.end))).map(|range| TextHighlight::new(range, p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
                 let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)).chain(found);
-                let struck = src_block.struck.iter().map(|range| (composed.display_at(range.start), composed.display_at(range.end), None));
+                let struck = src_block.struck.iter().flat_map(|range| composed.parts(composed.display_at(range.start)..composed.display_at(range.end))).map(|range| (range.start, range.end, None));
                 let words = words.text_highlights(bands).strikes(struck.chain(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1)))));
                 if heading {
                     el().key(key.clone()).w(width).pt(ty.line).child(words.key("words"))
@@ -558,9 +562,9 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                     if let Some(target) = laid.marker_link.clone() {
                         marker = marker.role("link").cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx: &mut Tx| follow(s, &target, tx));
                     }
-                    row().key(key.clone()).w(width).px(inset).items_start().child(marker).child(words.key("words"))
-                } else if quote {
-                    el().key(key.clone()).w(width).px(inset).child(words.key("words"))
+                    row().key(key.clone()).w(width).px(inset).pl(inset + laid.left).items_start().child(marker).child(words.key("words"))
+                } else if quote || laid.left > 0.0 {
+                    el().key(key.clone()).w(width).px(inset).pl(inset + laid.left).child(words.key("words"))
                 } else {
                     words.key(key.clone())
                 }
