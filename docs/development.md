@@ -34,7 +34,7 @@ cargo run -- --search ~/Books/Ribbon --for "loyalty father"
 cargo run -- --search ~/Books/Ribbon --for "John 14:12"
 ```
 
-The command reads the library and does not change it. It makes the index in the temporary folder, or in the file that `RIBBON_INDEX` names. Then it prints the books that have all of the words, with the best three places in each book. For a Bible reference, it also prints the places that quote the verse. Add `--book ID` to print each place in one book.
+The command reads the library and does not change it. It makes the index in the temporary folder, or in the file that `RIBBON_INDEX` names. Then it prints the first eight books that have all of the words, with the best three places in each book. For a Bible reference, it also prints the first 12 places that quote the verse. Add `--book ID` to print each place in one book.
 
 ## Ribbon.app
 
@@ -63,7 +63,7 @@ The script signs the app, sends it to Apple for the notarization, and puts `Ribb
 ## Files from other projects
 
 - `assets/fonts`: Literata, Newsreader and Inter, with their SIL Open Font License texts.
-- `assets/bibles`: the text of each version of the Bible, as gzip of JSON. The World English Bible comes from bible.helloao.org. The other versions come from FlowCast, and most of them have a copyright.
+- `assets/bibles`: the text of each version of the Bible, as gzip of JSON. The World English Bible comes from bible.helloao.org. The other versions come from FlowCast, and most of them have a copyright. The files here contain corrections that the FlowCast files do not have, so do not replace them with a new copy.
 - `fixtures/moby-dick.html`: the first chapters of Moby-Dick from the Standard Ebooks edition (CC0).
 - `fixtures/covers`: the cover or the title page of the first edition of each book. `fixtures/covers/README.md` gives the source of each picture.
 
