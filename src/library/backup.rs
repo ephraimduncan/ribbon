@@ -570,6 +570,22 @@ fn sql_ref(v: &Sql) -> ToSqlOutput<'_> {
     })
 }
 
+/// The setting that stays while the records of a backup are not in the library yet. An import that stops
+/// half way then runs again at the next start, and no backup goes over the records before that.
+const WAITING: &str = "records-waiting";
+
+pub fn awaits_records(lib: &Library) -> Result<bool, String> {
+    if !lib.root.join(RECORDS).exists() {
+        lib.db.conn.execute("DELETE FROM settings WHERE key = ?1", [WAITING]).map_err(fail)?;
+        return Ok(false);
+    }
+    let new: bool = lib.db.conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM books) AND NOT EXISTS (SELECT 1 FROM settings)", [], |r| r.get(0)).map_err(fail)?;
+    if new {
+        lib.db.set_setting(WAITING, "1").map_err(fail)?;
+    }
+    Ok(lib.db.setting(WAITING).is_some())
+}
+
 /// macOS and git can change the letter case or the Unicode form of a path.
 pub(super) fn fold(path: &str) -> String {
     ComposingNormalizerBorrowed::new_nfc().normalize(&path.to_lowercase()).into_owned()
@@ -725,9 +741,12 @@ pub fn import(lib: &Library) -> Result<Vec<String>, String> {
         let mut last_sql = String::new();
         for (table, list) in child_tables {
             let fields = known(table)?;
-            let mut del = conn.prepare(&format!("DELETE FROM {table} WHERE book = ?1"))?;
-            for &id in ids.values() {
-                del.execute([id])?;
+            // Only tags come from the book files. Rows of the other tables are what the user added while the records waited.
+            if table == "tags" {
+                let mut del = conn.prepare("DELETE FROM tags WHERE book = ?1")?;
+                for &id in ids.values() {
+                    del.execute([id])?;
+                }
             }
             last_keys.clear();
             last_sql.clear();
@@ -788,18 +807,25 @@ pub fn import(lib: &Library) -> Result<Vec<String>, String> {
                 }
             }
         }
-        Ok(())
+        conn.execute("DELETE FROM settings WHERE key = ?1", [WAITING])?;
+        // SQLite keeps a value of the wrong type, and one such value stops the read of its whole list.
+        for book in lib.db.books()? {
+            lib.db.bookmarks(book.id)?;
+        }
+        lib.db.highlights(None)?;
+        lib.db.reading()?;
+        lib.db.columns()?;
+        lib.db.searches().map(drop)
     };
     conn.execute_batch("BEGIN").map_err(fail)?;
-    match write() {
-        Ok(()) => conn.execute_batch("COMMIT").map_err(fail)?,
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            return Err(format!("Could not read {RECORDS}: {e}"));
-        }
+    let written = write()
+        .map_err(|e| format!("Could not read {RECORDS}: {e}"))
+        .and_then(|()| import_shelves(lib, &records.shelves))
+        .and_then(|()| conn.execute_batch("COMMIT").map_err(fail));
+    if written.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
     }
-    import_shelves(lib, &records.shelves)?;
-    Ok(missing)
+    written.map(|()| missing)
 }
 
 /// Git keeps no empty folder and no order of folders.
@@ -815,7 +841,7 @@ fn import_shelves(lib: &Library, names: &[JsonSql]) -> Result<(), String> {
         if let Some(&shelf) = there.get(name) {
             order.push(shelf.clone());
         } else {
-            lib.add_shelf(name).map_err(|e| format!("Could not make the shelf {name}: {e}"))?;
+            lib.add_shelf(name)?;
             order.push(clean(name));
         }
     }
@@ -1002,6 +1028,9 @@ fn undo_large_commits(root: &Path) -> Result<(), String> {
 
 fn commit(lib: &Library) -> Result<bool, String> {
     let root = &lib.root;
+    if lib.db.setting(WAITING).is_some() {
+        return Err(format!("Ribbon has not read the records in {RECORDS} yet, so it does not write over them. Correct that file, or remove it, and start Ribbon again."));
+    }
     refuse_links(root)?;
     ignore_database(root)?;
     // A book can move while git reads the files, and then its records have the old path.
@@ -1165,6 +1194,83 @@ mod tests {
         assert_eq!((marks.len(), marks[0].note.as_str(), marks[0].start), (1, "A yawl.", place));
         assert_eq!(copy.db.reading().unwrap()[0].seconds, 600);
         assert_eq!(copy.db.setting("layout").as_deref(), Some("table"));
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn an_import_that_stopped_runs_again_and_no_backup_goes_over_its_records() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-again-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let (first, second, remote) = (scratch.join("first"), scratch.join("second"), scratch.join("remote.git"));
+        let lib = Library::open(&first).unwrap();
+        fs::write(first.join("heart.fb2"), BOOK).unwrap();
+        lib.sync(10).unwrap();
+        let mark = |lib: &Library, text: &str| {
+            let book = lib.db.books().unwrap()[0].id;
+            lib.db.add_highlight(&Highlight { book, text: text.into(), created: 20, ..Highlight::default() }).unwrap();
+        };
+        mark(&lib, "Nellie");
+        run(&scratch, "git", &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
+        run(&first, "git", &["init", "-q", "-b", "main"]).unwrap();
+        run(&first, "git", &["remote", "add", "origin", &remote.to_string_lossy()]).unwrap();
+        fs::write(first.join(".gitignore"), format!("{DB_NAME}*\n")).unwrap();
+        save(&lib, 40).unwrap();
+        run(&scratch, "git", &["clone", "-q", &remote.to_string_lossy(), "second"]).unwrap();
+        let open = || {
+            let mut app = crate::state::App::blank(scratch.clone());
+            app.open_library(&second);
+            app
+        };
+        let marks = |app: &crate::state::App| app.data.highlights.iter().map(|h| h.text.clone()).collect::<Vec<_>>();
+
+        drop(Library::open(&second).unwrap());
+        assert_eq!(marks(&open()), ["Nellie"], "the app stopped before the first book came in");
+
+        fs::remove_file(second.join(DB_NAME)).unwrap();
+        let cut = Library::open(&second).unwrap();
+        assert!(awaits_records(&cut).unwrap());
+        cut.sync(30).unwrap();
+        drop(cut);
+        assert_eq!(marks(&open()), ["Nellie"], "the app stopped before the records came in");
+
+        fs::remove_file(second.join(DB_NAME)).unwrap();
+        let good = fs::read(second.join(RECORDS)).unwrap();
+        fs::write(second.join(RECORDS), "<<<<<<< HEAD").unwrap();
+        let app = open();
+        assert!(app.notice.is_some() && app.data.highlights.is_empty());
+        let copy = app.lib.as_ref().unwrap();
+        assert!(save(copy, 50).is_err());
+        assert_eq!(fs::read(second.join(RECORDS)).unwrap(), b"<<<<<<< HEAD");
+        mark(copy, "yawl");
+        fs::write(second.join(RECORDS), good).unwrap();
+        let mut app = open();
+        assert_eq!((app.notice.take(), marks(&app).len()), (None, 2));
+        save(app.lib.as_ref().unwrap(), 60).unwrap();
+        mark(app.lib.as_ref().unwrap(), "later");
+        assert_eq!(marks(&open()).len(), 3, "the records come in one time only");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn records_wait_for_a_shelf_that_cannot_be_made() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-shelf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("heart.fb2"), BOOK).unwrap();
+        let records = json!({"books": [{"path": "heart.fb2", "rating": 4}], "shelves": ["Sea", "To lend"], "bookmarks": [{"book": "heart.fb2", "chapter": 0, "block": 0, "offset": 0, "created": 20}]});
+        fs::write(scratch.join(RECORDS), records.to_string()).unwrap();
+        fs::write(scratch.join("To lend"), "in the way").unwrap();
+        let open = || {
+            let mut app = crate::state::App::blank(scratch.clone());
+            app.open_library(&scratch);
+            let marks = app.lib.as_ref().unwrap().db.bookmarks(app.data.books[0].id).unwrap().len();
+            (app.notice.is_some(), marks, app.data.books[0].rating, app.data.shelves.len())
+        };
+        assert_eq!(open(), (true, 0, 0, 1));
+        assert!(commit(&Library::open(&scratch).unwrap()).is_err());
+        fs::remove_file(scratch.join("To lend")).unwrap();
+        assert_eq!(open(), (false, 1, 4, 2));
+        assert_eq!(open(), (false, 1, 4, 2));
         let _ = fs::remove_dir_all(&scratch);
     }
 
@@ -1536,6 +1642,36 @@ mod tests {
         import(&lib).unwrap();
         let b = lib.db.books().unwrap().into_iter().find(|b| b.path == "A/B.fb2").unwrap();
         assert_eq!(b.tags, ["sea"]);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn records_with_a_value_of_the_wrong_type_do_not_hide_the_books() {
+        let scratch = std::env::temp_dir().join(format!("ribbon-backup-types-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let lib = Library::open(&scratch).unwrap();
+        fs::write(scratch.join("heart.fb2"), BOOK).unwrap();
+        lib.sync(10).unwrap();
+        lib.db.add_bookmark(&crate::library::db::Bookmark { book: lib.db.books().unwrap()[0].id, ..Default::default() }).unwrap();
+        export(&lib).unwrap();
+        let good: Value = serde_json::from_str(&fs::read_to_string(scratch.join(RECORDS)).unwrap()).unwrap();
+        for (list, field, value, fits) in [
+            ("books", "series_index", json!("2"), true),
+            ("books", "series_index", json!("II"), false),
+            ("books", "rating", json!(300), false),
+            ("books", "added", json!(1.5), false),
+            ("bookmarks", "page", json!("ix"), false),
+        ] {
+            let mut records = good.clone();
+            records["books"][0]["title"] = json!(field);
+            records[list][0][field] = value;
+            fs::write(scratch.join(RECORDS), records.to_string()).unwrap();
+            let came = import(&lib);
+            let books = lib.db.books().unwrap();
+            assert_eq!((came.is_ok(), books[0].title == field), (fits, fits), "{field}");
+            assert!(lib.db.bookmarks(books[0].id).is_ok());
+            lib.db.set_meta(books[0].id, &Meta { title: "T".into(), ..Meta::default() }).unwrap();
+        }
         let _ = fs::remove_dir_all(&scratch);
     }
 

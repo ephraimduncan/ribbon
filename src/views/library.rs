@@ -1,11 +1,11 @@
-use super::{cover, day, megabytes, plural, time_left};
+use super::{copying, cover, day, megabytes, notice, plural, time_left};
 use crate::actions;
 use crate::library::db::{BookId, BookRow, Highlight, Status};
 use crate::state::{App, Backup, Carried, Nav, Sheet, Sort, SortBy};
 use crate::theme::{self, Palette, RADIUS_SHEET, face, italic, tabular, tracked};
 use crate::ui;
 use rune::memo::memo;
-use rune::{Drag, El, GrowthSpec, Phase, Pick, Picked, PopupItem, PopupMenu, ScrollSpec, Shadow, Span, TextCase, Tx, col, el, rich, row, text};
+use rune::{Drag, El, GrowthSpec, Key, KeyEvent, Phase, Pick, Picked, PopupItem, PopupMenu, ScrollSpec, Shadow, Span, TextCase, Tx, col, el, rich, row, text};
 use std::borrow::Cow;
 
 pub fn view(s: &App) -> El {
@@ -56,7 +56,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .child(entry("nav-stats".into(), "Statistics", Nav::Stats));
         let section = |title: &'static str, count: usize, build_rows: &dyn Fn() -> Vec<El>| {
             let folded = s.folded.contains(title);
-            let head = row().key(format!("section-{title}")).role("button").label(title).expanded(!folded).h(28.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
+            let head = ui::focusable(row().key(format!("section-{title}")).role("button").label(title).expanded(!folded)).focus_ring(2.0, -2.0, p.ink).h(28.0).px(8.0).gap(8.0).center_y().radius(theme::RADIUS_CONTROL).hover_fill(p.hover())
                 .child(text(title).font(italic(12.0, 16.0)).color(p.label).grow(1.0))
                 .children(folded.then(|| text(count.to_string()).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)))
                 .child(ui::fold_mark(folded, p.label))
@@ -95,9 +95,9 @@ fn sidebar(s: &App, p: &Palette) -> El {
                 s.index.series.iter().map(|(series, _)| entry(format!("series-{series}"), series, Nav::Series(series.clone()))).collect()
             }));
         }
-        let summary = if s.data.books.is_empty() { "Empty".to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
+        let summary = if s.data.books.is_empty() { if s.data.unread { "Could not be read" } else { "Empty" }.to_string() } else { format!("{}, {}", plural(s.data.books.len(), "book", "books"), megabytes(s.size())) };
         let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
-        let foot = col().key("folder").px(20.0)
+        let foot = ui::focusable(col().key("folder").role("button")).focus_ring(2.0, -2.0, p.ink).px(20.0)
             .child(text(root).font(face(12.0, 400.0, 17.0)).color(p.ink).truncate_middle())
             .child(text(summary).font(tabular(face(12.0, 400.0, 17.0))).color(p.label))
             .on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx));
@@ -118,7 +118,7 @@ fn sidebar(s: &App, p: &Palette) -> El {
             .child(ui::name("Backup", p))
             .child(ui::leader(p))
             .child(text(stands).font(tabular(face(12.0, 400.0, 16.0))).color(colour))
-            .focusable(true).focus_ring(2.0, -2.0, p.ink)
+            .focus_ring(2.0, -2.0, p.ink)
             .on_press(|s: &mut App| match s.backup() {
                 Backup::Off => actions::ask_backup(s),
                 Backup::Failed(why) => s.sheet = Some(Sheet::BackupFailed(why)),
@@ -225,11 +225,10 @@ fn shelf_filter(s: &App, p: &Palette) -> El {
 }
 
 fn add_books(s: &App) -> El {
-    if s.incoming.is_empty() {
-        return ui::button("add", "Add books", s).on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx));
+    match copying(s) {
+        Some(words) => ui::primary("add", words).opacity(0.55).inert(),
+        None => ui::button("add", "Add books", s).on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx)),
     }
-    let done = s.incoming_total - s.incoming.len() + 1;
-    ui::primary("add", format!("Copying {done} of {}…", s.incoming_total)).opacity(0.55).inert()
 }
 
 fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> El {
@@ -240,10 +239,8 @@ fn toolbar(s: &App, p: &Palette, hint: &'static str, width: f32, right: El) -> E
     if !s.search.text.trim().is_empty() && !s.data.books.is_empty() {
         left = left.child(ui::word("save-search", "Save search", false, p).on_press(actions::name_search));
     }
-    if let Some(notice) = &s.notice {
-        left = left.child(text(notice).key("notice").font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).truncate().max_w(360.0).on_press(|s: &mut App| s.notice = None));
-    }
-    row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(left).child(right)
+    let tools = row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(left).child(right);
+    col().gap(12.0).child(tools).children(notice(s))
 }
 
 fn layout_and_add(s: &App) -> El {
@@ -255,18 +252,37 @@ pub(super) fn main(key: &'static str, gap: f32) -> El {
     col().key(key).grow(1.0).min_w(0.0).h_full().pl(56.0).pr(56.0 - PAGE_INSET).pt(20.0 - PAGE_INSET).gap(gap)
 }
 
+/// Keeps the width of this element as the width of the page.
+pub(super) fn measured(e: El) -> El {
+    e.on_layout(|s: &mut App, [_, _, w, _]| {
+        if w > 0.0 && (s.page_width.get() - w).abs() > 1.0 {
+            s.page_width.set(w);
+        }
+    })
+}
+
 fn empty(s: &App, p: &Palette) -> El {
     let root = s.lib.as_ref().map(|l| s.tilde(&l.root)).unwrap_or_default();
     let or_open = if cfg!(target_os = "macos") { ", or open one from Finder" } else { "" };
+    let (title, more) = if s.data.unread {
+        ("Ribbon could not read your books.", format!("The files are still in {root}. Quit Ribbon and open it again."))
+    } else {
+        ("No books yet.", format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window{or_open}. Ribbon copies each book into {root} and leaves the original where it was."))
+    };
     let words = col().gap(12.0)
-        .child(text("No books yet.").font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
-        .child(text(format!("Drop EPUB, MOBI, AZW3 or FB2 files on this window{or_open}. Ribbon copies each book into {root} and leaves the original where it was.")).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
+        .child(text(title).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink))
+        .child(text(more).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap());
     let buttons = row().gap(12.0)
         .child(ui::primary("add-first", "Add books…").on_press_tx(|_: &mut App, tx: &mut Tx| actions::pick_books(tx)))
         .child(ui::button("show-folder", "Show the folder", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::show_folder(s, tx)));
     main("empty", 40.0)
         .child(toolbar(s, p, "Search your library", 320.0, add_books(s)))
-        .child(col().w(520.0).h(264.0).gap(24.0).justify_center().child(words).child(buttons))
+        .child(col().w_full().max_w(520.0).h(264.0).gap(24.0).justify_center().child(words).child(buttons))
+}
+
+/// Other books need a new key, so that the list starts at its top.
+fn list_key(s: &App) -> String {
+    format!("books-{:?}-{:?}-{}", s.nav, s.shelf, s.search.text)
 }
 
 fn cover_cols(width: f32) -> usize {
@@ -276,14 +292,13 @@ fn cover_cols(width: f32) -> usize {
 fn covers(s: &App, p: &Palette) -> El {
     let (shown, shown_rev, hero) = s.shown_with_hero();
     let rest_count = shown.len() - usize::from(hero.is_some());
-    let cols = cover_cols(s.covers_width.get());
+    let cols = cover_cols(s.page_width.get());
     let grid_rows = rest_count.div_ceil(cols);
     let header_rows = if hero.is_some() { 2 } else { 1 };
     let total_rows = header_rows + grid_rows;
     let hero_id = hero.map(|(_, i)| s.data.books[i].id);
     let version = (shown_rev, cols, hero_id);
-    let list = col()
-        .key("grid")
+    let list = measured(col().key("grid"))
         .w_full()
         .pb(56.0)
         .growth(GrowthSpec::default())
@@ -302,7 +317,7 @@ fn covers(s: &App, p: &Palette) -> El {
                     return Cow::Borrowed("sort-bar");
                 }
                 let r = i - header;
-                let cols = cover_cols(s.covers_width.get());
+                let cols = cover_cols(s.page_width.get());
                 let first_pos = r * cols;
                 let shown_pos = match hero {
                     Some((hp, _)) if first_pos >= hp => first_pos + 1,
@@ -313,16 +328,13 @@ fn covers(s: &App, p: &Palette) -> El {
             },
             |s: &App, i| cover_virtual_row(s, i),
         );
+    // The scroll area cuts off what is outside it, so it has room for the focus rings.
     let scroll = col()
-        .key("covers-scroll")
-        .w_full()
+        .key(list_key(s))
+        .px(4.0)
+        .mx(-4.0)
         .grow(1.0)
         .min_h(0.0)
-        .on_layout(|s: &mut App, [_, _, w, _]| {
-            if w > 0.0 && (s.covers_width.get() - w).abs() > 1.0 {
-                s.covers_width.set(w);
-            }
-        })
         .child(list)
         .scroll(ScrollSpec::default());
     let mut covers = main("covers", 40.0)
@@ -342,10 +354,10 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
         && i == 0
     {
         let book = &s.data.books[hero_idx];
-        return memo("hero", (s.data_rev, book.id), || col().key("hero").w_full().pb(40.0).child(continue_reading(s, book, &p)));
+        return memo("hero", (s.data_rev, book.id, s.selected.contains(&book.id)), || col().key("hero").w_full().pb(40.0).child(continue_reading(s, book, &p)));
     }
     if i + 1 == header {
-        let sort = row().key("sort").h(20.0).gap(6.0).center_y()
+        let sort = ui::focusable(row().key("sort").role("button").label(format!("Sort: {}", sort_name(s.sort())))).radius(theme::RADIUS_CONTROL).focus_ring(2.0, 2.0, p.ink).h(20.0).gap(6.0).center_y()
             .child(text(sort_name(s.sort())).font(face(13.0, 500.0, 20.0)).color(p.ink))
             .child(ui::chevron(p.ink))
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
@@ -367,7 +379,7 @@ fn cover_virtual_row(s: &App, i: usize) -> El {
         return row().w_full().pb(20.0).items_start().child(sort);
     }
     let r = i - header;
-    let cols = cover_cols(s.covers_width.get());
+    let cols = cover_cols(s.page_width.get());
     let rest_count = shown.len() - usize::from(hero.is_some());
     let last_row = r + 1 >= rest_count.div_ceil(cols);
     let start = r * cols;
@@ -403,7 +415,7 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
     let titles = col().gap(6.0)
         .child(text(&book.title).font(tracked(face(34.0, 400.0, 40.0), -0.015)).color(p.ink).w_full().wrap().max_lines(2))
-        .child(text(&book.author).font(face(15.0, 400.0, 22.0)).color(p.label));
+        .child(text(&book.author).font(face(15.0, 400.0, 22.0)).color(p.label).w_full().truncate());
     let bar = row().w_full().h(2.0).fill(p.hairline).child(el().w_frac(book.progress.clamp(0.0, 1.0) as f32).min_w(2.0).h(2.0).fill(theme::ribbon()));
     let r = &book.reading;
     let pages = if r.pages == 0 { String::new() } else { [format!("Page {} of {}", r.page, r.pages), time_left(r.minutes_left)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ") };
@@ -411,12 +423,12 @@ fn continue_reading(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(ui::primary("continue", "Continue").on_press(move |s: &mut App| actions::open(s, id)))
         .child(text(&r.label).font(face(13.0, 400.0, 16.0)).color(p.ink).grow(1.0).min_w(0.0).truncate())
         .child(text(pages).font(tabular(face(13.0, 400.0, 16.0))).color(p.label));
-    let details = col().w(560.0).py(2.0).justify_between()
+    let details = col().grow(1.0).min_w(340.0).max_w(560.0).py(2.0).gap(8.0).justify_between()
         .child(titles)
         .child(text(&r.excerpt).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap().max_lines(3))
         .child(col().gap(16.0).child(bar).child(stand));
-    let picture = carries(cover(s, book, 176.0, 264.0, true), id).on_press(move |s: &mut App| actions::open(s, id));
-    row().key("continue-reading").gap(40.0).child(picture).child(details)
+    let picture = carries(with_menu(ticked_cover(s, book, 176.0, 264.0), id), id).label(book.title.clone()).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx));
+    row().key("continue-reading").w_full().flex_wrap().gaps(20.0, 40.0).child(picture).child(details)
 }
 
 fn standing(book: &BookRow) -> String {
@@ -436,38 +448,48 @@ fn press_cover(s: &mut App, id: i64, tx: &mut Tx) {
     }
 }
 
+fn with_menu(e: El, id: i64) -> El {
+    e.on_secondary_press(move |s: &mut App, press, tx: &mut Tx| actions::book_menu(s, with_ticked(s, id), press, tx))
+}
+
+fn ticked_cover(s: &App, book: &BookRow, w: f32, h: f32) -> El {
+    let picture = cover(s, book, w, h, true);
+    if !s.selected.contains(&book.id) {
+        return picture;
+    }
+    // The ring is inside the cover: the edge of the scrolling page cuts off a ring outside it.
+    let ring = Shadow { inset: true, ..theme::ring(3.0, Palette::day().ink) };
+    picture.checked(true).child(el().absolute(0.0, 0.0).size(w, h).radius(theme::RADIUS_COVER).box_shadow(ring))
+}
+
 fn tile(s: &App, book: &BookRow, p: &Palette) -> El {
     let id = book.id;
-    let on = s.selected.contains(&id);
-    let mut picture = cover(s, book, 156.0, 234.0, true);
-    if on {
-        // The ring is inside the cover: the edge of the scrolling page cuts off a ring outside it.
-        let ring = rune::Shadow { inset: true, ..theme::ring(3.0, p.ink) };
-        picture = picture.child(el().absolute(0.0, 0.0).size(156.0, 234.0).radius(theme::RADIUS_COVER).box_shadow(ring));
-    }
+    let picture = ticked_cover(s, book, 156.0, 234.0);
     let caption = col().gap(2.0)
-        .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate())
+        .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate().a11y_hidden())
         .child(row().gap(8.0).justify_between()
             .child(text(&book.author).font(face(12.0, 400.0, 16.0)).color(p.label).shrink().truncate())
             .child(text(standing(book)).font(tabular(face(12.0, 400.0, 16.0))).color(p.label)));
-    col().key(format!("book-{id}")).role("button").label(book.title.clone()).w(156.0).gap(12.0)
-        .child(carries(ui::pressable(picture), id).label(book.title.clone()).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx)))
-        .child(caption)
-        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| actions::book_menu(s, with_ticked(s, id), press, tx))
+    let picture = carries(with_menu(ui::pressable(picture), id), id).label(book.title.clone()).focus_ring(2.0, 2.0, p.ink).on_press_tx(move |s: &mut App, tx: &mut Tx| press_cover(s, id, tx));
+    with_menu(col().key(format!("book-{id}")).w(156.0).gap(12.0).child(picture).child(caption), id)
 }
 
 const DASH: &str = "—";
 const TITLE: f32 = 240.0;
+const NARROW: f32 = 110.0;
+const CUSTOM: f32 = 140.0;
+/// The least width of a row without custom columns.
+const COLUMNS: f32 = 16.0 + 28.0 + TITLE + 3.0 * NARROW + 84.0 + 112.0 + 64.0;
 
 fn narrows(cell: El) -> El {
-    cell.shrink().min_w(110.0)
+    cell.shrink().min_w(NARROW)
 }
 
 fn table(s: &App, p: &Palette) -> El {
     let (shown, shown_rev) = s.shown_indices();
     let head = |key: &'static str, name: &str, width: Option<f32>, by: SortBy| {
         let sorted = s.table_sort.filter(|sort| sort.by == by).map(|sort| !sort.down);
-        let cell = text(name).key(key).role("columnheader").font(italic(13.0, 16.0)).color(p.label).sorted(sorted)
+        let cell = column_head(key, name, p).sorted(sorted)
             .on_press(move |s: &mut App| s.sort_table(by));
         match width {
             Some(width) => cell.w(width),
@@ -475,7 +497,7 @@ fn table(s: &App, p: &Palette) -> El {
         }
     };
     let all = !shown.is_empty() && s.selected.len() >= shown.len() && shown.iter().all(|&i| s.selected.contains(&s.data.books[i].id));
-    let tick_all = row().key("check-all").role("checkbox").label("Select all").checked(all).w(28.0).h(30.0).center_y().child(ui::checkbox(all)).on_press(move |s: &mut App| s.tick_all(!all));
+    let tick_all = ui::focusable(row().key("check-all")).role("checkbox").label("Select all").checked(all).w(28.0).h(30.0).center_y().child(ui::checkbox(all).focus_ring(2.0, 2.0, p.ink)).on_press(move |s: &mut App| s.tick_all(!all));
     let mut header = row().key("header").h(30.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(tick_all)
         .child(head("head-title", "Title", None, SortBy::Title).min_w(TITLE))
@@ -483,17 +505,19 @@ fn table(s: &App, p: &Palette) -> El {
         .child(narrows(head("head-series", "Series", Some(170.0), SortBy::Series)))
         .child(narrows(head("head-tags", "Tags", Some(160.0), SortBy::Tags)))
         .child(head("head-rating", "Rating", Some(84.0), SortBy::Rating))
-        .child(head("head-time", "Time to read", Some(112.0), SortBy::Words))
+        .child(head("head-time", "Time to read", Some(112.0), SortBy::Time))
         .child(head("head-format", "Format", Some(64.0), SortBy::Format));
     for column in &s.data.columns {
         let id = column.id;
-        let cell = text(&column.name).key(format!("head-column-{id}")).role("columnheader").font(italic(13.0, 16.0)).color(p.label)
-            .on_press(move |s: &mut App| s.sort_table(SortBy::Column(id)));
-        header = header.child(cell.w(140.0));
+        let cell = column_head(format!("head-column-{id}"), &column.name, p).on_press(move |s: &mut App| s.sort_table(SortBy::Column(id)));
+        header = header.child(cell.w(CUSTOM));
     }
     let header = header.on_secondary_press(|s: &mut App, press, tx: &mut Tx| actions::column_menu(s, press, tx));
     let rows = col()
         .key("table-rows")
+        .role("grid")
+        .label("Books")
+        .focus_group()
         .w_full()
         .pb(96.0)
         .growth(GrowthSpec::default())
@@ -517,13 +541,21 @@ fn table(s: &App, p: &Palette) -> El {
                 memo(format!("row-{id}"), (s.data_rev, on, s.data.columns.len()), || table_row(s, book, &p))
             },
         );
+    // A window too narrow for the columns scrolls the table sideways.
+    let sheet = col().grow(1.0).min_w(COLUMNS + CUSTOM * s.data.columns.len() as f32).h_full()
+        .child(header)
+        .child(col().key(list_key(s)).w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec::default()));
     let mut page = main("table", 24.0)
         .child(toolbar(s, p, "Search, or try author:eliot tag:sea", 360.0, layout_and_add(s)))
-        .child(col().grow(1.0).min_h(0.0).child(header).child(col().w_full().grow(1.0).min_h(0.0).child(rows).scroll(ScrollSpec::default())));
+        .child(row().key("table-scroll").w_full().grow(1.0).min_h(0.0).scroll_x().child(sheet));
     if !s.selected.is_empty() {
         page = page.child(row().pin(Some(0.0), None, Some(0.0), Some(44.0)).justify_center().child(bulk_bar(s)));
     }
     page
+}
+
+fn column_head(key: impl Into<String>, name: &str, p: &Palette) -> El {
+    ui::focusable(text(name).key(key).role("columnheader")).font(italic(13.0, 16.0)).color(p.label).focus_ring(2.0, 2.0, p.ink)
 }
 
 fn muted(value: &str, size: f32, p: &Palette, ink: bool) -> El {
@@ -545,9 +577,9 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
     let thumb = if book.has_cover { thumb } else { thumb.fill(p.plinth) };
     let rating = if book.rating == 0 { row().w(84.0).child(muted("", 13.0, p, false)) } else { row().w(84.0).center_y().child(ui::stars(book.rating, p.ink)) };
     let time_str = s.index.pace.time_to_read(book).unwrap_or_default();
-    let mut line = row().key(format!("row-{id}")).role("row").h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .child(row().key("check").role("checkbox").checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
-        .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate()))
+    let mut line = ui::focusable(row().key(format!("row-{id}")).role("row")).focus_ring(2.0, -2.0, p.ink).h(44.0).px(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        .child(row().key("check").role("checkbox").label(book.title.clone()).checked(on).w(28.0).h(44.0).center_y().child(ui::checkbox(on)).on_press_tx(move |s: &mut App, tx: &mut Tx| s.tick(id, tx.mods().shift)))
+        .child(row().grow(1.0).min_w(TITLE).gap(12.0).pr(12.0).center_y().child(thumb).child(text(&book.title).font(face(13.0, 500.0, 16.0)).color(p.ink).shrink().truncate().a11y_hidden()))
         .child(narrows(row().w(170.0).pr(12.0).child(muted(&book.author, 13.0, p, true).shrink())))
         .child(narrows(row().w(170.0).pr(12.0).child(muted(&series, 13.0, p, true).shrink())))
         .child(narrows(row().w(160.0).pr(12.0).child(muted(&book.tags.join(", "), 12.0, p, false).shrink())))
@@ -556,10 +588,10 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
         .child(text(&book.format).font(tracked(face(10.0, 400.0, 16.0), 0.06)).text_case(TextCase::Uppercase).color(p.label).w(64.0));
     for column in &s.data.columns {
         let value = muted(book.custom.get(&column.id).map_or("", String::as_str), 12.0, p, false);
-        line = line.child(row().w(140.0).child(value.shrink()));
+        line = line.child(row().w(CUSTOM).child(value.shrink()));
     }
     let line = if on { line.fill(p.plinth) } else { line.hover_fill(theme::rgb(0xFAFAFA)) };
-    carries(line, id).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    carries(with_menu(line, id), id).on_press_tx(move |s: &mut App, tx: &mut Tx| {
             let mods = tx.mods();
             if mods.cmd || mods.shift {
                 s.tick(id, mods.shift);
@@ -568,7 +600,14 @@ fn table_row(s: &App, book: &BookRow, p: &Palette) -> El {
             }
         })
         .on_double_press(move |s: &mut App| actions::open(s, id))
-        .on_secondary_press(move |s: &mut App, press, tx: &mut Tx| actions::book_menu(s, with_ticked(s, id), press, tx))
+        .on_key(move |s: &mut App, event: &KeyEvent, tx: &mut Tx| {
+            match &event.key {
+                Key::Enter => actions::open(s, id),
+                Key::Text(t) if t == " " && !tx.key_repeat() => s.tick(id, event.mods.shift),
+                _ => return false,
+            }
+            true
+        })
 }
 
 fn bulk_bar(s: &App) -> El {
@@ -622,8 +661,10 @@ fn highlights(s: &App, p: &Palette) -> El {
     let export = ui::button("export", "Export…", s).on_press_tx(|s: &mut App, tx: &mut Tx| actions::export_highlights(s, tx));
     let search = ui::search_field("search", &s.highlight_search, "Search highlights and notes", 320.0, |s| &mut s.highlight_search);
     main("highlights", 28.0)
-        .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
-        .child(col().grow(1.0).min_h(0.0).child(head).child(col().w_full().grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
+        .child(col().gap(12.0)
+            .child(row().key("toolbar").h(32.0).justify_between().center_y().window_drag().child(search).child(row().gap(12.0).center_y().child(export)))
+            .children(notice(s)))
+        .child(col().grow(1.0).min_h(0.0).child(head).child(col().key(format!("highlight-list-{}", s.highlight_search.text)).px(10.0).mx(-10.0).grow(1.0).min_h(0.0).child(groups).scroll(ScrollSpec::default())))
 }
 
 fn quote(h: &Highlight, p: &Palette) -> El {
@@ -633,7 +674,7 @@ fn quote(h: &Highlight, p: &Palette) -> El {
         parts.push(format!("page {}", h.page));
     }
     parts.push(day(h.created));
-    let mut block = col().key(format!("highlight-{}", h.id)).gap(8.0)
+    let mut block = ui::focusable(col().key(format!("highlight-{}", h.id)).role("link")).press_on_return().radius(theme::RADIUS_CONTROL).focus_ring(2.0, 6.0, p.ink).gap(8.0)
         .child(text(&h.text).font(face(17.0, 400.0, 27.0)).color(p.ink).w_full().wrap());
     if !h.note.is_empty() {
         let note = format!("Note. {}", h.note);

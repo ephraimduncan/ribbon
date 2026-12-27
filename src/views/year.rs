@@ -1,5 +1,5 @@
 use super::cover;
-use super::stats::{bars, dash, date, figure, grouped, small, span, tally};
+use super::stats::{bars, dash, day_as, figure, grouped, small, span, tally};
 use crate::bible::view::icon_button;
 use crate::hash::FastMap;
 use crate::library::db::{BookId, BookRow, Read, Status, day_of};
@@ -98,7 +98,8 @@ fn weeks(s: &App, year: i32, reading: &[&Read], today: i32, p: &Palette) -> El {
     }
     let total: i64 = weeks.iter().filter_map(|week| week.1).sum();
     let read = weeks.iter().filter(|week| week.1 > Some(0)).count().max(1) as i64;
-    let said = match s.pointed.and_then(|day| weeks.iter().find(|week| week.0 == day)) {
+    let pointed = s.pointed.filter(|_| s.sheet.is_none());
+    let said = match pointed.and_then(|day| weeks.iter().find(|week| week.0 == day)) {
         Some((day, seconds)) => text(format!("{} to {} · {}", date(*day), date((day + 6).min(new_year(year + 1) - 1)), span(seconds.unwrap_or(0)))).color(p.ink),
         None => text(format!("{} · {} in a week of reading", span(total), span(total / read))).color(p.label),
     };
@@ -108,7 +109,7 @@ fn weeks(s: &App, year: i32, reading: &[&Read], today: i32, p: &Palette) -> El {
         let cell = row().grow(1.0).min_w(0.0).h(14.0);
         if *day == first { cell.children(name) } else { cell.justify_center().children(name) }
     });
-    bars("Each week", &weeks, today - (today - first).rem_euclid(7), s.pointed, months, said, p)
+    bars("Each week", &weeks, today - (today - first).rem_euclid(7), pointed, months, said, p)
 }
 
 fn section(name: &str, books: Vec<El>, p: &Palette) -> Option<El> {
@@ -125,7 +126,7 @@ fn tile(s: &App, book: &BookRow, about: String, p: &Palette) -> El {
     let picture = ui::pressable(cover(s, book, 124.0, 186.0, true)).role("button").label(book.title.clone()).focus_ring(2.0, 2.0, p.ink)
         .on_press(move |s: &mut App| s.sheet = Some(Sheet::Stats(id)));
     let caption = col().gap(2.0)
-        .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate())
+        .child(text(&book.title).font(face(13.0, 500.0, 18.0)).color(p.ink).w_full().truncate().a11y_hidden())
         .child(text(about).font(tabular(face(12.0, 400.0, 16.0))).color(p.label));
     col().key(format!("year-book-{id}")).w(124.0).gap(12.0).child(picture).child(caption)
 }
@@ -148,6 +149,11 @@ fn longest_run(days: &BTreeSet<i32>) -> usize {
         run = if days.contains(&(day - 1)) { run + 1 } else { 1 };
         run
     }).max().unwrap_or(0)
+}
+
+/// The page names the year.
+fn date(day: i32) -> String {
+    day_as(day, "%-d %b")
 }
 
 fn year_of(day: i32) -> i32 {

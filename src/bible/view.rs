@@ -6,7 +6,7 @@ use crate::reader::{BAR_HEIGHT, Reader};
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, small_caps, tabular, tracked};
 use crate::ui;
-use rune::{Align, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
+use rune::{Align, Current, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
 
 const INSET: f32 = 46.0;
 const CELL: f32 = 39.0;
@@ -80,7 +80,7 @@ pub fn pane(r: &Reader, p: &Palette) -> El {
             None => button.opacity(0.35).inert(),
         }
     };
-    let place = ui::word("bible-place", &bible.place.chapter_label(), bible.index.is_some(), p).gap(4.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
+    let place = ui::word("bible-place", &bible.place.chapter_label(), bible.index.is_some(), p).expanded(bible.index.is_some()).gap(4.0).child(ui::chevron(p.ink)).on_press_tx(|s: &mut App, tx: &mut Tx| {
         let Some(r) = &mut s.reader else { return };
         r.bible.browsed = r.bible.place.book;
         r.bible.index = if r.bible.index.is_some() { None } else { Some(Tab::Book) };
@@ -322,7 +322,7 @@ fn books(r: &Reader, p: &Palette) -> El {
                 r.bible.index = Some(Tab::Verse);
                 show(s, Passage::chapter(i, 1), tx);
             });
-        if i == here { line.fill(p.plinth) } else { line.hover_fill(p.hover()) }
+        if i == here { line.fill(p.plinth).current(Current::True) } else { line.hover_fill(p.hover()) }
     };
     col().w_full()
         .child(part("Old Testament", p))
@@ -338,5 +338,5 @@ fn part(title: &str, p: &Palette) -> El {
 fn cell(number: u16, here: bool, p: &Palette) -> El {
     let cell = row().key(format!("bible-cell-{number}")).role("button").size(CELL, 32.0).center().radius(RADIUS_CONTROL)
         .child(text(number.to_string()).font(tabular(face(13.0, if here { 500.0 } else { 400.0 }, 16.0))).color(p.ink));
-    if here { cell.fill(p.plinth) } else { cell.hover_fill(p.hover()) }
+    if here { cell.fill(p.plinth).current(Current::True) } else { cell.hover_fill(p.hover()) }
 }

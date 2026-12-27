@@ -1,4 +1,4 @@
-use super::{cover, plural};
+use super::{cover, notice, plural};
 use crate::library::db::{BookId, BookRow};
 use crate::library::text::{Hit, Progress};
 use crate::state::App;
@@ -23,7 +23,7 @@ const BEST: usize = 3;
 
 pub(super) fn page(s: &App, p: &Palette) -> El {
     let Some(t) = &s.text else {
-        return super::library::main("text", 28.0).child(words("Ribbon reads the text of the books when the library opens.", p));
+        return super::library::main("text", 28.0).children(notice(s)).child(words("Ribbon reads the text of the books when the library opens.", p));
     };
     let field = ui::search_field("text", &t.words, "Search the words of every book", 440.0, text_search::words_of);
     let toolbar = row().key("toolbar").h(32.0).center_y().gap(12.0).window_drag().child(field).child(shelf_choice(t, p));
@@ -32,7 +32,8 @@ pub(super) fn page(s: &App, p: &Palette) -> El {
         None => el(),
         Some(found) => results(s, t, found, p),
     };
-    super::library::main("text", 28.0).child(toolbar).child(col().key("text-results").w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
+    let key = format!("text-results-{:?}-{}", t.shelf, t.answered);
+    super::library::main("text", 28.0).child(col().gap(12.0).child(toolbar).children(notice(s))).child(col().key(key).w_full().grow(1.0).min_h(0.0).child(body).scroll(ScrollSpec::default()))
 }
 
 fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
@@ -51,12 +52,17 @@ fn welcome(s: &App, t: &TextSearch, p: &Palette) -> El {
         Progress { done, total } if done < total => format!("Ribbon is reading the books: {done} of {total}."),
         _ => format!("Ribbon has read all {}, {:.1} million words.", plural(books, "book", "books"), words_read as f64 / 1e6),
     };
+    let state = match &t.found {
+        _ if t.is_closed() => format!("Ribbon could not open its index of the words, so it cannot search the books. {}", mend(s, t)),
+        Some(Found::Failed(why)) => format!("The index of the words gave an error: {why}. {}", mend(s, t)),
+        _ => state,
+    };
     col().key("text-welcome").max_w(620.0).pt(36.0).gap(12.0)
         .child(text(format!("Search the words of all {}.", plural(books, "book", "books"))).font(tracked(face(30.0, 400.0, 36.0), -0.015)).color(p.ink).w_full().wrap())
         .child(rich(lead, italics).font(face(15.0, 400.0, 24.0)).color(p.ink).w_full().wrap())
         .child(examples)
         .children(most_quoted)
-        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0))
+        .child(text(state).key("text-state").font(tabular(face(12.0, 400.0, 16.0))).color(p.label).pt(28.0).w_full().wrap())
 }
 
 fn suggestion(shown: &str, ask: &str, what: &str, p: &Palette) -> El {
@@ -71,6 +77,7 @@ fn suggestion(shown: &str, ask: &str, what: &str, p: &Palette) -> El {
 fn results(s: &App, t: &TextSearch, found: &Found, p: &Palette) -> El {
     let shelved = |book: BookId| s.book(book).is_some_and(|row| t.shelf.as_deref().is_none_or(|shelf| row.shelf() == shelf));
     let (head, shown): (El, Rc<[BookId]>) = match found {
+        Found::Failed(why) => return nothing("Ribbon could not search your books.", &format!("The index of the words gave an error: {why}. {}", mend(s, t)), p),
         Found::Places(books) => {
             let books: Vec<_> = books.iter().filter(|b| shelved(b.book)).collect();
             let places: usize = books.iter().map(|b| b.count).sum();
@@ -119,7 +126,7 @@ fn found_book(s: &App, id: BookId) -> Option<El> {
             let hits = b.cites.iter().take(shown).map(|c| (&c.hit, Some(c.passage.label()))).collect();
             Some(group(s, t, book, hits, (b.cites.len(), "quote", "quotes"), &p))
         }
-        Found::MostQuoted(_) => None,
+        Found::MostQuoted(_) | Found::Failed(_) => None,
     }
 }
 
@@ -162,6 +169,10 @@ fn passage(hit: &Hit, cite: Option<String>, p: &Palette) -> El {
         .on_press_tx(move |s: &mut App, tx: &mut Tx| text_search::open_place(s, &hit, tx)))
 }
 
+fn mend(s: &App, t: &TextSearch) -> String {
+    format!("Quit Ribbon and open it again. If the error stays, quit Ribbon, delete {} and open Ribbon again. It then makes the index again from your books.", s.tilde(&t.file))
+}
+
 fn nothing(title: &str, more: &str, p: &Palette) -> El {
     col().key("text-nothing").max_w(560.0).pt(8.0).gap(8.0)
         .child(text(title).font(face(20.0, 400.0, 28.0)).color(p.ink))
@@ -185,10 +196,9 @@ fn shelf_choice(t: &TextSearch, p: &Palette) -> El {
         let shelves = s.data.shelves.iter().map(|shelf| (format!("shelf:{shelf}"), shelf.clone()));
         let options: Vec<(String, String)> = [("all".into(), "All books".into()), ("shelf:".into(), NO_SHELF.into())].into_iter().chain(shelves).collect();
         let chosen = t.shelf.as_ref().map_or("all".into(), |shelf| format!("shelf:{shelf}"));
-        tx.popup_menu(PopupMenu::picker(options, &chosen), "text-shelf", |s: &mut App, picked, tx| {
+        tx.popup_menu(PopupMenu::picker(options, &chosen), "text-shelf", |s: &mut App, picked, _| {
             if let (Some(t), Some(picked)) = (&mut s.text, picked) {
                 t.shelf = picked.strip_prefix("shelf:").map(str::to_string);
-                text_search::hold_scroll(tx);
             }
         });
     })
