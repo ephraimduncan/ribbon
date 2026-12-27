@@ -1,12 +1,12 @@
 use super::books::{BOOKS, NEW_TESTAMENT, Passage};
 use super::{Picked, Run, Tab, VERSIONS, WIDTH};
 use crate::library::db::{Pen, Stroke, Tint};
-use crate::reader::view::{act, bar_rule, block_key, float_panel, running_head, stroke_letter, tab, tint_dot};
+use crate::reader::view::{act, bar_rule, float_panel, keep, running_head, stroke_letter, tab, tint_dot};
 use crate::reader::{BAR_HEIGHT, Reader};
 use crate::state::App;
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face, family, italic, small_caps, tabular, tracked};
 use crate::ui;
-use rune::{Align, Current, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
+use rune::{Align, Current, Cursor, Drag, El, Phase, PopupItem, PopupMenu, ScrollSpec, Side, Span, TextHighlight, TextStyle, Tx, col, el, rich, row, text};
 
 const INSET: f32 = 46.0;
 const CELL: f32 = 39.0;
@@ -17,14 +17,16 @@ pub fn open(s: &mut App, passage: Passage, tx: &mut Tx) {
     let Some(picked) = r.picked.take() else { return };
     let keep = (!r.bible.open).then(|| r.depth_of(picked.start));
     let pages = r.look.pages();
-    if pages && keep.is_some() {
+    if keep.is_some() {
         r.place = picked.start;
-        tx.instant();
+        if pages {
+            tx.instant();
+        }
     }
     show(s, passage, tx);
     tx.clear_text_selection();
-    if let Some(depth) = keep.filter(|_| !pages) {
-        tx.scroll_key_to(block_key("", picked.start.chapter, picked.start.block), depth);
+    if let Some((depth, r)) = keep.filter(|_| !pages).zip(s.reader.as_mut()) {
+        r.scroll_to(picked.start, depth, tx);
     }
 }
 
@@ -57,6 +59,9 @@ pub fn show(s: &mut App, passage: Passage, tx: &mut Tx) {
     act(s, |r, lib, _| {
         r.bible.quoted = quoted;
         r.bible.go(&lib.db, passage);
+        if r.narrow() {
+            r.panel = None;
+        }
         r.retype();
         land(r, tx);
     });
@@ -213,7 +218,7 @@ fn verse(r: &Reader, p: &Palette, run: &Run, font: TextStyle) -> El {
         .child(text(number).font(figures).color(if named { p.ink } else { p.label }).min_w(28.0).mt(4.0).align(Align::End))
         .child(words);
     let cell = if named { cell.fill(p.plinth) } else { cell };
-    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().pin(Some(0.0), None, Some(0.0), Some(-36.0)).justify_center().raise().child(pen_menu(r)));
+    let menu = bible.picked.as_ref().filter(|picked| picked.last == run.first).map(|_| row().anchored(format!("verse-{}", run.first), Side::Bottom, Align::Center, 2.0).anchored_in("chapter").raise().child(pen_menu(r)));
     cell.children(menu)
 }
 
@@ -246,11 +251,7 @@ fn pen_menu(r: &Reader) -> El {
 }
 
 fn mark(s: &mut App, pen: Option<Pen>, tx: &mut Tx) {
-    let mut saved = Ok(());
-    act(s, |r, lib, _| saved = r.bible.mark(&lib.db, pen));
-    if let Err(e) = saved {
-        s.notice = Some(format!("Ribbon could not save the mark. Try again. ({e})"));
-    }
+    keep(s, |r, lib, _| r.mark_verses(lib, pen));
     tx.clear_text_selection();
 }
 

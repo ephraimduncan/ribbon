@@ -457,7 +457,7 @@ impl Book {
         }
         for (i, chapter) in self.chapters.iter_mut().enumerate() {
             if chapter.title.is_empty() {
-                chapter.title = self.toc.iter().rev().find(|t| t.chapter <= i).map(|t| t.title.clone()).unwrap_or_default();
+                chapter.title = self.toc.iter().filter(|t| t.chapter <= i).max_by_key(|t| (t.chapter, t.block)).map(|t| t.title.clone()).unwrap_or_default();
             }
         }
     }
@@ -496,7 +496,14 @@ impl Book {
     }
 
     pub fn words(&self) -> usize {
-        self.chapters.iter().flat_map(|c| &c.blocks).map(|b| count_words(&b.text)).sum()
+        self.chapters.iter().flat_map(|c| &c.blocks).map(Block::words).sum()
+    }
+}
+
+impl Block {
+    /// The words that the page shows. The text of a picture is its description, which does not show.
+    pub fn words(&self) -> usize {
+        if self.kind == Kind::Image { 0 } else { count_words(&self.text) }
     }
 }
 

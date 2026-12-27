@@ -556,6 +556,14 @@ mod tests {
     }
 
     #[test]
+    fn the_page_list_of_an_ncx_is_not_part_of_the_contents() {
+        let ncx = r#"<ncx><navList/><pageList><navLabel><text>Pages</text></navLabel><pageTarget><navLabel><text>{10}</text></navLabel><content src="a.xhtml#p10"/></pageTarget></pageList>
+            <navMap><navPoint><navLabel><text>One</text></navLabel><content src="a.xhtml"/></navPoint></navMap>
+            <navList><navTarget><navLabel><text>Map</text></navLabel><content src="a.xhtml#map"/></navTarget></navList></ncx>"#;
+        assert_eq!(toc_links(ncx, "toc.ncx"), [("One".to_string(), Some("a.xhtml".to_string()), 0)]);
+    }
+
+    #[test]
     fn finds_the_cover_by_its_name_when_the_metadata_names_none() {
         let opf = r#"<package><metadata><meta name="cover" content="cover-img"/></metadata><manifest>
             <item href="images/back-cover.jpg" id="image_1" media-type="image/jpeg"/>

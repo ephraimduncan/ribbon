@@ -93,6 +93,7 @@ fn main() {
             }
         })
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
+        .on_quit(|s: &mut App, _| reader::view::keep_place(s))
         .run();
 }
 

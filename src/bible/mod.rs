@@ -240,6 +240,11 @@ impl Bible {
         self.picked = None;
         self.save_marks(db).inspect_err(|_| self.marks = before)
     }
+
+    pub fn set_marks(&mut self, db: &Db, marks: BTreeMap<(usize, u16, u16), Pen>) -> rusqlite::Result<()> {
+        let before = std::mem::replace(&mut self.marks, marks);
+        self.save_marks(db).inspect_err(|_| self.marks = before)
+    }
 }
 
 #[cfg(test)]

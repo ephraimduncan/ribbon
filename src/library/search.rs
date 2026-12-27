@@ -1,5 +1,5 @@
 use super::db::{BookRow, Status};
-use crate::book::html::{find_ascii_ci, find_byte};
+use crate::book::html::find_ascii_ci;
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,35 +226,6 @@ pub fn column_name(name: &str) -> String {
 /// Looks for a folded needle.
 pub fn contains_ci(haystack: &str, needle: &str) -> bool {
     find_ascii_ci(haystack.as_bytes(), needle.as_bytes()).is_some() || fold(haystack).contains(needle)
-}
-
-/// Only two non-ASCII code points in all of Unicode produce an ASCII byte under `.to_lowercase()`:
-/// `'İ'` (U+0130, `C4 B0` -> `"i\u{307}"`) and `'K'` (U+212A, `E2 84 AA` -> `"k"`).
-#[inline]
-pub(crate) fn has_special_ascii_lower(hay: &[u8], has_i: bool, has_k: bool) -> bool {
-    if has_i {
-        let mut pos = 1;
-        while pos < hay.len() {
-            let Some(rel) = find_byte(&hay[pos..], 0xB0) else { break };
-            let at = pos + rel;
-            if hay[at - 1] == 0xC4 {
-                return true;
-            }
-            pos = at + 1;
-        }
-    }
-    if has_k {
-        let mut pos = 2;
-        while pos < hay.len() {
-            let Some(rel) = find_byte(&hay[pos..], 0xAA) else { break };
-            let at = pos + rel;
-            if hay[at - 2] == 0xE2 && hay[at - 1] == 0x84 {
-                return true;
-            }
-            pos = at + 1;
-        }
-    }
-    false
 }
 
 /// The two sides of a `field:value` term.

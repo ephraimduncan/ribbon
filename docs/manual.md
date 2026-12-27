@@ -38,7 +38,7 @@ The search field accepts words and `field:value` terms.
 
 The books with the most places come first, with the three best places of each book. **All 15 places, in order** shows each place of that book. The menu beside the field keeps the search on one shelf. Select a place to open the book there. The search panel of the reader then shows the other places in that book.
 
-A place that quotes a verse also opens the Bible at that verse. At the end of the chapter, the Bible shows each verse of the chapter that your books quote, with the number of books. Select a verse to see the places that quote it.
+A place that quotes a verse also opens the Bible at that verse. A narrow window shows the Bible and not the search panel. At the end of the chapter, the Bible shows each verse of the chapter that your books quote, with the number of books. Select a verse to see the places that quote it.
 
 When the field is empty and the menu shows **All books**, the page also shows the five verses that the most books quote. Select one to see the places.
 
@@ -54,7 +54,7 @@ On Windows and Linux, press Ctrl in the place of Cmd.
 | Right, Page Down, Space | Next page |
 | Left, Page Up, Shift-Space | Previous page |
 | Space (auto-scroll layout) | Start or stop the scroll |
-| Cmd-Z | Remove the last highlight |
+| Cmd-Z | Remove the last highlight, or take back the last change of the marks in the Bible |
 | Cmd-[ | Go back to the page that you left with a link, the contents or the search |
 | Cmd-D | Add a bookmark to the page, or remove it |
 | Cmd-F | Search in the book. **Search all books** in that panel looks for the same words in each book. |

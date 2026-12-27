@@ -2,7 +2,7 @@ use super::db::{BookId, Place};
 use super::{par_map, search};
 use crate::bible::books::Passage;
 use crate::bible::reference;
-use crate::book::{self, Block, Book, Kind, count_words};
+use crate::book::{self, Block, Book, Kind};
 use crate::hash::{FastMap, FastSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::ops::Range;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 
 /// Raise this when the index keeps other text or other tokens. Each library then builds its index again.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// The rowid of a block holds the id of its book in the high bits, so that the blocks of one book are one range of rowids.
 const BOOK_BITS: u32 = 24;
@@ -120,7 +120,7 @@ impl TextIndex {
             let mut above = None;
             for (block, b) in c.blocks.iter().enumerate() {
                 let through = words * 1000 / total;
-                words += count_words(&b.text);
+                words += b.words();
                 if matches!(b.kind, Kind::Image | Kind::Break) || b.text.trim().is_empty() || is_contents_entry(b, (chapter, block)) {
                     continue;
                 }
@@ -144,9 +144,9 @@ impl TextIndex {
             }
         }
         let mut head = self.conn.prepare_cached("INSERT INTO heads (book, chapter, block, title) VALUES (?1, ?2, ?3, ?4)")?;
-        for entry in &book.toc {
+        for (entry, named) in book.toc.iter().zip(crate::reader::numbered_toc(&book.toc)) {
             let block = heading_above(book, entry.chapter, entry.block);
-            head.execute(params![listed.id, entry.chapter as i64, block as i64, crate::reader::label(&crate::reader::numbered(&entry.title))])?;
+            head.execute(params![listed.id, entry.chapter as i64, block as i64, crate::reader::label(&named)])?;
         }
         self.conn.prepare_cached("INSERT INTO books (id, size) VALUES (?1, ?2)")?.execute(params![listed.id, listed.size as i64])?;
         tx.commit()
@@ -454,16 +454,20 @@ fn unmark(marked: &str) -> (String, Vec<Range<usize>>) {
 const BEFORE: usize = 80;
 const LENGTH: usize = 260;
 
-/// A part of the text around the first mark, at most about `LENGTH` bytes, cut at spaces. The marks move with it, and a mark that is too long is cut too.
 fn clip(text: &str, marks: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    clip_to(text, marks, BEFORE, LENGTH)
+}
+
+/// A part of the text around the first mark, at most about `length` bytes, cut at spaces. The marks move with it, and a mark that is too long is cut too.
+pub fn clip_to(text: &str, marks: &[Range<usize>], before: usize, length: usize) -> (String, Vec<Range<usize>>) {
     let first = marks.first().map_or(0, |m| m.start);
     let (mut from, mut to) = (0, text.len());
-    if text.len() > LENGTH {
-        from = floor(text, first.saturating_sub(BEFORE));
+    if text.len() > length {
+        from = floor(text, first.saturating_sub(before));
         if from > 0 {
-            from += text[from..first].find(char::is_whitespace).map_or(0, |at| at + 1);
+            from += text[from..first].char_indices().find(|(_, c)| c.is_whitespace()).map_or(0, |(at, c)| at + c.len_utf8());
         }
-        to = floor(text, (from + LENGTH).min(text.len()));
+        to = floor(text, (from + length).min(text.len()));
         if to < text.len() {
             let least = marks.first().map_or(from, |m| if m.end <= to { m.end } else { m.start });
             to = text[..to].rfind(char::is_whitespace).filter(|&at| at >= least).unwrap_or(to);

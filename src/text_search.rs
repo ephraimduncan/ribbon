@@ -4,7 +4,7 @@ use crate::bible::reference;
 use crate::hash::FastMap;
 use crate::library::db::BookId;
 use crate::library::text::{BookHits, Cite, Hit, Progress, TextIndex};
-use crate::reader::{self, Panel, Sought};
+use crate::reader::{self, Panel, Reader, Sought};
 use crate::state::{App, Nav};
 use rune::{TextEdit, Tx, Waker};
 use std::collections::BTreeSet;
@@ -115,8 +115,13 @@ impl TextSearch {
         self.index.as_ref().and_then(|index| index.quoted(passage.book, passage.chapter).ok()).unwrap_or_default()
     }
 
-    fn places_in(&self, book: BookId) -> Option<Vec<Hit>> {
-        self.index.as_ref()?.hits_in(book, &self.asked).ok()
+    /// Each place in one book that the search of the library finds, in the order of the book. `None` if the index cannot be read.
+    fn places_in(&self, book: BookId, words: &str) -> Option<Vec<Hit>> {
+        let index = self.index.as_ref()?;
+        match reference::whole(words) {
+            Some(passage) => Some(index.citing(&passage).ok()?.into_iter().map(|cite| cite.hit).filter(|hit| hit.book == book).collect()),
+            None => index.hits_in(book, words).ok(),
+        }
     }
 
     fn ask(&mut self) {
@@ -216,7 +221,7 @@ pub fn open_book(s: &mut App, book: BookId) {
         return;
     }
     if matches!(t.found, Some(Found::Places(_))) {
-        let Some(hits) = t.places_in(book) else {
+        let Some(hits) = t.places_in(book, &t.asked) else {
             s.notice = Some(NO_PLACES.into());
             return;
         };
@@ -230,32 +235,62 @@ pub fn open_book(s: &mut App, book: BookId) {
 pub fn open_place(s: &mut App, hit: &Hit, tx: &mut Tx) {
     let Some(t) = &s.text else { return };
     let words = t.asked.clone();
-    let (places, passage): (Vec<Hit>, Option<Passage>) = match &t.found {
-        Some(Found::Quotes(passage, books)) => (books.iter().filter(|b| b.book == hit.book).flat_map(|b| b.cites.iter().map(|c| c.hit.clone())).collect(), Some(passage.clone())),
-        _ => {
-            let places = t.places_in(hit.book);
-            if places.is_none() {
-                s.notice = Some(NO_PLACES.into());
-            }
-            (places.unwrap_or_else(|| vec![hit.clone()]), None)
-        }
+    let places = t.places_in(hit.book, &words).unwrap_or_else(|| {
+        s.notice = Some(NO_PLACES.into());
+        vec![hit.clone()]
+    });
+    let passage = match &t.found {
+        Some(Found::Quotes(passage, _)) => Some(passage.clone()),
+        _ => None,
     };
     actions::open_at(s, hit.book, hit.opens);
     let Some(r) = &mut s.reader else { return };
-    r.find = TextEdit::new(words);
-    r.found = places.into_iter().map(|h| reader::Found { place: h.opens, label: h.head, snippet: h.text, marks: h.marks }).collect();
+    r.find = TextEdit::new(words.clone());
+    r.library_words = words.trim().to_string();
+    list(r, places);
     r.sought = Some(Sought { place: hit.place, words: hit.found.clone() });
-    r.panel = Some(Panel::Search);
-    r.retype();
+    r.show_panel(Some(Panel::Search));
     r.jump = Some(hit.opens);
     if let Some(passage) = passage {
         crate::bible::view::show(s, passage, tx);
     }
 }
 
+fn list(r: &mut Reader, places: Vec<Hit>) {
+    let count = places.len();
+    r.show_found(places.into_iter().map(|h| reader::Found { place: h.place, opens: h.opens, words: h.found, label: h.head, snippet: h.text, marks: h.marks }).collect(), count);
+}
+
+/// Searches the open book for the words in its search panel. The words of a library search, and words that the book
+/// does not have in that form, get the answer of the library search.
+pub fn find_in_book(s: &mut App) {
+    let Some(r) = &mut s.reader else { return };
+    let from_library = r.find.text.trim() == r.library_words;
+    if from_library {
+        r.found.clear();
+    } else {
+        r.search();
+    }
+    if (from_library || r.found.is_empty())
+        && let Some(t) = s.text.as_ref().filter(|t| !t.is_closed())
+    {
+        match t.places_in(r.row.id, &r.find.text) {
+            Some(places) => list(r, places),
+            None => s.notice = Some(NO_PLACES.into()),
+        }
+    }
+    // The index does not have a book that it reads again at this time.
+    if from_library && r.found.is_empty() {
+        r.search();
+    }
+}
+
 /// Goes from the Bible to the books that quote a verse.
 pub fn ask_from_reader(s: &mut App, words: String, tx: &mut Tx) {
     reader::view::close(s, tx);
+    if s.reader.is_some() {
+        return;
+    }
     s.go(Nav::Text);
     if let Some(t) = &mut s.text {
         t.shelf = None;
