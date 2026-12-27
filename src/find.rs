@@ -1,21 +1,27 @@
 use crate::book::html::{self, Token};
+use crate::fetch::AGENT;
+use crate::library::KNOWN;
+use crate::library::db::BookId;
 use crate::state::{App, Nav};
-use crate::theme::{Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
 use crate::ui;
 use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Waker, col, row, text};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 pub const SOURCE: &str = "Project Gutenberg";
 const SITE: &str = "https://www.gutenberg.org";
-const AGENT: &str = "Ribbon/0.1 (ebook reader)";
 const EPUB: &str = "application/epub+zip";
+/// Books with many pictures are larger than the 10 MB that ureq reads.
+const LARGEST: u64 = 1 << 30;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Book {
     pub title: String,
     pub author: String,
-    pub epub: String,
+    pub page: String,
 }
 
 pub enum Results {
@@ -36,11 +42,22 @@ enum Answer {
     },
 }
 
+struct Getting {
+    title: String,
+    shelf: String,
+    library: PathBuf,
+    /// The user closed the dialog, so a message must tell how the download ended.
+    left: bool,
+}
+
 pub struct Find {
+    /// A closed dialog stays until its downloads end.
+    pub open: bool,
     pub query: TextEdit,
     pub results: Results,
-    pub getting: BTreeSet<String>,
+    getting: BTreeMap<String, Getting>,
     pub added: BTreeSet<String>,
+    failed: BTreeMap<String, String>,
     send: Sender<Answer>,
     answers: Receiver<Answer>,
     waker: Option<Waker>,
@@ -51,10 +68,12 @@ impl Find {
     pub fn new(waker: Option<Waker>) -> Find {
         let (send, answers) = channel();
         Find {
+            open: true,
             query: TextEdit::new(""),
             results: Results::Idle,
-            getting: BTreeSet::new(),
+            getting: BTreeMap::new(),
             added: BTreeSet::new(),
+            failed: BTreeMap::new(),
             send,
             answers,
             waker,
@@ -75,21 +94,20 @@ impl Find {
             }
         });
         self.results = Results::Searching;
-        self.getting.clear();
-        self.added.clear();
+        self.failed.clear();
     }
 
-    fn fetch(&mut self, book: &Book) {
-        let key = book.epub.clone();
-        if !self.getting.insert(key.clone()) {
+    fn fetch(&mut self, book: &Book, shelf: String, library: PathBuf) {
+        let key = book.page.clone();
+        if self.getting.contains_key(&key) {
             return;
         }
-        let (url, send, waker) = (book.epub.clone(), self.send.clone(), self.waker.clone());
+        self.getting.insert(key.clone(), Getting { title: book.title.clone(), shelf, library, left: false });
+        self.failed.remove(&key);
+        let (send, waker) = (self.send.clone(), self.waker.clone());
         std::thread::spawn(move || {
-            let _ = send.send(Answer::Fetched {
-                key,
-                result: fetch_bytes(&url),
-            });
+            let result = fetch_epub(&key);
+            let _ = send.send(Answer::Fetched { key, result });
             if let Some(wake) = waker {
                 wake();
             }
@@ -113,10 +131,7 @@ pub fn poll(s: &mut App) -> bool {
                     };
                 }
             }
-            Answer::Fetched { key, result } => {
-                find.getting.remove(&key);
-                done.push((key, result));
-            }
+            Answer::Fetched { key, result } => done.push((key, result)),
         }
         changed = true;
     }
@@ -127,43 +142,59 @@ pub fn poll(s: &mut App) -> bool {
 }
 
 fn take_in(s: &mut App, key: String, result: Result<Vec<u8>, String>) {
-    let bytes = match result {
-        Ok(bytes) => bytes,
-        Err(e) => return notice(s, e),
-    };
-    let Some(lib) = &s.lib else { return };
-    let shelf = match &s.nav {
-        Nav::Shelf(shelf) => shelf.clone(),
-        _ => String::new(),
-    };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let scratch = std::env::temp_dir().join(format!("ribbon-find-{stamp}.epub"));
-    let added = match std::fs::write(&scratch, &bytes) {
-        Ok(()) => lib.add(&scratch, &shelf, s.time()),
-        Err(e) => Err(format!("Could not save the download: {e}")),
-    };
-    let _ = std::fs::remove_file(&scratch);
+    let Some(got) = s.find.as_mut().and_then(|find| find.getting.remove(&key)) else { return };
+    let added = result.and_then(|bytes| add(s, &got, &bytes));
+    if added.is_ok() {
+        s.refresh();
+    }
+    let Some(find) = &mut s.find else { return };
+    let shown = find.open && matches!(&find.results, Results::Found(found) if found.iter().any(|book| book.page == key));
+    let last = !find.open && find.getting.is_empty();
     match added {
-        Ok(_) => {
-            if let Some(find) = &mut s.find {
-                find.added.insert(key);
+        Ok(id) => {
+            find.added.insert(key);
+            match id {
+                Some(id) if got.left => s.added.push(id),
+                None if got.left => s.miss(got.title, KNOWN),
+                _ => {}
             }
-            s.refresh();
         }
-        Err(e) => notice(s, e),
+        Err(e) if shown => {
+            find.failed.insert(key, e);
+        }
+        Err(e) if got.left => s.miss(got.title, &e),
+        Err(e) => s.notice = Some(e),
+    }
+    if last {
+        s.find = None;
     }
 }
 
-fn notice(s: &mut App, e: String) {
-    s.notice = Some(e);
+/// Gives no book if the library has it already.
+fn add(s: &App, got: &Getting, bytes: &[u8]) -> Result<Option<BookId>, String> {
+    let Some(lib) = s.lib.as_ref().filter(|lib| lib.root == got.library) else {
+        return Err("The library of this download is not open. Open it and download the book again.".into());
+    };
+    // The user can remove the shelf during the download.
+    let shelf = if s.data.shelves.contains(&got.shelf) { got.shelf.as_str() } else { "" };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let scratch = std::env::temp_dir().join(format!("ribbon-find-{}-{stamp}.epub", std::process::id()));
+    let added = std::fs::write(&scratch, bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|()| lib.add(&scratch, shelf, s.time()));
+    let _ = std::fs::remove_file(&scratch);
+    match added {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e == KNOWN => Ok(None),
+        Err(e) => Err(format!("Could not add this book: {e}")),
+    }
 }
 
 pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
     match event.key {
-        Key::Escape => s.find = None,
-        Key::Enter => ask(s),
+        Key::Escape => leave(s),
         _ => return false,
     }
     true
@@ -173,7 +204,13 @@ pub fn open(s: &mut App) {
     if s.demo {
         return;
     }
-    s.find = Some(Find::new(s.waker.clone()));
+    let mut find = Find::new(s.waker.clone());
+    if let Some(left) = s.find.take() {
+        // The answer to a search of the closed dialog has an old number.
+        find.asks = left.asks + 1;
+        (find.getting, find.send, find.answers) = (left.getting, left.send, left.answers);
+    }
+    s.find = Some(find);
 }
 
 pub fn ask(s: &mut App) {
@@ -185,20 +222,25 @@ pub fn ask(s: &mut App) {
     find.ask(query);
 }
 
-pub fn download(s: &mut App, epub: &str) {
+pub fn download(s: &mut App, page: &str) {
     let Some(find) = &mut s.find else { return };
     let Results::Found(found) = &find.results else {
         return;
     };
-    let Some(book) = found.iter().find(|b| b.epub == epub).cloned() else {
+    let Some(book) = found.iter().find(|b| b.page == page).cloned() else {
         return;
     };
-    find.fetch(&book);
+    let Some(library) = s.lib.as_ref().map(|lib| lib.root.clone()) else { return };
+    let shelf = match &s.nav {
+        Nav::Shelf(shelf) => shelf.clone(),
+        _ => String::new(),
+    };
+    find.fetch(&book, shelf, library);
 }
 
 pub fn view(s: &App) -> Option<El> {
     let p = Palette::day();
-    let find = s.find.as_ref()?;
+    let find = s.find.as_ref().filter(|find| find.open)?;
     let field = ui::search_field(
         "find-query",
         &find.query,
@@ -206,7 +248,9 @@ pub fn view(s: &App) -> Option<El> {
         420.0,
         find_query,
     );
-    let search = ui::primary("find-go", "Search").on_press(ask);
+    let search = ui::primary("find-go", "Search")
+        .default_button()
+        .on_press(ask);
     let body = match &find.results {
         Results::Idle => words(
             &format!(
@@ -221,7 +265,7 @@ pub fn view(s: &App) -> Option<El> {
             .gap(4.0)
             .children(found.iter().map(|book| result(find, book, &p)))
             .scroll(ScrollSpec::default())
-            .grow(1.0)
+            .shrink()
             .min_h(0.0),
     };
     let head = row().gap(12.0).center_y().child(field).child(search);
@@ -246,7 +290,13 @@ pub fn view(s: &App) -> Option<El> {
 }
 
 fn leave(s: &mut App) {
-    s.find = None;
+    let Some(find) = &mut s.find else { return };
+    if find.getting.is_empty() {
+        s.find = None;
+        return;
+    }
+    find.open = false;
+    find.getting.values_mut().for_each(|got| got.left = true);
 }
 
 fn find_query(s: &mut App) -> &mut TextEdit {
@@ -265,10 +315,10 @@ fn words(said: &str, p: &Palette) -> El {
 }
 
 fn result(find: &Find, book: &Book, p: &Palette) -> El {
-    let key = book.epub.clone();
-    let (label, done) = if find.added.contains(&book.epub) {
+    let key = book.page.clone();
+    let (label, done) = if find.added.contains(&book.page) {
         ("Added", true)
-    } else if find.getting.contains(&book.epub) {
+    } else if find.getting.contains_key(&book.page) {
         ("Downloading…", true)
     } else {
         ("Download", false)
@@ -291,6 +341,13 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
                 .truncate(),
         )
     };
+    let caption = caption.children(find.failed.get(&book.page).map(|e| {
+        text(e)
+            .font(face(12.0, 400.0, 16.0))
+            .color(theme::ribbon())
+            .w_full()
+            .wrap()
+    }));
     let button = ui::pressable(
         text(label)
             .font(face(13.0, 500.0, 16.0))
@@ -304,10 +361,11 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
     .center_y()
     .radius(RADIUS_CONTROL)
     .hover_fill(p.hover())
+    .press_on_return()
     .on_press(move |s: &mut App| download(s, &key));
     let button = if done { button.inert() } else { button };
     row()
-        .key(format!("found-{}", book.epub))
+        .key(format!("found-{}", book.page))
         .gap(16.0)
         .center_y()
         .w_full()
@@ -317,40 +375,39 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
         .child(button)
 }
 
-fn search(query: &str) -> Result<Vec<Book>, String> {
+fn get(url: &str, seconds: u64) -> Result<ureq::Body, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_global(Some(Duration::from_secs(seconds)))
         .build()
         .into();
-    let url = format!(
-        "{SITE}/ebooks/search.opds/?query={}",
-        crate::fetch::query(query)
-    );
-    let mut answer = agent
-        .get(&url)
-        .header("User-Agent", AGENT)
-        .call()
-        .map_err(|e| e.to_string())?;
-    let page = answer
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    Ok(books(&page))
-}
-
-fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .into();
-    let mut answer = agent
+    let answer = agent
         .get(url)
         .header("User-Agent", AGENT)
         .call()
         .map_err(|e| e.to_string())?;
-    answer.body_mut().read_to_vec().map_err(|e| e.to_string())
+    Ok(answer.into_body())
 }
 
+fn feed(url: &str) -> Result<String, String> {
+    get(url, 20)?.read_to_string().map_err(|e| e.to_string())
+}
+
+fn search(query: &str) -> Result<Vec<Book>, String> {
+    let query = crate::fetch::query(query);
+    feed(&format!("{SITE}/ebooks/search.opds/?query={query}")).map(|page| books(&page))
+}
+
+fn fetch_epub(page: &str) -> Result<Vec<u8>, String> {
+    let broken = |e: String| format!("The download failed: {e}. Try again.");
+    let url = epub(&feed(page).map_err(broken)?).ok_or(format!("{SOURCE} has no EPUB of this book. Try another one."))?;
+    get(&url, 600)
+        .and_then(|mut file| file.with_config().limit(LARGEST).read_to_vec().map_err(|e| e.to_string()))
+        .map_err(broken)
+}
+
+/// The search feed names the page of each book, and only that page has the links to the files.
 fn books(page: &str) -> Vec<Book> {
     let mut out = Vec::new();
     let mut current: Option<Book> = None;
@@ -361,31 +418,24 @@ fn books(page: &str) -> Vec<Book> {
                 ("entry", false) => current = Some(Book::default()),
                 ("entry", true) => {
                     if let Some(book) = current.take()
-                        && !book.epub.is_empty()
+                        && !book.page.is_empty()
                     {
                         out.push(book);
                     }
                 }
-                ("title", false) if current.is_some() => field = Some("title"),
-                ("name", false) if current.is_some() => field = Some("author"),
-                ("title" | "name", true) => field = None,
-                ("link", false) => {
-                    let acquisition = tag
-                        .attr("rel")
-                        .is_some_and(|rel| rel.contains("opds-spec.org/acquisition"));
-                    let epub = tag.attr("type").as_deref() == Some(EPUB);
-                    if acquisition
-                        && epub
-                        && let Some(book) = &mut current
-                        && book.epub.is_empty()
-                        && let Some(href) = tag.attr("href")
+                ("title", false) if !tag.empty => field = Some("title"),
+                ("content", false) if !tag.empty => field = Some("author"),
+                ("title" | "content", true) => field = None,
+                ("link", false) if tag.attr("rel").as_deref() == Some("subsection") => {
+                    if let Some(book) = &mut current
+                        && let Some(href) = tag.attr("href").filter(|href| is_book(href))
                     {
-                        book.epub = resolve(&href);
+                        book.page = resolve(&href);
                     }
                 }
                 _ => {}
             },
-            Token::Text(text) => {
+            Token::Text(text) | Token::Literal(text) => {
                 if let (Some(field), Some(book)) = (field, &mut current) {
                     match field {
                         "title" => book.title.push_str(text),
@@ -397,10 +447,38 @@ fn books(page: &str) -> Vec<Book> {
         }
     }
     for book in &mut out {
-        book.title = html::squash(&html_escape::decode_html_entities(&book.title));
-        book.author = html::squash(&html_escape::decode_html_entities(&book.author));
+        book.title = html::squash(&html::decoded(&book.title));
+        book.author = html::squash(&html::decoded(&book.author));
     }
     out
+}
+
+/// "/ebooks/2701.opds" is a book. "/ebooks/search.opds/?sort_order=title" is another way to list the answer.
+fn is_book(href: &str) -> bool {
+    href.rsplit_once("/ebooks/")
+        .and_then(|(_, name)| name.strip_suffix(".opds"))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn epub(page: &str) -> Option<String> {
+    let links: Vec<String> = html::tokens(page)
+        .filter_map(|token| match token {
+            Token::Tag(tag) if tag.name == "link" => Some(tag),
+            _ => None,
+        })
+        .filter(|tag| tag.attr("type").as_deref() == Some(EPUB))
+        .filter(|tag| {
+            tag.attr("rel")
+                .is_some_and(|rel| rel.contains("opds-spec.org/acquisition"))
+        })
+        .filter_map(|tag| tag.attr("href"))
+        .collect();
+    let best = links
+        .iter()
+        .find(|link| link.contains(".epub3"))
+        .or(links.iter().find(|link| !link.contains("noimages")))
+        .or(links.first())?;
+    Some(resolve(best))
 }
 
 fn resolve(href: &str) -> String {
@@ -415,44 +493,68 @@ fn resolve(href: &str) -> String {
 mod tests {
     use super::*;
 
+    const ANSWER: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
+          <title>Books: moby dick</title>
+          <link rel="self" type="application/atom+xml;profile=opds-catalog" href="/ebooks/search.opds/?query=moby+dick"/>
+          <entry>
+            <title>Sort Alphabetically</title>
+            <link type="application/atom+xml;profile=opds-catalog" rel="subsection" href="/ebooks/search.opds/?query=moby+dick&amp;sort_order=title"/>
+          </entry>
+          <entry>
+            <id>https://www.gutenberg.org/ebooks/2701.opds</id>
+            <title>Moby Dick; Or, The Whale</title>
+            <content type="text">Herman Melville</content>
+            <link type="application/atom+xml;profile=opds-catalog" rel="subsection" href="/ebooks/2701.opds"/>
+            <link type="image/png" rel="http://opds-spec.org/image/thumbnail" href="data:image/png;base64,iVBORw0KGgo="/>
+          </entry>
+          <entry>
+            <title>Moby &amp me&#146;s</title>
+            <content type="text"/>
+            <link type="application/atom+xml;profile=opds-catalog" rel="subsection" href="https://www.gutenberg.org/ebooks/2.opds"/>
+          </entry>
+        </feed>"#;
+
     #[test]
-    fn reads_a_gutenberg_opds_page() {
-        let page = r#"<?xml version="1.0" encoding="utf-8"?>
-            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
-              <title>Search</title>
-              <entry>
-                <title type="html">Moby Dick; Or, The Whale</title>
-                <id>https://www.gutenberg.org/ebooks/2701.opds</id>
-                <author><name>Melville, Herman</name></author>
-                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://www.gutenberg.org/ebooks/2701.epub3.images"/>
-                <link rel="http://opds-spec.org/acquisition" type="application/x-mobipocket-ebook" href="https://www.gutenberg.org/ebooks/2701.kindle.images"/>
-                <link rel="http://opds-spec.org/image" type="image/jpeg" href="https://www.gutenberg.org/cache/epub/2701/pg2701.cover.medium.jpg"/>
-              </entry>
-              <entry>
-                <title>No downloadable file</title>
-                <author><name>Nobody</name></author>
-                <link rel="http://opds-spec.org/acquisition" type="application/pdf" href="/ebooks/1.pdf"/>
-              </entry>
-              <entry>
-                <title>Moby &amp; me</title>
-                <author><name>A &amp; B</name></author>
-                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/ebooks/2.epub3.images"/>
-              </entry>
-            </feed>"#;
-        let found = books(page);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].title, "Moby Dick; Or, The Whale");
-        assert_eq!(found[0].author, "Melville, Herman");
+    fn reads_the_books_of_a_search() {
+        let book = |title: &str, author: &str, page: &str| Book {
+            title: title.into(),
+            author: author.into(),
+            page: page.into(),
+        };
         assert_eq!(
-            found[0].epub,
-            "https://www.gutenberg.org/ebooks/2701.epub3.images"
+            books(ANSWER),
+            [
+                book(
+                    "Moby Dick; Or, The Whale",
+                    "Herman Melville",
+                    "https://www.gutenberg.org/ebooks/2701.opds"
+                ),
+                book(
+                    "Moby & me’s",
+                    "",
+                    "https://www.gutenberg.org/ebooks/2.opds"
+                ),
+            ]
         );
-        assert_eq!(found[1].title, "Moby & me");
-        assert_eq!(found[1].author, "A & B");
-        assert_eq!(
-            found[1].epub,
-            "https://www.gutenberg.org/ebooks/2.epub3.images"
-        );
+    }
+
+    #[test]
+    fn takes_the_epub_with_pictures() {
+        let link = |kind: &str, href: &str| {
+            format!(r#"<link rel="http://opds-spec.org/acquisition" type="{kind}" href="{href}"/>"#)
+        };
+        let page = |links: &[String]| format!("<feed><entry><title>A</title>{}</entry></feed>", links.concat());
+        let plain = link(EPUB, "/ebooks/1.epub.noimages");
+        let old = link(EPUB, "/ebooks/1.epub.images");
+        let new = link(EPUB, "https://www.gutenberg.org/ebooks/1.epub3.images");
+        let kindle = link("application/x-mobipocket-ebook", "/ebooks/1.kf8.images");
+        let best = |links: &[&String]| epub(&page(&links.iter().map(|l| l.to_string()).collect::<Vec<_>>()));
+        let at = |name: &str| Some(format!("https://www.gutenberg.org/ebooks/{name}"));
+        assert_eq!(best(&[&plain, &old, &kindle, &new]), at("1.epub3.images"));
+        assert_eq!(best(&[&plain, &old, &kindle]), at("1.epub.images"));
+        assert_eq!(best(&[&kindle, &plain]), at("1.epub.noimages"));
+        assert_eq!(best(&[&kindle]), None);
     }
 
     #[test]
@@ -484,8 +586,30 @@ mod tests {
         let mut app = crate::state::App::blank(scratch.clone());
         app.lib = Some(crate::library::Library::open(&scratch.join("Books")).unwrap());
         app.find = Some(Find::new(None));
+        let library = app.lib.as_ref().unwrap().root.clone();
+        let start = |app: &mut App, key: &str| {
+            let got = Getting { title: "Sea Tales".into(), shelf: String::new(), library: library.clone(), left: false };
+            app.find.as_mut().unwrap().getting.insert(key.into(), got);
+        };
+        let take_in = |app: &mut App, key: String, result| {
+            start(app, &key);
+            take_in(app, key, result);
+        };
 
-        take_in(&mut app, "https://x.test/book.epub".into(), Ok(epub));
+        take_in(&mut app, "https://x.test/book.epub".into(), Err("no answer".into()));
+        assert_eq!(app.notice.take().as_deref(), Some("no answer"));
+        let shown = Book { page: "https://x.test/book.epub".into(), ..Book::default() };
+        app.find.as_mut().unwrap().results = Results::Found(vec![shown]);
+        for wrong in [Err("no answer".to_string()), Ok(b"<html>".to_vec())] {
+            take_in(&mut app, "https://x.test/book.epub".into(), wrong);
+            let find = app.find.as_ref().unwrap();
+            assert!(find.failed.contains_key("https://x.test/book.epub") && find.added.is_empty());
+        }
+        assert_eq!(app.notice, None);
+        take_in(&mut app, "https://x.test/book.epub".into(), Ok(epub.clone()));
+        take_in(&mut app, "https://x.test/the-same.epub".into(), Ok(epub.clone()));
+        let find = app.find.as_ref().unwrap();
+        assert!(find.added.contains("https://x.test/the-same.epub") && !find.failed.contains_key("https://x.test/the-same.epub") && app.notice.is_none());
 
         let books = app.lib.as_ref().unwrap().db.books().unwrap();
         assert_eq!(books.len(), 1);
@@ -501,12 +625,36 @@ mod tests {
                 .added
                 .contains("https://x.test/book.epub")
         );
+
+        // A download goes on after the user closes the dialog.
+        let answer = |app: &mut App, key: &str, result| {
+            app.find.as_ref().unwrap().send.send(Answer::Fetched { key: key.into(), result }).unwrap();
+            assert!(poll(app));
+        };
+        std::fs::remove_file(app.lib.as_ref().unwrap().path_of(&books[0])).unwrap();
+        app.lib.as_ref().unwrap().db.delete_book(books[0].id).unwrap();
+        for key in ["one", "two", "three"] {
+            start(&mut app, key);
+        }
+        leave(&mut app);
+        answer(&mut app, "one", Ok(epub.clone()));
+        assert_eq!((app.data.books.len(), app.added.len(), app.notice.is_none()), (1, 1, true));
+        open(&mut app);
+        assert!(app.find.as_ref().unwrap().getting.contains_key("two"));
+        answer(&mut app, "two", Ok(epub.clone()));
+        assert_eq!(app.notice.take().as_deref(), Some("Sea Tales: This book is already in the library."));
+        leave(&mut app);
+        app.lib = Some(crate::library::Library::open(&scratch.join("Other")).unwrap());
+        answer(&mut app, "three", Ok(epub));
+        assert!(app.notice.is_some_and(|notice| notice.contains("Sea Tales: The library of this download is not open.")));
+        assert!(app.find.is_none() && app.lib.as_ref().unwrap().db.books().unwrap().is_empty());
+        let own = format!("ribbon-find-{}-", std::process::id());
         let leftovers = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
             .flatten()
             .filter(|e| {
                 e.file_type().is_ok_and(|t| t.is_file())
-                    && e.file_name().to_string_lossy().starts_with("ribbon-find-")
+                    && e.file_name().to_string_lossy().starts_with(&own)
             })
             .count();
         assert_eq!(leftovers, 0);

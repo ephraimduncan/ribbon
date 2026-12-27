@@ -1,6 +1,16 @@
 use crate::library::db::Tint;
 use rune::{Color, Family, Shadow, TextStyle, oklch, oklcha};
 
+pub const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Literata.ttf"),
+    include_bytes!("../assets/fonts/Literata-Italic.ttf"),
+    include_bytes!("../assets/fonts/Newsreader.ttf"),
+    include_bytes!("../assets/fonts/Newsreader-Italic.ttf"),
+    include_bytes!("../assets/fonts/Inter.ttf"),
+    include_bytes!("../assets/fonts/Inter-Italic.ttf"),
+];
+pub const FAMILIES: (&str, &str) = ("Literata", "ui-monospace");
+
 pub const RADIUS_COVER: f32 = 2.0;
 pub const RADIUS_CONTROL: f32 = 6.0;
 pub const RADIUS_SHEET: f32 = 12.0;

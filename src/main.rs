@@ -53,21 +53,15 @@ fn main() {
             ("book-stats", demo::book_stats),
             ("states", demo::states),
         ],
-        fonts: &[
-            include_bytes!("../assets/fonts/Literata.ttf"),
-            include_bytes!("../assets/fonts/Literata-Italic.ttf"),
-            include_bytes!("../assets/fonts/Newsreader.ttf"),
-            include_bytes!("../assets/fonts/Newsreader-Italic.ttf"),
-            include_bytes!("../assets/fonts/Inter.ttf"),
-            include_bytes!("../assets/fonts/Inter-Italic.ttf"),
-        ],
-        families: ("Literata", "ui-monospace"),
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
         setup: Some(|s: &mut App, waker| {
             s.waker = Some(waker);
             s.resume_backup();
             s.keep_text_index();
         }),
         poll: Some(|s: &mut App, clock, tx| {
+            let restored = s.finish_restore();
             let copied = s.take_in_next();
             if copied && !s.incoming.is_empty() {
                 tx.request_poll();
@@ -75,14 +69,18 @@ fn main() {
             let read = s.reader.as_mut().is_some_and(|r| r.tick(clock, tx));
             let fetched = fetch::poll(s);
             let found = find::poll(s);
-            let restored = s.finish_restore();
             let searched = text_search::poll(s, tx);
-            copied || read || fetched || found || restored || searched || s.backup_news()
+            let covered = s.cover_news();
+            let aged = s.keep_time(tx);
+            copied || read || fetched || found || restored || searched || covered || aged || s.backup_news()
         }),
         on_key: Some(keys::on_key),
         ..AppSpec::new("Ribbon", (1440.0, 900.0), start, views::view)
     };
     rune::set_app_icon(include_bytes!("../assets/logo/icon.png")).expect("the app icon is a PNG");
+    // A window ends the process when it quits, and a headless run returns from `run`.
+    #[cfg(debug_assertions)]
+    rune::fast_exit(demo::clear);
     rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((20.0, 20.0)), drag_regions: true })
         .menu_item(menu_item("File", "Add Books…", "mod+o", |_, tx| actions::pick_books(tx)))
@@ -91,8 +89,17 @@ fn main() {
         .menu_item(menu_item("View", "Zoom Out", "mod+-", |s, _| s.set_zoom(s.zoom - 0.1)))
         .menu_item(MenuItem::separator().menu("View"))
         .menu_item(menu_item("View", "Zen Mode", "mod+shift+f", reader::view::toggle_zen))
+        .on_focus(|s: &mut App, focused, tx| {
+            if focused {
+                s.look_again();
+                tx.request_poll();
+            }
+        })
         .on_open_files(|s: &mut App, paths, _| s.take_in(paths))
+        .on_quit(|s: &mut App, _| reader::view::keep_place(s))
         .run();
+    #[cfg(debug_assertions)]
+    demo::clear();
 }
 
 fn menu_item(menu: &str, title: &str, keys: &str, action: fn(&mut App, &mut Tx)) -> MenuItem<App> {
