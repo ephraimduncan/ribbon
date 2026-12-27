@@ -11,7 +11,7 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use rune::{El, Key, KeyEvent, Pixels, ScrollSpec, Waker, col, el, row, text};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -47,6 +47,8 @@ pub struct Match {
 type Ask = fn(&str, &str) -> Result<Vec<Match>, String>;
 type Found = (Vec<Match>, Vec<Option<Pixels>>);
 type Answer = (i64, &'static str, Result<Found, String>);
+/// The books that a source has not started to search for: the id, the title and the author.
+type Queue = Arc<Mutex<VecDeque<(i64, String, String)>>>;
 
 pub const FIELDS: [&str; 7] = ["Title", "Author", "Translator", "Published", "Tags", "Series", "Description"];
 
@@ -70,6 +72,7 @@ pub struct Fetch {
     /// The library did not save the last choice, and `App.notice` says why.
     failed: bool,
     answers: Receiver<Answer>,
+    queues: Vec<Queue>,
 }
 
 impl Match {
@@ -163,8 +166,17 @@ impl Job {
 
 impl Fetch {
     pub fn start(books: Vec<BookRow>, waker: Option<Waker>, demo: bool) -> Fetch {
-        let answers = search_all(if demo { &[] } else { &books }, waker, SOURCES);
-        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, failed: false, answers }
+        let (answers, queues) = search_all(if demo { &[] } else { &books }, waker, SOURCES);
+        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, failed: false, answers, queues }
+    }
+
+    /// Takes the books that left the dialog out of the queues.
+    fn trim_queues(&self) {
+        for queue in &self.queues {
+            if let Ok(mut waiting) = queue.lock() {
+                waiting.retain(|(id, ..)| self.jobs.iter().any(|job| job.book.id == *id));
+            }
+        }
     }
 
     fn mark_seen(&mut self) {
@@ -174,15 +186,17 @@ impl Fetch {
     }
 }
 
-fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, Ask); 4]) -> Receiver<Answer> {
+fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, Ask); 4]) -> (Receiver<Answer>, Vec<Queue>) {
     let (send, answers) = channel();
-    let waiting: Vec<_> = books.iter().map(|book| (book.id, book.title.clone(), book.author.clone())).collect();
+    let mut queues = Vec::new();
+    let waiting: VecDeque<_> = books.iter().map(|book| (book.id, book.title.clone(), book.author.clone())).collect();
     for (source, ask) in sources {
-        let waiting = Arc::new(Mutex::new(waiting.clone().into_iter()));
+        let waiting = Arc::new(Mutex::new(waiting.clone()));
+        queues.push(waiting.clone());
         for _ in 0..SEARCHES.min(books.len()) {
             let (send, waker, waiting) = (send.clone(), waker.clone(), waiting.clone());
             std::thread::spawn(move || {
-                while let Some((id, title, author)) = waiting.lock().ok().and_then(|mut books| books.next()) {
+                while let Some((id, title, author)) = waiting.lock().ok().and_then(|mut books| books.pop_front()) {
                     let search = || {
                         let matches = ask(&title, &author)?;
                         let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
@@ -199,7 +213,7 @@ fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, 
             });
         }
     }
-    answers
+    (answers, queues)
 }
 
 pub fn poll(s: &mut App) -> bool {
@@ -254,6 +268,7 @@ fn next(s: &mut App) {
             removed = Some(fetch.jobs.remove(fetch.at).book.id);
         }
         fetch.at = fetch.at.min(fetch.jobs.len().saturating_sub(1));
+        fetch.trim_queues();
         empty = fetch.jobs.is_empty();
     }
     if let Some(id) = removed {
@@ -285,6 +300,7 @@ fn apply(s: &mut App, all: bool) {
     }
     let (searching, done) = std::mem::take(&mut fetch.jobs).into_iter().partition::<Vec<_>, _>(Job::searching);
     (fetch.jobs, fetch.at) = (searching, 0);
+    fetch.trim_queues();
     if fetch.jobs.is_empty() {
         s.fetch = None;
     }
@@ -786,7 +802,7 @@ mod tests {
         static CLOSED: AtomicUsize = AtomicUsize::new(0);
         let four = |ask: Ask| SOURCES.map(|(source, _)| (source, ask));
         let books: Vec<BookRow> = (0..40).map(|id| BookRow { id, ..BookRow::default() }).collect();
-        let answers = search_all(&books, None, four(|_, _| {
+        let (answers, _) = search_all(&books, None, four(|_, _| {
             MOST.fetch_max(NOW.fetch_add(1, SeqCst) + 1, SeqCst);
             std::thread::sleep(Duration::from_millis(5));
             NOW.fetch_sub(1, SeqCst);
@@ -808,6 +824,31 @@ mod tests {
     }
 
     #[test]
+    fn a_book_that_the_user_skips_leaves_the_queue() {
+        static GATE: Mutex<()> = Mutex::new(());
+        let gate = GATE.lock().unwrap();
+        let books: Vec<BookRow> = (0..10).map(|id| BookRow { id, ..BookRow::default() }).collect();
+        let (answers, queues) = search_all(&books, None, SOURCES.map(|(source, _)| {
+            (source, (|_, _| {
+                drop(GATE.lock());
+                Ok(Vec::new())
+            }) as Ask)
+        }));
+        while queues.iter().any(|queue| queue.lock().unwrap().len() > 10 - SEARCHES) {
+            std::thread::yield_now();
+        }
+        let mut app = App::blank(std::env::temp_dir());
+        let unasked = channel().1;
+        app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 9, failed: false, answers: unasked, queues });
+        next(&mut app);
+        drop(gate);
+        let mut asked: Vec<(i64, &str)> = answers.iter().map(|(id, source, _)| (id, source)).collect();
+        asked.sort();
+        assert_eq!(asked.len(), 36);
+        assert!(asked.iter().all(|(id, _)| *id != 9));
+    }
+
+    #[test]
     fn a_slow_source_holds_back_no_other() {
         let mut sources = SOURCES.map(|(source, _)| (source, (|_, _| Ok(vec![Match::default()])) as Ask));
         sources[1].1 = |_, _| panic!("a page that Ribbon cannot read");
@@ -816,7 +857,7 @@ mod tests {
             Ok(Vec::new())
         };
         let books: Vec<BookRow> = (0..10).map(|id| BookRow { id, ..BookRow::default() }).collect();
-        let answers = search_all(&books, None, sources);
+        let (answers, _) = search_all(&books, None, sources);
         for _ in 0..30 {
             let (_, source, answer) = answers.recv_timeout(Duration::from_secs(1)).unwrap();
             assert_eq!(answer.is_err(), source == GOODREADS);
@@ -838,7 +879,7 @@ mod tests {
         app.lib = Some(lib);
         app.refresh();
         let (send, answers) = channel();
-        app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 1, failed: false, answers });
+        app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 1, failed: false, answers, queues: Vec::new() });
         let titled = |title: &str| Ok((vec![Match { title: title.into(), ..Match::default() }], vec![None]));
 
         send.send((one, APPLE_BOOKS, titled("New one"))).unwrap();

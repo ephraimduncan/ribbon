@@ -1,11 +1,13 @@
 use crate::book::html::{self, Token};
 use crate::fetch::AGENT;
 use crate::library::KNOWN;
+use crate::library::db::BookId;
 use crate::state::{App, Nav};
 use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_SHEET, face};
 use crate::ui;
 use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Waker, col, row, text};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -40,10 +42,20 @@ enum Answer {
     },
 }
 
+struct Getting {
+    title: String,
+    shelf: String,
+    library: PathBuf,
+    /// The user closed the dialog, so a message must tell how the download ended.
+    left: bool,
+}
+
 pub struct Find {
+    /// A closed dialog stays until its downloads end.
+    pub open: bool,
     pub query: TextEdit,
     pub results: Results,
-    pub getting: BTreeSet<String>,
+    getting: BTreeMap<String, Getting>,
     pub added: BTreeSet<String>,
     failed: BTreeMap<String, String>,
     send: Sender<Answer>,
@@ -56,9 +68,10 @@ impl Find {
     pub fn new(waker: Option<Waker>) -> Find {
         let (send, answers) = channel();
         Find {
+            open: true,
             query: TextEdit::new(""),
             results: Results::Idle,
-            getting: BTreeSet::new(),
+            getting: BTreeMap::new(),
             added: BTreeSet::new(),
             failed: BTreeMap::new(),
             send,
@@ -84,11 +97,12 @@ impl Find {
         self.failed.clear();
     }
 
-    fn fetch(&mut self, book: &Book) {
+    fn fetch(&mut self, book: &Book, shelf: String, library: PathBuf) {
         let key = book.page.clone();
-        if !self.getting.insert(key.clone()) {
+        if self.getting.contains_key(&key) {
             return;
         }
+        self.getting.insert(key.clone(), Getting { title: book.title.clone(), shelf, library, left: false });
         self.failed.remove(&key);
         let (send, waker) = (self.send.clone(), self.waker.clone());
         std::thread::spawn(move || {
@@ -117,10 +131,7 @@ pub fn poll(s: &mut App) -> bool {
                     };
                 }
             }
-            Answer::Fetched { key, result } => {
-                find.getting.remove(&key);
-                done.push((key, result));
-            }
+            Answer::Fetched { key, result } => done.push((key, result)),
         }
         changed = true;
     }
@@ -131,28 +142,41 @@ pub fn poll(s: &mut App) -> bool {
 }
 
 fn take_in(s: &mut App, key: String, result: Result<Vec<u8>, String>) {
-    let added = result.and_then(|bytes| add(s, &bytes));
+    let Some(got) = s.find.as_mut().and_then(|find| find.getting.remove(&key)) else { return };
+    let added = result.and_then(|bytes| add(s, &got, &bytes));
     if added.is_ok() {
         s.refresh();
     }
     let Some(find) = &mut s.find else { return };
+    let shown = find.open && matches!(&find.results, Results::Found(found) if found.iter().any(|book| book.page == key));
+    let last = !find.open && find.getting.is_empty();
     match added {
-        Ok(()) => {
+        Ok(id) => {
             find.added.insert(key);
+            match id {
+                Some(id) if got.left => s.added.push(id),
+                None if got.left => s.miss(got.title, KNOWN),
+                _ => {}
+            }
         }
-        Err(e) if matches!(&find.results, Results::Found(found) if found.iter().any(|book| book.page == key)) => {
+        Err(e) if shown => {
             find.failed.insert(key, e);
         }
+        Err(e) if got.left => s.miss(got.title, &e),
         Err(e) => s.notice = Some(e),
+    }
+    if last {
+        s.find = None;
     }
 }
 
-fn add(s: &App, bytes: &[u8]) -> Result<(), String> {
-    let Some(lib) = &s.lib else { return Ok(()) };
-    let shelf = match &s.nav {
-        Nav::Shelf(shelf) => shelf.as_str(),
-        _ => "",
+/// Gives no book if the library has it already.
+fn add(s: &App, got: &Getting, bytes: &[u8]) -> Result<Option<BookId>, String> {
+    let Some(lib) = s.lib.as_ref().filter(|lib| lib.root == got.library) else {
+        return Err("The library of this download is not open. Open it and download the book again.".into());
     };
+    // The user can remove the shelf during the download.
+    let shelf = if s.data.shelves.contains(&got.shelf) { got.shelf.as_str() } else { "" };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -162,14 +186,15 @@ fn add(s: &App, bytes: &[u8]) -> Result<(), String> {
         .and_then(|()| lib.add(&scratch, shelf, s.time()));
     let _ = std::fs::remove_file(&scratch);
     match added {
-        Err(e) if e != KNOWN => Err(format!("Could not add this book: {e}")),
-        _ => Ok(()),
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e == KNOWN => Ok(None),
+        Err(e) => Err(format!("Could not add this book: {e}")),
     }
 }
 
 pub fn on_key(s: &mut App, event: &KeyEvent) -> bool {
     match event.key {
-        Key::Escape => s.find = None,
+        Key::Escape => leave(s),
         _ => return false,
     }
     true
@@ -179,7 +204,13 @@ pub fn open(s: &mut App) {
     if s.demo {
         return;
     }
-    s.find = Some(Find::new(s.waker.clone()));
+    let mut find = Find::new(s.waker.clone());
+    if let Some(left) = s.find.take() {
+        // The answer to a search of the closed dialog has an old number.
+        find.asks = left.asks + 1;
+        (find.getting, find.send, find.answers) = (left.getting, left.send, left.answers);
+    }
+    s.find = Some(find);
 }
 
 pub fn ask(s: &mut App) {
@@ -199,12 +230,17 @@ pub fn download(s: &mut App, page: &str) {
     let Some(book) = found.iter().find(|b| b.page == page).cloned() else {
         return;
     };
-    find.fetch(&book);
+    let Some(library) = s.lib.as_ref().map(|lib| lib.root.clone()) else { return };
+    let shelf = match &s.nav {
+        Nav::Shelf(shelf) => shelf.clone(),
+        _ => String::new(),
+    };
+    find.fetch(&book, shelf, library);
 }
 
 pub fn view(s: &App) -> Option<El> {
     let p = Palette::day();
-    let find = s.find.as_ref()?;
+    let find = s.find.as_ref().filter(|find| find.open)?;
     let field = ui::search_field(
         "find-query",
         &find.query,
@@ -254,7 +290,13 @@ pub fn view(s: &App) -> Option<El> {
 }
 
 fn leave(s: &mut App) {
-    s.find = None;
+    let Some(find) = &mut s.find else { return };
+    if find.getting.is_empty() {
+        s.find = None;
+        return;
+    }
+    find.open = false;
+    find.getting.values_mut().for_each(|got| got.left = true);
 }
 
 fn find_query(s: &mut App) -> &mut TextEdit {
@@ -276,7 +318,7 @@ fn result(find: &Find, book: &Book, p: &Palette) -> El {
     let key = book.page.clone();
     let (label, done) = if find.added.contains(&book.page) {
         ("Added", true)
-    } else if find.getting.contains(&book.page) {
+    } else if find.getting.contains_key(&book.page) {
         ("Downloading…", true)
     } else {
         ("Download", false)
@@ -544,6 +586,15 @@ mod tests {
         let mut app = crate::state::App::blank(scratch.clone());
         app.lib = Some(crate::library::Library::open(&scratch.join("Books")).unwrap());
         app.find = Some(Find::new(None));
+        let library = app.lib.as_ref().unwrap().root.clone();
+        let start = |app: &mut App, key: &str| {
+            let got = Getting { title: "Sea Tales".into(), shelf: String::new(), library: library.clone(), left: false };
+            app.find.as_mut().unwrap().getting.insert(key.into(), got);
+        };
+        let take_in = |app: &mut App, key: String, result| {
+            start(app, &key);
+            take_in(app, key, result);
+        };
 
         take_in(&mut app, "https://x.test/book.epub".into(), Err("no answer".into()));
         assert_eq!(app.notice.take().as_deref(), Some("no answer"));
@@ -556,7 +607,7 @@ mod tests {
         }
         assert_eq!(app.notice, None);
         take_in(&mut app, "https://x.test/book.epub".into(), Ok(epub.clone()));
-        take_in(&mut app, "https://x.test/the-same.epub".into(), Ok(epub));
+        take_in(&mut app, "https://x.test/the-same.epub".into(), Ok(epub.clone()));
         let find = app.find.as_ref().unwrap();
         assert!(find.added.contains("https://x.test/the-same.epub") && !find.failed.contains_key("https://x.test/the-same.epub") && app.notice.is_none());
 
@@ -574,6 +625,29 @@ mod tests {
                 .added
                 .contains("https://x.test/book.epub")
         );
+
+        // A download goes on after the user closes the dialog.
+        let answer = |app: &mut App, key: &str, result| {
+            app.find.as_ref().unwrap().send.send(Answer::Fetched { key: key.into(), result }).unwrap();
+            assert!(poll(app));
+        };
+        std::fs::remove_file(app.lib.as_ref().unwrap().path_of(&books[0])).unwrap();
+        app.lib.as_ref().unwrap().db.delete_book(books[0].id).unwrap();
+        for key in ["one", "two", "three"] {
+            start(&mut app, key);
+        }
+        leave(&mut app);
+        answer(&mut app, "one", Ok(epub.clone()));
+        assert_eq!((app.data.books.len(), app.added.len(), app.notice.is_none()), (1, 1, true));
+        open(&mut app);
+        assert!(app.find.as_ref().unwrap().getting.contains_key("two"));
+        answer(&mut app, "two", Ok(epub.clone()));
+        assert_eq!(app.notice.take().as_deref(), Some("Sea Tales: This book is already in the library."));
+        leave(&mut app);
+        app.lib = Some(crate::library::Library::open(&scratch.join("Other")).unwrap());
+        answer(&mut app, "three", Ok(epub));
+        assert!(app.notice.is_some_and(|notice| notice.contains("Sea Tales: The library of this download is not open.")));
+        assert!(app.find.is_none() && app.lib.as_ref().unwrap().db.books().unwrap().is_empty());
         let own = format!("ribbon-find-{}-", std::process::id());
         let leftovers = std::fs::read_dir(std::env::temp_dir())
             .unwrap()

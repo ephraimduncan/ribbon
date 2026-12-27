@@ -199,22 +199,31 @@ impl Term {
 
 /// The form of a text that each search compares: `’` finds `'`, and `e` finds `ë`.
 pub fn fold(text: &str) -> String {
+    fold_with(text, false)
+}
+
+/// The folded form of a text, which keeps its accents if `accents` is true. Each accent is then a character after its letter.
+pub fn fold_with(text: &str, accents: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        fold_char(c, &mut out);
+        fold_char(c, accents, &mut out);
     }
     out
 }
 
+pub fn is_accent(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}')
+}
+
 /// Adds the folded form of one character, which can be longer or shorter than the character, or empty.
-pub fn fold_char(c: char, out: &mut String) {
+pub fn fold_char(c: char, accents: bool, out: &mut String) {
     const PARTS: DecomposingNormalizerBorrowed = DecomposingNormalizerBorrowed::new_nfd();
     match c {
         '‘' | '’' | 'ʼ' => out.push('\''),
         '“' | '”' | '„' => out.push('"'),
         c if c.is_whitespace() => out.push(' '),
         c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
-        c => out.extend(PARTS.normalize_iter(c.to_lowercase()).filter(|c| !matches!(c, '\u{300}'..='\u{36f}')).map(|c| if c == 'ς' { 'σ' } else { c })),
+        c => out.extend(PARTS.normalize_iter(c.to_lowercase()).filter(|&c| accents || !is_accent(c)).map(|c| if c == 'ς' { 'σ' } else { c })),
     }
 }
 

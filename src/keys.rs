@@ -10,7 +10,7 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.sheet.is_some() {
         return false;
     }
-    if s.find.is_some() {
+    if s.find.as_ref().is_some_and(|find| find.open) {
         return crate::find::on_key(s, event);
     }
     if s.fetch.is_some() {
