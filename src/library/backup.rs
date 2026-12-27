@@ -622,11 +622,26 @@ fn pair<'a, T: Copy + Eq + Hash>(paths: impl Iterator<Item = &'a str>, there: &F
     found
 }
 
+/// Takes the records in before the first look at the files, so that Ribbon reads only the books that changed after the backup.
+/// Gives false if that is not possible: the library has books, or the records do not tell all about each book.
+pub fn import_first(lib: &Library) -> bool {
+    let complete = |book: &ImportRow| book.get_str("path").is_some_and(|path| waits(book, path)) && ABOUT_A_BOOK.iter().chain(&["format", "size"]).all(|field| book.get(field).is_some());
+    let new = lib.db.book_paths().is_ok_and(|books| books.is_empty());
+    new && read_records(lib).is_ok_and(|records| records.books.iter().all(complete) && write_records(lib, &records).is_ok())
+}
+
 /// Puts the records of a backup on the books of the library. A book with no file keeps its records and waits for the file.
 /// Returns the paths of the books with no file.
 pub fn import(lib: &Library) -> Result<Vec<String>, String> {
+    write_records(lib, &read_records(lib)?)
+}
+
+fn read_records(lib: &Library) -> Result<ImportRecords, String> {
     let text = fs::read_to_string(lib.root.join(RECORDS)).map_err(fail)?;
-    let records: ImportRecords = serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{RECORDS}: {e}"))
+}
+
+fn write_records(lib: &Library, records: &ImportRecords) -> Result<Vec<String>, String> {
     let conn = &lib.db.conn;
     let known = |table: &str| -> rusqlite::Result<BTreeSet<String>> {
         conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |row| row.get(0))?.collect()
@@ -654,7 +669,8 @@ pub fn import(lib: &Library) -> Result<Vec<String>, String> {
         }
         {
             let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)")?;
-            for setting in &records.settings {
+            // The library finds out for itself which covers and words are still necessary.
+            for setting in records.settings.iter().filter(|setting| !matches!(setting.get_str("key"), Some("cover-rules" | "words-counted"))) {
                 stmt.execute([setting.get_ref("key"), setting.get_ref("value")])?;
             }
         }
@@ -1166,7 +1182,8 @@ fn only_books(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::db::{Highlight, Place, Read, Status};
+    use crate::library::db::{Bookmark, Highlight, Place, Read, Status};
+    use crate::state::App;
 
     const BOOK: &str = "<FictionBook><description><title-info><book-title>Heart of Darkness</book-title></title-info></description><body><section><p>The Nellie.</p></section></body></FictionBook>";
 
@@ -1317,11 +1334,12 @@ mod tests {
         save(&lib, 50).unwrap();
 
         run(&scratch, "git", &["clone", "-q", "remote.git", "second"]).unwrap();
-        let copy = Library::open(&second).unwrap();
-        copy.sync(30).unwrap();
-        assert!(import(&copy).unwrap().is_empty());
+        let mut app = App::blank(scratch.clone());
+        app.open_library(&second);
+        assert_eq!(app.notice, None);
+        let copy = app.lib.as_ref().unwrap();
         let marks = copy.db.highlights(None).unwrap();
-        assert_eq!(marks.len(), 3);
+        assert_eq!((copy.db.books().unwrap().len(), marks.len()), (3, 3));
         for book in copy.db.books().unwrap() {
             let name = book.path.rsplit('/').next().unwrap();
             assert_eq!(book.added, 10, "{name}");
@@ -1588,10 +1606,11 @@ mod tests {
         for name in ["small.fb2", RECORDS, ".ribbon/covers/Sea%2Fbig.fb2.jpg", ".ribbon/covers/small.fb2.jpg"] {
             fs::copy(first.join(name), second.join(name)).unwrap();
         }
-        let copy = Library::open(&second).unwrap();
-        copy.sync(30).unwrap();
-        assert_eq!(import(&copy).unwrap(), ["Sea/big.fb2"]);
-        export(&copy).unwrap();
+        let mut app = App::blank(scratch.clone());
+        app.open_library(&second);
+        assert!(app.notice.as_ref().is_some_and(|notice| notice.ends_with(": Sea/big.fb2")));
+        let copy = app.lib.as_ref().unwrap();
+        export(copy).unwrap();
         assert_eq!(fs::read_to_string(second.join(RECORDS)).unwrap(), records);
         assert!(second.join(".ribbon/covers/Sea%2Fbig.fb2.jpg").exists());
 
@@ -1603,6 +1622,113 @@ mod tests {
         assert_eq!((big.added, big.has_cover, big.custom.len()), (10, true, 1));
         assert!(copy.db.highlights(None).unwrap().iter().any(|mark| mark.book == big.id && mark.note == "Sea/big.fb2"));
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// Two books with covers, with all that a reader adds to them, and their backup in the folder.
+    fn backed_up(root: &Path) -> Library {
+        let _ = fs::remove_dir_all(root);
+        let lib = Library::open(root).unwrap();
+        let mut cover = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(200, 300, |x, y| image::Rgb([(x * y) as u8, (x ^ y) as u8, (x * 7 + y * 13) as u8])).write_to(&mut cover, image::ImageFormat::Jpeg).unwrap();
+        let cover = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, cover.into_inner());
+        for file in ["heart.fb2", "lord.fb2"] {
+            let cover = format!("<binary id=\"c\" content-type=\"image/jpeg\">{cover}</binary></FictionBook>");
+            fs::write(root.join(file), BOOK.replace("</title-info>", "<coverpage><image l:href=\"#c\"/></coverpage></title-info>").replace("</FictionBook>", &cover)).unwrap();
+        }
+        lib.sync(10).unwrap();
+        let place = Place { chapter: 0, block: 0, offset: 4 };
+        let column = lib.db.add_column("Source").unwrap();
+        for book in lib.db.books().unwrap() {
+            assert!(book.has_cover && book.words.is_some());
+            lib.db.set_meta(book.id, &Meta { title: format!("My {}", book.path), tags: vec!["sea".into()], ..Meta::default() }).unwrap();
+            lib.db.save_place(book.id, place, 0.5, &Default::default(), 20).unwrap();
+            lib.db.add_highlight(&Highlight { book: book.id, start: place, end: place, text: "Nellie".into(), note: "A yawl. ".repeat(5_000), created: 20, ..Highlight::default() }).unwrap();
+            lib.db.add_bookmark(&Bookmark { book: book.id, place, created: 20, ..Bookmark::default() }).unwrap();
+            lib.db.add_reading(Read { book: book.id, day: 739_000, seconds: 600, words: 2_400 }).unwrap();
+            lib.db.set_cell(book.id, column, "Gutenberg").unwrap();
+        }
+        lib.db.save_search("Sea", "tag:sea").unwrap();
+        lib.db.set_setting("layout", "table").unwrap();
+        export(&lib).unwrap();
+        lib
+    }
+
+    fn open_without_database(root: &Path) -> App {
+        for name in DB_FILES {
+            let _ = fs::remove_file(root.join(name));
+        }
+        let mut app = App::blank(root.to_path_buf());
+        app.open_library(root);
+        app
+    }
+
+    fn rows(lib: &Library) -> Vec<String> {
+        let dump = |table: &str| {
+            let mut all = lib.db.conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2")).unwrap();
+            let width = all.column_count();
+            all.query_map([], |row| (0..width).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<Sql>>>()).unwrap().map(|row| format!("{table} {:?}", row.unwrap())).collect::<Vec<_>>()
+        };
+        ["books", "tags", "columns", "cells", "highlights", "bookmarks", "reading", "searches", "settings"].into_iter().flat_map(dump).collect()
+    }
+
+    #[test]
+    fn a_restored_library_has_the_rows_that_it_had() {
+        let root = std::env::temp_dir().join(format!("ribbon-same-rows-{}", std::process::id()));
+        let before = rows(&backed_up(&root));
+        let app = open_without_database(&root);
+        assert_eq!(app.notice, None);
+        assert!(rows(app.lib.as_ref().unwrap()) == before);
+
+        // What a backup does not tell comes from the book.
+        fs::remove_file(root.join(COVERS).join("heart.fb2.jpg")).unwrap();
+        let mut records: Value = serde_json::from_str(&fs::read_to_string(root.join(RECORDS)).unwrap()).unwrap();
+        records["books"][1].as_object_mut().unwrap().remove("words");
+        records["books"][1]["size"] = json!(1);
+        fs::write(root.join(RECORDS), records.to_string()).unwrap();
+        let app = open_without_database(&root);
+        assert_eq!(app.notice, None);
+        assert!(rows(app.lib.as_ref().unwrap()) == before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restore_on_a_full_disk_is_whole_after_a_later_opening() {
+        let root = std::env::temp_dir().join(format!("ribbon-full-disk-{}", std::process::id()));
+        let before = rows(&backed_up(&root));
+        for name in DB_FILES {
+            let _ = fs::remove_file(root.join(name));
+        }
+        let copy = Library::open(&root).unwrap();
+        for pages in (1..).step_by(4) {
+            let used: i64 = copy.db.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            copy.db.conn.query_row(&format!("PRAGMA max_page_count = {}", used + pages), [], |_| Ok(())).unwrap();
+            assert!(awaits_records(&copy).unwrap_or(true));
+            if import_first(&copy) || copy.sync(30).is_ok() && import(&copy).is_ok() {
+                assert!(pages > 1);
+                break;
+            }
+        }
+        copy.sync(30).unwrap();
+        assert!(!awaits_records(&copy).unwrap());
+        assert!(rows(&copy) == before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn broken_records_leave_the_books_of_the_folder() {
+        let root = std::env::temp_dir().join(format!("ribbon-broken-records-{}", std::process::id()));
+        drop(backed_up(&root));
+        let mut records: Value = serde_json::from_str(&fs::read_to_string(root.join(RECORDS)).unwrap()).unwrap();
+        records["books"][1]["title"] = Value::Null;
+        fs::write(root.join(RECORDS), records.to_string()).unwrap();
+        let app = open_without_database(&root);
+        assert!(app.notice.as_ref().is_some_and(|why| why.starts_with("Could not read library.json")));
+        let lib = app.lib.as_ref().unwrap();
+        let books = lib.db.books().unwrap();
+        assert_eq!(books.len(), 2);
+        assert!(books.iter().all(|b| b.title == "Heart of Darkness" && b.has_cover && b.words.is_some()));
+        assert!(awaits_records(lib).unwrap());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

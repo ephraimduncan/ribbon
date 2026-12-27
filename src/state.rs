@@ -1338,6 +1338,11 @@ impl App {
 fn read_folder(lib: &Library, now: i64) -> Option<String> {
     let read = || {
         let waits = backup::awaits_records(lib)?;
+        if waits && backup::import_first(lib) {
+            lib.sync(now)?;
+            let books = lib.db.book_files().map_err(|e| e.to_string())?;
+            return Ok(books.into_iter().filter(|book| !lib.path_of(book).exists()).map(|book| book.path).collect());
+        }
         lib.sync(now)?;
         if waits { backup::import(lib).map_err(|e| format!("{e}. The backup is not changed. Correct that file and start Ribbon again.")) } else { Ok(Vec::new()) }
     };
