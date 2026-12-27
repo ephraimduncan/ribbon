@@ -68,6 +68,10 @@ impl BookRow {
     pub fn shelf(&self) -> &str {
         self.path.rsplit_once('/').map_or("", |(shelf, _)| shelf)
     }
+
+    pub fn file_name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -192,6 +196,10 @@ CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book, chapter, block,
 CREATE INDEX IF NOT EXISTS idx_reading_book ON reading(book);
 ";
 
+/// All that a list of the books shows. The covers fill most of `books`, so the list comes from an index of these columns and never reads a cover.
+/// If you change the columns, give the index a new name and drop the old one.
+const LISTED: &str = "id, path, title, author, series, series_index, rating, format, description, published, translator, added, opened, status, progress, chapter, block, offset, label, excerpt, page, pages, minutes_left, size, cover IS NOT NULL, words";
+
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         Db::prepare(Connection::open(path)?)
@@ -228,35 +236,27 @@ impl Db {
             }
             conn.execute_batch("PRAGMA user_version = 1;")?;
         }
+        // Without the space for this index, the library opens as before, and the next opening tries again.
+        let _ = conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS idx_books_listed ON books({LISTED})"));
         Ok(Db { conn })
-    }
-
-    /// A library that was open once has settings, so an empty database never held one.
-    pub fn is_empty(&self) -> Result<bool> {
-        self.conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM books) AND NOT EXISTS (SELECT 1 FROM settings)", [], |r| r.get(0))
     }
 
     pub fn transaction<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
         self.conn.prepare_cached("SAVEPOINT batch")?.execute([])?;
-        match f(self) {
-            Ok(out) => {
-                self.conn.prepare_cached("RELEASE SAVEPOINT batch")?.execute([])?;
-                Ok(out)
-            }
-            Err(e) => {
-                let _ = self.conn.prepare_cached("ROLLBACK TO SAVEPOINT batch").and_then(|mut s| s.execute([]));
-                let _ = self.conn.prepare_cached("RELEASE SAVEPOINT batch").and_then(|mut s| s.execute([]));
-                Err(e)
-            }
+        let result = f(self).and_then(|out| {
+            self.conn.prepare_cached("RELEASE SAVEPOINT batch")?.execute([])?;
+            Ok(out)
+        });
+        if result.is_err() {
+            let _ = self.conn.prepare_cached("ROLLBACK TO SAVEPOINT batch").and_then(|mut s| s.execute([]));
+            let _ = self.conn.prepare_cached("RELEASE SAVEPOINT batch").and_then(|mut s| s.execute([]));
         }
+        result
     }
 
     pub fn books(&self) -> Result<Vec<BookRow>> {
-        let mut books = self
-            .conn
-            .prepare_cached("SELECT id, path, title, author, series, series_index, rating, format, description, published, translator, added, opened, status, progress, chapter, block, offset, label, excerpt, page, pages, minutes_left, size, cover IS NOT NULL, words FROM books ORDER BY title COLLATE NOCASE")?
-            .query_map([], book_row)?
-            .collect::<Result<Vec<_>>>()?;
+        let list = |from: &str| self.conn.prepare_cached(&format!("SELECT {LISTED} FROM {from} ORDER BY title COLLATE NOCASE"))?.query_map([], book_row)?.collect::<Result<Vec<_>>>();
+        let mut books = list("books INDEXED BY idx_books_listed").or_else(|_| list("books"))?;
         let mut tags = self.conn.prepare_cached("SELECT book, tag FROM tags ORDER BY rowid")?;
         let mut cells = self.conn.prepare_cached("SELECT book, col, value FROM cells")?;
         let mut by_id: FastMap<BookId, usize> = FastMap::with_capacity_and_hasher(books.len(), Default::default());
@@ -278,8 +278,25 @@ impl Db {
         Ok(books)
     }
 
+    /// The books with only what tells their files apart. To read all of a large library takes too long for each look at its folder.
+    pub fn book_files(&self) -> Result<Vec<BookRow>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, path, size, format FROM books")?;
+        stmt.query_map([], |r| Ok(BookRow { id: r.get(0)?, path: r.get(1)?, size: r.get::<_, i64>(2)? as u64, format: r.get(3)?, ..BookRow::default() }))?.collect()
+    }
+
+    /// The books with this size, with this title and author, or with one of these ids, and only what tells their files apart.
+    /// In a row, the words come after the cover. To read them for all books takes too long.
+    pub fn books_like(&self, size: u64, meta: &Meta, ids: &[BookId]) -> Result<Vec<BookRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, path, title, author, format, size, words FROM books WHERE size = ?1 OR title = ?2 AND author = ?3 OR id IN (SELECT value FROM json_each(?4)) ORDER BY title COLLATE NOCASE, id",
+        )?;
+        let row = |r: &Row| Ok(BookRow { id: r.get(0)?, path: r.get(1)?, title: r.get(2)?, author: r.get(3)?, format: r.get(4)?, size: r.get::<_, i64>(5)? as u64, words: Some(r.get::<_, i64>(6)? as u64), ..BookRow::default() });
+        stmt.query_map(params![size as i64, meta.title, meta.author, format!("{ids:?}")], row)?.collect()
+    }
+
     pub fn book_paths(&self) -> Result<Vec<(BookId, String)>> {
-        self.conn.prepare_cached("SELECT id, path FROM books ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        // The plus keeps SQLite on the index of the paths. In the order of the table, it reads the covers.
+        self.conn.prepare_cached("SELECT id, path FROM books ORDER BY +id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
     pub fn books_without_cover(&self) -> Result<Vec<(BookId, String)>> {
@@ -328,6 +345,14 @@ impl Db {
         self.conn.prepare_cached("UPDATE books SET path = ?2 WHERE id = ?1")?.execute(params![id, path]).map(drop)
     }
 
+    /// Gives a book its file. A cover that the book has stays, because the user can have chosen it.
+    pub fn set_file(&self, id: BookId, path: &str, (size, words): (u64, usize), cover: Option<&[u8]>) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE books SET path = ?2, size = ?3, words = ?4, cover = COALESCE(cover, ?5) WHERE id = ?1")?
+            .execute(params![id, path, size as i64, words as i64, cover])
+            .map(drop)
+    }
+
     pub fn set_words(&self, id: BookId, words: usize) -> Result<()> {
         self.conn.prepare_cached("UPDATE books SET words = ?2 WHERE id = ?1")?.execute(params![id, words as i64]).map(drop)
     }
@@ -365,11 +390,16 @@ impl Db {
                 .prepare_cached("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke FROM highlights WHERE book = ?1 ORDER BY chapter, start_block, start_offset")?
                 .query_map([id], map_row)?
                 .collect(),
-            None => self
-                .conn
-                .prepare_cached("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke FROM highlights ORDER BY book, chapter, start_block, start_offset")?
-                .query_map([], map_row)?
-                .collect(),
+            None => {
+                let mut all = self
+                    .conn
+                    .prepare_cached("SELECT id, book, chapter, start_block, start_offset, end_block, end_offset, text, note, created, label, page, tint, stroke FROM highlights")?
+                    .query_map([], map_row)?
+                    .collect::<Result<Vec<_>>>()?;
+                // For this order SQLite walks an index and looks up each row in the table.
+                all.sort_unstable_by_key(|h| (h.book, h.start, h.id));
+                Ok(all)
+            }
         }
     }
 
@@ -495,4 +525,60 @@ fn book_row(r: &Row) -> Result<BookRow> {
         tags: Vec::new(),
         custom: BTreeMap::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_that_cannot_commit_leaves_no_open_transaction() {
+        let db = Db::prepare(Connection::open_in_memory().unwrap()).unwrap();
+        // A deferred key fails at the release, as a full disk does, and not in the batch.
+        let failed = db.transaction(|db| {
+            db.conn.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+            db.conn.execute("INSERT INTO tags (book, tag) VALUES (99, 'sea')", [])
+        });
+        assert!(failed.is_err());
+        assert!(db.conn.is_autocommit());
+        db.transaction(|db| db.set_setting("layout", "table")).unwrap();
+        assert_eq!(db.setting("layout").as_deref(), Some("table"));
+    }
+
+    fn stocked() -> Db {
+        let db = Db::prepare(Connection::open_in_memory().unwrap()).unwrap();
+        for (path, title, cover) in [("a.fb2", "Lord Jim", Some(b"a cover".as_slice())), ("b.fb2", "heart of darkness", None), ("c.fb2", "lord jim", None)] {
+            db.add_book(path, "fb2", &Meta { title: title.into(), tags: vec!["sea".into()], ..Meta::default() }, (100, 7), cover, 10).unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn a_full_disk_costs_the_index_and_not_the_list() {
+        let list = |db: &Db| format!("{:?}", db.books().unwrap());
+        let indexed = |db: &Db| db.conn.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'idx_books_listed'").unwrap().exists([]).unwrap();
+        let db = stocked();
+        assert_eq!(db.books().unwrap().iter().map(|b| (b.id, b.has_cover)).collect::<Vec<_>>(), [(2, false), (1, true), (3, false)]);
+        let before = list(&db);
+
+        db.conn.execute_batch("DROP INDEX idx_books_listed; VACUUM; PRAGMA max_page_count = 1;").unwrap();
+        let db = Db::prepare(db.conn).unwrap();
+        assert!(!indexed(&db));
+        assert_eq!(list(&db), before);
+
+        db.conn.execute_batch("PRAGMA max_page_count = 1000;").unwrap();
+        let db = Db::prepare(db.conn).unwrap();
+        assert!(indexed(&db));
+        assert_eq!(list(&db), before);
+    }
+
+    #[test]
+    fn highlights_come_in_the_order_of_their_books_and_places() {
+        let db = stocked();
+        let at = |chapter, block, offset| Place { chapter, block, offset };
+        for (book, start) in [(2, at(0, 0, 0)), (1, at(1, 0, 0)), (1, at(0, 2, 0)), (1, at(0, 1, 9)), (1, at(0, 2, 0))] {
+            db.add_highlight(&Highlight { book, start, ..Highlight::default() }).unwrap();
+        }
+        assert_eq!(db.highlights(None).unwrap().iter().map(|h| h.id).collect::<Vec<_>>(), [4, 3, 5, 2, 1]);
+    }
 }
