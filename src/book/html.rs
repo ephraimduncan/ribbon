@@ -19,7 +19,7 @@ pub struct Tag<'a> {
     pub empty: bool,
     pub at: usize,
     attrs: &'a str,
-    body: &'a str,
+    pub body: &'a str,
 }
 
 impl<'a> Tag<'a> {
@@ -48,6 +48,11 @@ impl<'a> Tag<'a> {
 
     pub fn attr(&self, name: &str) -> Option<String> {
         self.attr_cow(name).map(Cow::into_owned)
+    }
+
+    pub fn xlink(&self) -> Option<String> {
+        let attrs = TagAttrs::parse(self.attrs);
+        attrs.xlink_href.or(attrs.href).and_then(decode_attr).map(Cow::into_owned)
     }
 }
 
@@ -185,7 +190,6 @@ struct TagAttrs<'a> {
     style: Option<&'a str>,
     align: Option<&'a str>,
     href: Option<&'a str>,
-    l_href: Option<&'a str>,
     xlink_href: Option<&'a str>,
     filepos: Option<&'a str>,
     src: Option<&'a str>,
@@ -248,11 +252,11 @@ impl<'a> TagAttrs<'a> {
                         out.start = Some(v);
                     }
                 }
-                6 if k.eq_ignore_ascii_case("l:href") && out.l_href.is_none() => out.l_href = Some(v),
                 6 if k.eq_ignore_ascii_case("height") && out.height.is_none() => out.height = Some(v),
                 7 if k.eq_ignore_ascii_case("filepos") && out.filepos.is_none() => out.filepos = Some(v),
                 8 if k.eq_ignore_ascii_case("recindex") && out.recindex.is_none() => out.recindex = Some(v),
-                10 if k.eq_ignore_ascii_case("xlink:href") && out.xlink_href.is_none() => out.xlink_href = Some(v),
+                // A file chooses its own prefix for XLink.
+                6.. if k.as_bytes()[k.len() - 5..].eq_ignore_ascii_case(b":href") && out.xlink_href.is_none() => out.xlink_href = Some(v),
                 _ => {}
             }
             true
@@ -866,6 +870,7 @@ struct Open<'a> {
     blocks: usize,
     height: f32,
     below: f32,
+    titled: bool,
     /// The mark that ends a `q`.
     quote: Option<char>,
     /// Whether the close tag of an element around it stood in it.
@@ -910,7 +915,7 @@ impl Styles {
             rest = &rest[open + 1..];
             if selectors.get(..6).is_some_and(|name| name.eq_ignore_ascii_case("@media")) {
                 if !self.on_screen(&selectors[6..]) {
-                    rest = past_block(rest).unwrap_or(rest);
+                    rest = past_block(rest);
                 }
                 continue;
             }
@@ -943,7 +948,7 @@ impl Styles {
     }
 
     /// Whether a media list can take in a screen. The size or the color that a query asks for does not count.
-    fn on_screen(&self, media: &str) -> bool {
+    pub fn on_screen(&self, media: &str) -> bool {
         media.split(',').any(|query| {
             let query = query.to_ascii_lowercase();
             let mut words = query.split_whitespace().peekable();
@@ -1034,8 +1039,8 @@ pub fn embedded(src: &str) -> String {
     out
 }
 
-/// What follows a block of rules, if the block has an end.
-fn past_block(css: &str) -> Option<&str> {
+/// What follows a block of rules. A block with no end takes the rest of the sheet.
+fn past_block(css: &str) -> &str {
     let mut depth = 1;
     let end = css.bytes().position(|b| {
         depth += match b {
@@ -1044,8 +1049,8 @@ fn past_block(css: &str) -> Option<&str> {
             _ => 0,
         };
         depth == 0
-    })?;
-    Some(&css[end + 1..])
+    });
+    end.map_or("", |end| &css[end + 1..])
 }
 
 /// A selector without the marks around it that hide a style sheet from old browsers and from XML.
@@ -1342,7 +1347,10 @@ pub struct Parsed {
     raw: Vec<Raw>,
     /// The block that each id stands before, which is one past the last block for an id after the text.
     pub anchors: HashMap<String, usize>,
-    pub starts: Vec<usize>,
+    /// Where the text of each block ends in the source.
+    pub ends: Vec<usize>,
+    /// How many sections with a title are open around each block. The title of a section does not count its own.
+    pub sections: Vec<usize>,
     pub title: Option<String>,
 }
 
@@ -1360,7 +1368,7 @@ struct Raw {
 pub struct Usual {
     size: f32,
     inset: f32,
-    above: f32,
+    pub above: f32,
     pub indented: bool,
 }
 
@@ -1448,10 +1456,6 @@ pub fn blocks_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) ->
     settled(read_with(src, styles, rename))
 }
 
-pub fn fb2_blocks(src: &str, rename: impl Fn(&str) -> &str) -> Parsed {
-    settled(read_tokens(fb2_tokens(src), &Styles::default(), rename))
-}
-
 fn settled(mut parsed: Parsed) -> Parsed {
     let usual = usual([&parsed]);
     parsed.settle(&usual);
@@ -1460,6 +1464,10 @@ fn settled(mut parsed: Parsed) -> Parsed {
 
 pub fn read_with(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
     read_tokens(tokens(src), styles, rename)
+}
+
+pub fn read_fb2(src: &str, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
+    read_tokens(fb2_tokens(src), styles, rename)
 }
 
 fn read_tokens<'a>(mut all: Tokens<'a>, styles: &Styles, rename: impl Fn(&str) -> &str) -> Parsed {
@@ -1488,7 +1496,7 @@ fn read_tokens<'a>(mut all: Tokens<'a>, styles: &Styles, rename: impl Fn(&str) -
             }
         }
     }
-    b.finish()
+    b.finish(all.src.len())
 }
 
 pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
@@ -1516,7 +1524,7 @@ pub fn read_with_embedded(src: &str, base: &Styles) -> Parsed {
             }
         }
     }
-    b.finish()
+    b.finish(src.len())
 }
 
 pub fn blocks(src: &str) -> Parsed {
@@ -1531,10 +1539,7 @@ struct Builder<'a, 's> {
     struck: Vec<Range<usize>>,
     /// Where the code around the text starts.
     code: usize,
-    /// Where the tag that is read now stands.
     at: usize,
-    /// Where the last block ended. A link to a place after that leads to the next block.
-    start: usize,
     size_single: Option<(f32, usize)>,
     sizes: Vec<(f32, usize)>,
     in_para: bool,
@@ -1564,8 +1569,8 @@ struct List {
 }
 
 #[inline]
-fn is_block(name: &str) -> bool {
-    matches!(name, "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol" | "dl" | "table" | "caption" | "header" | "footer" | "main" | "nav" | "aside" | "address" | "details" | "summary" | "fieldset" | "legend" | "figure" | "figcaption" | "center" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title-info" | "epigraph")
+pub(super) fn is_block(name: &str) -> bool {
+    matches!(name, "p" | "div" | "li" | "td" | "th" | "tr" | "dt" | "dd" | "pre" | "section" | "article" | "body" | "html" | "ul" | "ol" | "dl" | "table" | "caption" | "header" | "footer" | "main" | "nav" | "aside" | "address" | "details" | "summary" | "fieldset" | "legend" | "figure" | "figcaption" | "center" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title-info" | "epigraph" | "poem" | "stanza")
 }
 
 #[inline]
@@ -1629,7 +1634,6 @@ impl<'a, 's> Builder<'a, 's> {
             struck: Vec::new(),
             code: 0,
             at: 0,
-            start: 0,
             size_single: None,
             sizes: Vec::new(),
             in_para: false,
@@ -1658,10 +1662,11 @@ impl<'a, 's> Builder<'a, 's> {
     }
 
     fn tag(&mut self, name_cow: Cow<'a, str>, tag: &Tag<'a>, rest: Tokens<'a>) {
-        self.at = tag.at;
         let known = ["math", "svg", "image", "case"].into_iter().find(|known| name_cow.strip_suffix(known).is_some_and(|prefix| prefix.ends_with(':')));
         let name_cow = known.map_or(name_cow, Cow::Borrowed);
         let name = name_cow.as_ref();
+        // A place just before a close tag is still in the block that the tag ends.
+        self.at = tag.at + tag.close as usize;
         if tag.close {
             return self.close(name);
         }
@@ -1750,15 +1755,10 @@ impl<'a, 's> Builder<'a, 's> {
         let block = self.skip == 0 && if drawn { style.display == Some(Display::Block) } else { is_block(name) && !in_line };
         let shown = self.hidden == 0 && style.display != Some(Display::None);
         let picture = if shown && matches!(name, "img" | "image") {
-            let src = attrs.src.or(attrs.xlink_href).or(attrs.l_href).or(attrs.href).and_then(decode_attr).map(Cow::into_owned);
+            let src = attrs.src.or(attrs.xlink_href).or(attrs.href).and_then(decode_attr).map(Cow::into_owned);
             src.or_else(|| attrs.recindex.and_then(decode_attr).map(|rc| format!("recindex:{}", rc.trim())))
         } else {
             None
-        };
-        let title = match name.as_bytes() {
-            b"hgroup" => Some(Kind::Heading(2)),
-            [b'h', level @ b'1'..=b'6'] if block => Some(Kind::Heading(if self.grouped { 2 } else { level - b'0' })),
-            _ => None,
         };
         let breaks = match name {
             "head" | "guide" | "hgroup" => !tag.empty,
@@ -1769,13 +1769,17 @@ impl<'a, 's> Builder<'a, 's> {
         if breaks {
             self.flush();
         }
+        let title = match name.as_bytes() {
+            b"hgroup" => Some(Kind::Heading(self.title_level())),
+            [b'h', level @ b'1'..=b'6'] if block => Some(Kind::Heading(if self.grouped { 2 } else { level - b'0' })),
+            _ => None,
+        };
         self.anchor(attrs.id.filter(|id| !id.is_empty()).or(attrs.name.filter(|_| name == "a")).and_then(decode_attr));
         match name {
             "a" if !tag.empty => {
                 self.close_link();
                 let href = attrs
                     .href
-                    .or(attrs.l_href)
                     .or(attrs.xlink_href)
                     .and_then(decode_attr)
                     .map(Cow::into_owned)
@@ -1785,8 +1789,8 @@ impl<'a, 's> Builder<'a, 's> {
             "br" => self.push_raw('\n'),
             "hr" if self.grouped => self.text(" ", true),
             "hr" if shown && self.skip == 0 => {
+                self.at = tag.at + 1;
                 self.place(Block { kind: Kind::Break, ..Block::default() }, Raw { tagged: true, ..Raw::default() });
-                self.start = tag.at + 1;
             }
             _ if block && self.grouped => self.push_raw('\n'),
             "p" if in_line => self.in_para = true,
@@ -1811,8 +1815,8 @@ impl<'a, 's> Builder<'a, 's> {
         }
         if let Some(src) = picture {
             let alt = attrs.alt.and_then(decode_attr).map(Cow::into_owned).unwrap_or_default();
+            self.at = tag.at + 1;
             self.place(Block { kind: Kind::Image, text: alt, align: Align::Center, wide: style.wide == Some(true), image: Some(src), ..Block::default() }, Raw { tagged: true, ..Raw::default() });
-            self.start = tag.at + 1;
         }
         if !tag.empty && !is_void(name) {
             if let Some(Size::Root(by)) = style.size {
@@ -1883,6 +1887,7 @@ impl<'a, 's> Builder<'a, 's> {
                 blocks: self.out.blocks.len(),
                 height: style.height.unwrap_or(0.0),
                 below: style.below.unwrap_or(0.0),
+                titled: false,
                 quote: quote.map(|(_, end)| end),
                 torn: false,
                 title,
@@ -1897,6 +1902,16 @@ impl<'a, 's> Builder<'a, 's> {
             if let Some((start, _)) = quote {
                 self.text(start, true);
             }
+        }
+    }
+
+    /// A FictionBook has one tag for the title of a section, a poem and a stanza.
+    /// The title of a poem names a part of the book only if the section has no title and no prose before its first poem.
+    fn title_level(&self) -> u8 {
+        match self.open.as_slice() {
+            [.., around, poem] if poem.name == "poem" && matches!(around.name.as_ref(), "section" | "body") && self.out.blocks[around.blocks..].iter().find(|block| !matches!(block.kind, Kind::Image | Kind::Break | Kind::Quote)).is_none_or(|first| first.unindented) => 2,
+            [.., verse] if matches!(verse.name.as_ref(), "poem" | "stanza") => 3,
+            _ => 2,
         }
     }
 
@@ -2014,7 +2029,12 @@ impl<'a, 's> Builder<'a, 's> {
                     }
                 }
                 "title" => check_title = true,
-                "hgroup" => check_grouped = true,
+                "hgroup" => {
+                    check_grouped = true;
+                    if let Some(section) = self.open.last_mut().filter(|open| open.name == "section") {
+                        section.titled |= self.out.blocks[closed.blocks..].iter().any(|block| matches!(block.kind, Kind::Heading(_)));
+                    }
+                }
                 _ => {}
             }
             if let Some(mark) = closed.quote {
@@ -2481,7 +2501,6 @@ impl<'a, 's> Builder<'a, 's> {
             self.links.clear();
         } else {
             self.emit();
-            self.start = self.at;
         }
         self.code = 0;
         self.open_mark();
@@ -2561,7 +2580,8 @@ impl<'a, 's> Builder<'a, 's> {
         }
     }
 
-    fn finish(mut self) -> Parsed {
+    fn finish(mut self, end: usize) -> Parsed {
+        self.at = end;
         self.flush();
         self.out
     }
@@ -2570,7 +2590,8 @@ impl<'a, 's> Builder<'a, 's> {
         if let Some(open) = self.open.iter_mut().rev().find(|open| is_title(&open.name)).filter(|open| !open.ends) {
             open.title = None;
         }
-        self.out.starts.push(self.start);
+        self.out.ends.push(self.at);
+        self.out.sections.push(self.open.iter().filter(|open| open.titled).count());
         self.out.blocks.push(block);
         self.out.raw.push(Raw { above: std::mem::take(&mut self.margin) + std::mem::take(&mut self.spacer), ..raw });
     }
@@ -3509,7 +3530,7 @@ mod tests {
         assert!(length("1e38in").is_none());
 
         let img = blocks(r#"<p>before<img src="recindex:1"/>after</p>"#);
-        assert!(img.starts.windows(2).all(|w| w[0] <= w[1]), "unsorted starts: {:?}", img.starts);
+        assert!(img.ends.windows(2).all(|w| w[0] <= w[1]), "unsorted ends: {:?}", img.ends);
 
         let quoted = blocks("<p>“Hello”<i>World</i></p>");
         assert_eq!(quoted.blocks[0].text, "“Hello” World");

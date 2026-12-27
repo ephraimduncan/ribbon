@@ -2869,6 +2869,7 @@ dependencies = [
  "hyphenation",
  "icu_normalizer",
  "image",
+ "ring",
  "rune",
  "rusqlite",
  "serde",

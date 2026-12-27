@@ -323,10 +323,7 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
     let mut progress = Progress { total: todo.len(), ..Progress::default() };
     tell(progress);
     for some in todo.chunks(AT_ONCE) {
-        let parsed = par_map(some, |listed| {
-            // A parser can panic on a damaged file. That must not stop the thread of the index.
-            Some((*listed, std::panic::catch_unwind(|| book::open(&listed.file(root))).ok()?.ok()?))
-        });
+        let parsed = par_map(some, |listed| Some((*listed, book::open(&listed.file(root)).ok()?)));
         for (listed, book) in &parsed {
             index.add(listed, book)?;
         }
