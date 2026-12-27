@@ -895,6 +895,8 @@ mod tests {
         assert_eq!(left, ["Heart of Darkness, Joseph Conrad 3.fb2"]);
     }
 
+    // Windows does not move a folder that has an open file.
+    #[cfg(unix)]
     #[test]
     fn a_library_that_is_not_there_keeps_its_books() {
         let (_dir, lib, source) = library("remove-gone");
