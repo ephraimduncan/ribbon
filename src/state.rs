@@ -10,6 +10,7 @@ use crate::library::text::{self, Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
 use crate::views::Pace;
+use image::{RgbImage, RgbaImage};
 use rune::{Pixels, TextEdit, Tx, Waker};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
@@ -128,13 +129,21 @@ pub struct Index {
 
 #[derive(Clone, Debug, Default)]
 pub struct Cover {
+    /// In points.
+    frame: (f32, f32),
+    /// The frame in device pixels, or none for the full picture.
+    size: Option<(u32, u32)>,
     pub pixels: Pixels,
     pub failed: Arc<AtomicBool>,
 }
 
 impl Cover {
     pub fn decode(&self, bytes: &[u8]) -> Option<()> {
-        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let image = image::load_from_memory(bytes).ok()?;
+        let image = match self.size {
+            Some((w, h)) if w < image.width() && h < image.height() => shrink(&image.into_rgb8(), w, h),
+            _ => image.into_rgba8(),
+        };
         self.pixels.set(image.width(), image.height(), image.into_raw());
         Some(())
     }
@@ -142,7 +151,7 @@ impl Cover {
 
 #[derive(Default)]
 struct CoverCache {
-    map: FastMap<BookId, Cover>,
+    map: FastMap<BookId, Vec<Cover>>,
     order: VecDeque<BookId>,
     worker: Option<Sender<(BookId, Cover)>>,
     failures: Arc<AtomicBool>,
@@ -150,9 +159,13 @@ struct CoverCache {
 
 impl CoverCache {
     fn insert(&mut self, id: BookId, cover: Cover) {
-        if self.map.insert(id, cover).is_some() {
+        let sizes = self.map.entry(id).or_default();
+        if !sizes.is_empty() {
             self.order.retain(|&k| k != id);
         }
+        // The full picture serves each frame, and after a zoom the old size of a frame has no more use.
+        sizes.retain(|old| cover.size.is_some() && old.frame != cover.frame);
+        sizes.push(cover);
         self.order.push_back(id);
         while self.map.len() > COVERS_KEPT {
             let Some(old) = self.order.pop_front() else { break };
@@ -282,6 +295,8 @@ pub struct App {
     highlights_cache: RefCell<HighlightsCache>,
     stats_cache: RefCell<StatsCache>,
     pub page_width: Cell<f32>,
+    /// Device pixels per point, with the zoom.
+    pub scale: Cell<f32>,
     pub hover: Option<&'static str>,
     pub sheet: Option<Sheet>,
     pub reader: Option<Reader>,
@@ -381,6 +396,7 @@ impl App {
             highlights_cache: RefCell::new(HighlightsCache::default()),
             stats_cache: RefCell::new(StatsCache::default()),
             page_width: Cell::new(1096.0),
+            scale: Cell::new(1.0),
             hover: None,
             sheet: None,
             reader: None,
@@ -844,26 +860,35 @@ impl App {
         self.covers.borrow_mut().remove(id);
     }
 
-    pub fn cover(&self, book: &BookRow) -> Option<Pixels> {
+    pub fn cover(&self, book: &BookRow, w: f32, h: f32) -> Option<Pixels> {
         if !book.has_cover {
             return None;
         }
+        let [wide, high] = [w, h].map(|points| points * self.scale.get());
+        // Rune rounds each edge to a device pixel, so a size that is not whole changes with the place on the screen.
+        let whole = [wide, high].iter().all(|v| (v - v.round()).abs() < 0.01);
+        let size = whole.then(|| (wide.round() as u32, high.round() as u32));
         let mut cache = self.covers.borrow_mut();
-        if let Some(cover) = cache.map.get(&book.id) {
+        let sizes = cache.map.get(&book.id).map_or(&[][..], Vec::as_slice);
+        if let Some(cover) = sizes.iter().find(|cover| cover.size.is_none_or(|kept| Some(kept) == size)) {
             return (!cover.failed.load(Ordering::Relaxed)).then(|| cover.pixels.clone());
         }
         let lib = self.lib.as_ref()?;
-        let cover = Cover::default();
+        let cover = Cover { frame: (w, h), size, ..Cover::default() };
         if let Some(waker) = &self.waker {
+            // A cover at the wrong size is better than a blank one until the worker is done.
+            if let Some((w, h, rgba)) = sizes.iter().max_by_key(|cover| cover.pixels.size()).and_then(|cover| cover.pixels.to_rgba()) {
+                cover.pixels.set(w, h, rgba);
+            }
             let failures = cache.failures.clone();
             let sender = cache.worker.get_or_insert_with(|| spawn_cover_workers(lib.root.join(crate::library::DB_NAME), failures, waker.clone()));
             let _ = sender.send((book.id, cover.clone()));
-            cache.insert(book.id, cover.clone());
-            return Some(cover.pixels);
+        } else {
+            cover.decode(&lib.db.cover(book.id).ok().flatten()?)?;
         }
-        cover.decode(&lib.db.cover(book.id).ok().flatten()?)?;
-        cache.insert(book.id, cover.clone());
-        Some(cover.pixels)
+        let pixels = cover.pixels.clone();
+        cache.insert(book.id, cover);
+        Some(pixels)
     }
 
     /// Draws the books again after a cover that could not be read, so that the title shows in its place.
@@ -1400,13 +1425,13 @@ fn spawn_cover_workers(db_path: PathBuf, failures: Arc<AtomicBool>, waker: Waker
                     let Ok(guard) = rx.lock() else { return };
                     guard.recv().ok()
                 };
-                let Some((id, target)) = job else { return };
+                let Some((id, cover)) = job else { return };
                 let bytes: Option<Vec<u8>> = conn
                     .as_ref()
                     .and_then(|conn| conn.prepare_cached("SELECT cover FROM books WHERE id = ?1").ok()?.query_row([id], |r| r.get(0)).ok())
                     .flatten();
-                if bytes.and_then(|bytes| target.decode(&bytes)).is_none() {
-                    target.failed.store(true, Ordering::Relaxed);
+                if bytes.and_then(|bytes| cover.decode(&bytes)).is_none() {
+                    cover.failed.store(true, Ordering::Relaxed);
                     failures.store(true, Ordering::Release);
                     waker();
                 }
@@ -1495,9 +1520,73 @@ fn compare(a: &BookRow, b: &BookRow, by: SortBy, pace: &Pace) -> std::cmp::Order
     }
 }
 
+/// Crops a cover to its frame and mixes the four nearest pixels, as the GPU does when it draws the full picture there.
+/// The filters of the image crate change the picture and take several times as long.
+fn shrink(image: &RgbImage, w: u32, h: u32) -> RgbaImage {
+    const ONE: u32 = 256;
+    let scale = (w as f32 / image.width() as f32).max(h as f32 / image.height() as f32);
+    let nearest = |from: u32, to: u32| {
+        let start = ((1.0 - to as f32 / (from as f32 * scale)) * 0.5 * from as f32).round();
+        (0..to).map(move |i| {
+            let at = start + (i as f32 + 0.5) / scale - 0.5;
+            let first = (at as u32).min(from - 2);
+            (first as usize, ((at - first as f32) * ONE as f32).round() as u32)
+        })
+    };
+    let mix = |a: u32, b: u32, share: u32| a * (ONE - share) + b * share;
+    let columns: Vec<(usize, u32)> = nearest(image.width(), w).collect();
+    let line = image.width() as usize * 3;
+    let mut row = vec![0u16; line];
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for (y, down) in nearest(image.height(), h) {
+        let (upper, lower) = image.as_raw()[y * line..][..line * 2].split_at(line);
+        for ((mixed, &a), &b) in row.iter_mut().zip(upper).zip(lower) {
+            *mixed = mix(a.into(), b.into(), down) as u16;
+        }
+        for &(x, across) in &columns {
+            let near = &row[x * 3..][..6];
+            let pixel = |c: usize| ((mix(near[c].into(), near[c + 3].into(), across) + ONE * ONE / 2) / (ONE * ONE)) as u8;
+            rgba.extend_from_slice(&[pixel(0), pixel(1), pixel(2), u8::MAX]);
+        }
+    }
+    RgbaImage::from_raw(w, h, rgba).expect("four bytes for each pixel")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_cover_goes_at_each_size() {
+        let mut cache = CoverCache::default();
+        for (h, scale) in [(30.0, 2.0), (234.0, 1.0), (234.0, 2.0)] {
+            let frame = (h / 1.5, h);
+            cache.insert(1, Cover { frame, size: Some(((frame.0 * scale) as u32, (h * scale) as u32)), ..Cover::default() });
+        }
+        let sizes: Vec<_> = cache.map[&1].iter().filter_map(|cover| cover.size).collect();
+        assert_eq!((sizes, cache.order.len()), (vec![(40, 60), (312, 468)], 1));
+        cache.insert(2, Cover { frame: (20.0, 30.0), size: Some((40, 60)), ..Cover::default() });
+        cache.insert(2, Cover { frame: (156.0, 234.0), size: None, ..Cover::default() });
+        assert_eq!(cache.map[&2].len(), 1);
+        cache.remove(1);
+        assert!(!cache.map.contains_key(&1) && cache.order == [2]);
+    }
+
+    #[test]
+    fn a_small_cover_shows_the_middle_of_the_picture() {
+        for (width, height) in [(455, 720), (480, 720), (1440, 720), (41, 720), (313, 469)] {
+            let picture = RgbImage::from_fn(width, height, |x, y| image::Rgb([(x * 255 / (width - 1)) as u8, (y * 255 / (height - 1)) as u8, 0]));
+            for (w, h) in [(312, 468), (40, 60), (1, 1)] {
+                if w < width && h < height {
+                    let small = shrink(&picture, w, h);
+                    let (first, last) = (small.get_pixel(0, 0), small.get_pixel(w - 1, h - 1));
+                    for c in 0..2 {
+                        assert!((u32::from(first[c]) + u32::from(last[c])).abs_diff(255) <= 3, "{width}x{height} at {w}x{h}: {first:?} {last:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn case_insensitive_sort_order_matches_to_lowercase() {
@@ -1606,14 +1695,14 @@ mod tests {
         let id = db.add_book("a.fb2", "fb2", &book::Meta::default(), (1, 1), Some(b"not a picture"), 1).unwrap();
         app.refresh();
         let book = app.book(id).unwrap().clone();
-        assert!(app.cover(&book).is_some());
+        assert!(app.cover(&book, 40.0, 60.0).is_some());
         let rev = app.data_rev;
         while !app.cover_news() {
             std::thread::yield_now();
         }
-        assert!(app.cover(&book).is_none() && app.data_rev > rev);
+        assert!(app.cover(&book, 40.0, 60.0).is_none() && app.data_rev > rev);
         app.drop_cover(id);
-        assert!(app.cover(&book).is_some(), "a new cover gets a new try");
+        assert!(app.cover(&book, 40.0, 60.0).is_some(), "a new cover gets a new try");
         let _ = std::fs::remove_dir_all(&home);
     }
 
