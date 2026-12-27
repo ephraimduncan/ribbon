@@ -11,8 +11,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MOST_QUOTED: usize = 5;
+
+/// The time from an answer to the next search for the same words, while the index gets more books.
+const SEARCH_REST: Duration = Duration::from_secs(1);
 
 pub enum Found {
     Places(Vec<BookHits>),
@@ -52,7 +56,10 @@ pub struct TextSearch {
     seen: Progress,
     index: Option<TextIndex>,
     asked: String,
+    /// The number of times that the words changed. An answer to a lower number is an answer to old words.
     asks: u64,
+    /// The time of the last answer, or `None` while a search runs.
+    idle: Option<Instant>,
     send: Sender<(u64, String)>,
     answers: Receiver<(u64, Option<Found>)>,
 }
@@ -98,6 +105,7 @@ impl TextSearch {
             index,
             asked: String::new(),
             asks: 0,
+            idle: None,
             send,
             answers,
         }
@@ -125,7 +133,7 @@ impl TextSearch {
     }
 
     fn ask(&mut self) {
-        self.asks += 1;
+        self.idle = None;
         let _ = self.send.send((self.asks, self.asked.clone()));
     }
 }
@@ -148,33 +156,33 @@ fn find(index: &TextIndex, words: &str) -> rusqlite::Result<Option<Found>> {
     index.search(words, 3).map(|books| Some(Found::Places(books)))
 }
 
-/// Starts a search when the words change, and takes in the answers of the thread.
+/// Starts a search when the words change or the index has more books, and takes in the answers of the thread.
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let Some(t) = &mut s.text else { return false };
-    let mut changed = false;
     let reading = t.reading();
-    if t.asks == 0 || t.words.text != t.asked || reading != t.seen {
-        if t.words.text != t.asked {
-            t.all.clear();
-            t.open.clear();
-        }
-        if reading != t.seen {
-            changed = true;
-            t.seen = reading;
-            if let Some(r) = s.reader.as_mut().filter(|r| r.bible.open) {
-                r.bible.quoted = t.quoted(&r.bible.place);
-            }
-        }
+    let mut changed = reading != t.seen;
+    t.seen = reading;
+    if changed && let Some(r) = s.reader.as_mut().filter(|r| r.bible.open) {
+        r.bible.quoted = t.quoted(&r.bible.place);
+    }
+    if t.asks == 0 || t.words.text != t.asked {
+        t.all.clear();
+        t.open.clear();
         t.asked = t.words.text.clone();
+        t.asks += 1;
         t.ask();
         if t.asked.trim().is_empty() {
             t.found = None;
             changed = true;
         }
+    } else if changed && (reading.done >= reading.total || t.idle.is_some_and(|at| at.elapsed() >= SEARCH_REST)) {
+        // The last progress always starts a search, because no later one can complete the answer.
+        t.ask();
     }
     let mut answered = false;
     while let Ok((ask, found)) = t.answers.try_recv() {
         if ask == t.asks {
+            t.idle = Some(Instant::now());
             t.found = found;
             hold_scroll(tx);
             t.answered = t.asked.clone();
@@ -488,5 +496,96 @@ mod tests {
         rusqlite::Connection::open(&file).unwrap().execute_batch("DROP TABLE blocks").unwrap();
         assert!(matches!(answer("sea"), Some(Found::Failed(_))));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A search whose thread is the test, so that the test selects when each answer comes.
+    struct Stage {
+        app: App,
+        asked: Receiver<(u64, String)>,
+        tell: Sender<(u64, Option<Found>)>,
+    }
+
+    impl Stage {
+        fn new(name: &str) -> Stage {
+            let home = scratch(name);
+            let mut t = TextSearch::start(&home.join("search.db"), Arc::default(), None);
+            let ((send, asked), (tell, answers)) = (channel(), channel());
+            (t.send, t.answers) = (send, answers);
+            let mut app = App::blank(home);
+            app.text = Some(t);
+            Stage { app, asked, tell }
+        }
+
+        fn text(&mut self) -> &mut TextSearch {
+            self.app.text.as_mut().unwrap()
+        }
+
+        /// The number of each search that starts.
+        fn poll(&mut self) -> Vec<u64> {
+            poll(&mut self.app, &mut Tx::default());
+            self.asked.try_iter().map(|(ask, _)| ask).collect()
+        }
+
+        fn type_words(&mut self, words: &str) -> Vec<u64> {
+            set_words(&mut self.app, words);
+            self.poll()
+        }
+
+        fn read(&mut self, done: usize) -> Vec<u64> {
+            *self.text().progress.lock().unwrap() = Progress { done, total: 12, ..Progress::default() };
+            self.poll()
+        }
+
+        /// The books on the page after an answer with this book comes.
+        fn answer(&mut self, ask: u64, book: BookId) -> Vec<BookId> {
+            self.tell.send((ask, Some(Found::Places(vec![BookHits { book, count: 1, hits: Vec::new() }])))).unwrap();
+            self.poll();
+            match &self.text().found {
+                Some(Found::Places(books)) => books.iter().map(|b| b.book).collect(),
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ribbon-text-search-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn an_answer_shows_after_the_index_gets_more_books_but_not_after_the_words_change() {
+        let mut stage = Stage::new("late");
+        let sea = stage.type_words("sea")[0];
+        assert!(stage.read(4).is_empty(), "one search at a time");
+        assert_eq!(stage.answer(sea, 1), [1]);
+        let whale = stage.type_words("whale")[0];
+        assert_eq!(stage.answer(sea, 2), [1]);
+        assert_eq!(stage.answer(whale, 3), [3]);
+    }
+
+    #[test]
+    fn the_end_of_each_run_starts_a_search_at_once_and_other_progress_waits() {
+        let mut stage = Stage::new("rest");
+        let sea = stage.type_words("sea")[0];
+        assert_eq!(stage.read(12), [sea], "the first search does not have the last books");
+        stage.answer(sea, 1);
+        assert!(stage.read(0).is_empty());
+        assert_eq!(stage.read(12), [sea], "a short run ends with the same progress as the run before it");
+        stage.answer(sea, 1);
+        assert!(stage.read(4).is_empty());
+        stage.text().idle = Instant::now().checked_sub(SEARCH_REST);
+        assert_eq!(stage.read(8), [sea]);
+    }
+
+    #[test]
+    fn the_first_start_with_a_library_can_search() {
+        let home = scratch("first");
+        for n in 0..40 {
+            let mut t = TextSearch::start(&home.join(format!("{n}.db")), Arc::default(), None);
+            t.ask();
+            assert!(t.answers.recv().is_ok(), "start {n} has no search thread");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
