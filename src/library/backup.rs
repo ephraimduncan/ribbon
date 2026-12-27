@@ -1042,12 +1042,15 @@ fn commit(lib: &Library) -> Result<bool, String> {
     }
     refuse_links(root)?;
     ignore_database(root)?;
+    // Books and covers are compressed already. By default, git compresses each one two times and compares it with the others.
+    let first = run(root, "git", &["rev-parse", "-q", "--verify", "HEAD"]).is_err();
+    let as_is: &[&str] = if first { &["-c", "core.compression=0", "-c", "core.bigFileThreshold=32k"] } else { &[] };
     // A book can move while git reads the files, and then its records have the old path.
     loop {
         let books = lib.db.book_paths().map_err(fail)?;
         export(lib)?;
         exclude_large(lib)?;
-        let added = run(root, "git", &["add", "-A"]).and_then(|_| keep_out(root));
+        let added = run(root, "git", &[as_is, &["add", "-A"]].concat()).and_then(|_| keep_out(root));
         let now: FastSet<_> = lib.db.book_paths().map_err(fail)?.into_iter().collect();
         if books.iter().all(|book| now.contains(book)) {
             added?;
