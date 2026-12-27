@@ -283,8 +283,9 @@ impl TextIndex {
         Ok(list)
     }
 
+    /// Merges the full-text index into one piece without the rows of the books that went, which slow down each search. This writes all of it again.
     pub fn optimize(&self) -> rusqlite::Result<()> {
-        self.conn.execute("INSERT INTO blocks (blocks) VALUES ('optimize')", []).map(drop)
+        self.conn.execute_batch("INSERT INTO blocks (blocks) VALUES ('optimize'); PRAGMA application_id = 0;")
     }
 
     fn head(&self, book: BookId, chapter: i64, block: i64) -> rusqlite::Result<String> {
@@ -321,20 +322,23 @@ pub fn update(index: &TextIndex, root: &Path, books: &[Listed], tell: &dyn Fn(Pr
         tx.commit()?;
     }
     let todo: Vec<&Listed> = index.missing(books)?.into_iter().filter(|listed| listed.file(root).exists()).collect();
-    if todo.is_empty() {
-        return Ok(());
-    }
+    // The file counts the books added since the last `optimize`, so that many small additions, or a build that stopped, still lead to one.
+    let mut loose = index.conn.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? as usize;
     let mut progress = Progress { total: todo.len(), ..Progress::default() };
-    tell(progress);
+    if !todo.is_empty() {
+        tell(progress);
+    }
     for some in todo.chunks(AT_ONCE) {
         let parsed = par_map(some, |listed| Some((*listed, book::open(&listed.file(root)).ok()?)));
         for (listed, book) in &parsed {
             index.add(listed, book)?;
         }
+        loose += parsed.len();
+        index.conn.execute_batch(&format!("PRAGMA application_id = {loose}"))?;
         progress.done += some.len();
         tell(progress);
     }
-    if todo.len() >= 10 {
+    if loose * 4 > books.len() {
         index.optimize()?;
     }
     Ok(())
@@ -798,6 +802,25 @@ mod tests {
         index.add(&listed(1), &book).unwrap();
         let cites = index.citing(&reference::find("John 3").unwrap()).unwrap();
         assert_eq!(cites.iter().map(|c| (c.hit.text.as_str(), c.hit.marks.len())).collect::<Vec<_>>(), [("John 3:16", 1), ("John 3:17", 1), ("For God sent not his Son to condemn.", 0), ("John 3:19", 1)]);
+    }
+
+    #[test]
+    fn a_first_build_that_stops_still_ends_in_one_piece() {
+        let root = scratch("pieces");
+        let index = TextIndex::open(&root.join("search.db")).unwrap();
+        let books: Vec<Listed> = (1..=11).map(listed).collect();
+        for book in &books {
+            std::fs::write(root.join(&book.path), "<FictionBook><body><section><p>The shepherd leads.</p></section></body></FictionBook>").unwrap();
+        }
+        let pieces = || index.conn.query_row("SELECT count(DISTINCT segid) FROM blocks_idx", [], |r| r.get::<_, i64>(0)).unwrap();
+        let stop = std::panic::AssertUnwindSafe(|| update(&index, &root, &books[..10], &|p| assert!(p.done < 10, "the app stops")));
+        assert!(std::panic::catch_unwind(stop).is_err());
+        assert!(pieces() > 1);
+        update(&index, &root, &books[..10], &|_| {}).unwrap();
+        assert_eq!(pieces(), 1);
+        update(&index, &root, &books, &|_| {}).unwrap();
+        assert_eq!(pieces(), 2);
+        assert_eq!(index.search("shepherd", 1).unwrap().len(), 11);
     }
 
     #[test]
