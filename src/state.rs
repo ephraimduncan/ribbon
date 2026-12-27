@@ -361,9 +361,14 @@ impl App {
         let from_backup = !root.join(crate::library::DB_NAME).exists() && root.join(backup::RECORDS).exists();
         match Library::open(root) {
             Ok(lib) => {
-                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(()) });
-                if let Err(e) = read {
-                    self.notice = Some(e);
+                let read = lib.sync(self.time()).and_then(|()| if from_backup { backup::import(&lib) } else { Ok(Vec::new()) });
+                match read {
+                    Ok(missing) if missing.is_empty() => {}
+                    Ok(missing) => {
+                        let books = crate::views::plural(missing.len(), "book", "books");
+                        self.notice = Some(format!("The backup has no file for {books}. Put the files in the library folder and open Ribbon again: {}", missing.join(", ")));
+                    }
+                    Err(e) => self.notice = Some(e),
                 }
                 self.table = lib.db.setting("layout").as_deref() == Some("table");
                 if let Some(zoom) = lib.db.setting("zoom").and_then(|zoom| zoom.parse::<f32>().ok()).filter(|z| z.is_finite()) {
@@ -553,7 +558,7 @@ impl App {
             }));
         }
         let books = self.data.books.iter().map(|b| Listed { id: b.id, path: b.path.clone(), size: b.size }).collect();
-        if let Some(indexer) = &mut self.indexer {
+        if let Some(indexer) = &self.indexer {
             indexer.keep(books);
         }
     }
