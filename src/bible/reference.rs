@@ -13,10 +13,12 @@ pub fn whole(text: &str) -> Option<Passage> {
 
 /// Each reference in the text, with the bytes it takes.
 pub fn all(text: &str) -> impl Iterator<Item = (Range<usize>, Passage)> + '_ {
+    // Each reference contains a figure, so none starts after the last figure.
+    let last = text.rfind(|c: char| c.is_ascii_digit()).unwrap_or(0);
     let mut from = 0;
     std::iter::from_fn(move || {
         let mut before = text[..from].chars().next_back().unwrap_or(' ');
-        for (at, c) in text[from..].char_indices() {
+        for (at, c) in text.get(from..last).unwrap_or_default().char_indices() {
             let at = from + at;
             if !before.is_alphanumeric()
                 && c.is_alphanumeric()
