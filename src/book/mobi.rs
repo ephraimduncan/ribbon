@@ -272,7 +272,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     let (body, sheets) = raw.split_at(flow.unwrap_or(raw.len()).min(raw.len()));
     let text = decode_bytes(body, file.utf8);
     let valid_utf8 = file.utf8 && matches!(text, Cow::Borrowed(_));
-    let styles = if sheets.is_empty() { html::Styles::default() } else { html::Styles::parse(&decode_bytes(sheets, file.utf8)) };
+    let styles = if kf8 { html::Styles::parse_kf8(&decode_bytes(sheets, file.utf8)) } else { html::Styles::mobi7() };
     let first = |kind: u32| file.exth(kind).next().unwrap_or_default();
     let meta = Meta {
         title: Some(first(EXTH_TITLE)).filter(|t| !t.is_empty()).unwrap_or_else(|| file.name.clone()),
@@ -300,8 +300,9 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
     };
     let usual = html::usual(read.iter().map(|(_, parsed)| parsed));
     let images = ImageStore::mobi(file.first_image, file.starts.iter().map(|&s| s as u64).collect(), bytes.len() as u64);
-    // An old file has no style sheet and indents its paragraphs, as Mobipocket did.
-    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), images, indented: !kf8 || usual.indented, ..Book::default() };
+    // Mobipocket indents each paragraph that does not say otherwise.
+    let indented = if kf8 { usual.indented } else { !mostly_flat(read.iter().flat_map(|(_, parsed)| &parsed.blocks)) };
+    let mut book = Book { meta, cover: cover.map(<[u8]>::to_vec), images, indented, ..Book::default() };
 
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for (from, mut parsed) in read {
@@ -348,6 +349,16 @@ pub fn read(bytes: Vec<u8>) -> Result<Book, String> {
         }
     }
     Ok(book)
+}
+
+/// Whether most of the text stands in paragraphs that ask for no indent.
+fn mostly_flat<'a>(blocks: impl Iterator<Item = &'a html::Block>) -> bool {
+    let (mut flat, mut all) = (0, 0);
+    for block in blocks.filter(|block| block.kind == html::Kind::Para) {
+        all += block.text.len();
+        flat += if block.unindented { block.text.len() } else { 0 };
+    }
+    2 * flat > all
 }
 
 fn decode_bytes(bytes: &[u8], utf8: bool) -> Cow<'_, str> {
@@ -515,9 +526,9 @@ fn toc_links_at(text: &str, mut toc_at: usize) -> Vec<(String, usize)> {
                     out.push((html::squash(&title), at));
                 }
             }
-            Token::Text(raw) => {
+            Token::Text(raw) | Token::Literal(raw) => {
                 if let Some((_, title)) = &mut link {
-                    title.push_str(&html_escape::decode_html_entities(raw));
+                    title.push_str(&html::decoded(raw));
                 }
             }
             _ => {}
@@ -571,6 +582,24 @@ mod tests {
         let book = read(mobi(&[&body], 0, 1252)).unwrap();
         assert_eq!(book.chapters[0].blocks[0].text, "café — go");
         assert_eq!(book.chapters[0].blocks[0].links[0].to, Some((0, 1)));
+    }
+
+    #[test]
+    fn a_link_opens_the_block_that_its_place_stands_in() {
+        let body = "<p><a filepos=0000000000>go</a></p><p>zero</p><h2><a name=\"c\"></a>Chapter</h2>It was dark.<div align=\"center\"><p>para</p>more</div><p><img recindex=\"1\"/>under it</p><mbp:pagebreak/><blockquote><p>part</p></blockquote>";
+        for (target, place) in [("<h2", (0, 2)), ("<a name", (0, 2)), ("It was", (0, 3)), ("<div", (0, 4)), ("<p>para", (0, 4)), ("more", (0, 5)), ("<p><img", (0, 6)), ("<img", (0, 6)), ("under", (0, 7)), ("<mbp", (1, 0)), ("<blockquote", (1, 0)), ("part", (1, 0))] {
+            let at = format!("filepos={:010}", body.find(target).unwrap());
+            let book = read(mobi(&[body.replacen("filepos=0000000000", &at, 1).as_bytes()], 0, 65001)).unwrap();
+            assert_eq!(book.chapters[0].blocks[0].links[0].to, Some(place), "{target}");
+        }
+    }
+
+    #[test]
+    fn an_old_book_indents_unless_its_paragraphs_say_no() {
+        let flat = "<p height=\"1em\" width=\"0pt\">A paragraph of text.</p>";
+        for (body, indented) in [(flat.to_string(), false), (format!("{flat}<p>One.</p>"), false), ("<p>A paragraph of text.</p>".into(), true), ("<p width=\"0pt\">Title</p><div>A paragraph of text.</div>".into(), true), ("<p width=\"1em\">One.</p>".into(), true)] {
+            assert_eq!(read(mobi(&[body.as_bytes()], 0, 65001)).unwrap().indented, indented, "{body}");
+        }
     }
 
     #[test]

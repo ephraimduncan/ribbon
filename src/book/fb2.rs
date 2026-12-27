@@ -1,5 +1,5 @@
 use super::html::{self, Token};
-use super::{Book, Chapter, ImageStore, Meta};
+use super::{Book, Chapter, ImageStore, Meta, place_of};
 use crate::hash::FastMap;
 use base64::Engine;
 use std::borrow::Cow;
@@ -15,10 +15,11 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let binaries = binary_offsets_from(bytes, encoding, if encoding.is_ascii_compatible() { binaries_at } else { 0 });
     let secs = sections(&source);
     let parse_section = |section: &&str| {
-        html::blocks_with(section, &html::Styles::default(), |name| match name {
+        html::fb2_blocks(section, |name| match name {
             "title" => "hgroup",
             "emphasis" => "i",
             "strong" => "b",
+            "strikethrough" => "s",
             "subtitle" => "h3",
             "v" | "text-author" | "stanza" | "poem" | "annotation" => "p",
             "epigraph" | "cite" => "blockquote",
@@ -40,14 +41,15 @@ pub fn read(bytes: &[u8]) -> Result<Book, String> {
     let mut book = Book { meta, cover, images: ImageStore::fb2(binaries), indented: true, ..Book::default() };
     let mut ids = FastMap::default();
     for parsed in parsed_sections {
+        ids.extend(parsed.anchors.into_iter().map(|(id, block)| (id, (book.chapters.len(), block))));
         if parsed.blocks.is_empty() {
             continue;
         }
-        ids.extend(parsed.anchors.into_iter().map(|(id, block)| (id, (book.chapters.len(), block))));
         book.chapters.push(Chapter { title: String::new(), blocks: parsed.blocks });
     }
+    let lengths: Vec<usize> = book.chapters.iter().map(|chapter| chapter.blocks.len()).collect();
     for link in book.chapters.iter_mut().flat_map(|c| &mut c.blocks).flat_map(|b| &mut b.links) {
-        link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).copied();
+        link.to = link.href.strip_prefix('#').and_then(|id| ids.get(id)).and_then(|&(chapter, block)| place_of(&lengths, chapter, block));
     }
     Ok(book)
 }
@@ -116,7 +118,7 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
     let mut cover = None;
     let mut path: Vec<String> = Vec::new();
     let mut person = [String::new(), String::new(), String::new()];
-    for token in html::tokens(source) {
+    for token in html::fb2_tokens(source) {
         match token {
             Token::Tag(tag) if tag.close => {
                 if matches!(tag.name.as_ref(), "author" | "translator") && path.iter().any(|p| p == "title-info") {
@@ -147,8 +149,8 @@ fn metadata(source: &str) -> (Meta, Option<String>) {
                     path.push(tag.name.into_owned());
                 }
             }
-            Token::Text(raw) => {
-                let value = html::squash(&html_escape::decode_html_entities(raw));
+            Token::Text(raw) | Token::Literal(raw) => {
+                let value = html::squash(&html::decoded(raw));
                 if value.is_empty() || !path.iter().any(|p| p == "title-info") {
                     continue;
                 }
@@ -280,6 +282,23 @@ mod tests {
         assert!(first[1].marks[0].italic);
         assert_eq!(first[2].text, "Inner");
         assert_eq!(book.chapters[1].blocks[1].kind, Kind::Break);
+    }
+
+    #[test]
+    fn a_named_style_keeps_its_words() {
+        let source = r#"<FictionBook><description><title-info><annotation><p>About <style name="title">War and Peace</style> here.</p></annotation></title-info></description>
+            <body><section><p>He read <style name="title">War <emphasis>and</emphasis> Peace</style> twice.</p></section></body></FictionBook>"#;
+        let book = read(source.as_bytes()).unwrap();
+        assert_eq!(book.meta.description, "About War and Peace here.");
+        let line = &book.chapters[0].blocks[0];
+        assert_eq!((line.text.as_str(), line.marks[0].range.clone()), ("He read War and Peace twice.", 12..15));
+    }
+
+    #[test]
+    fn an_id_after_the_last_text_of_a_section_leads_to_the_next_section() {
+        let source = r##"<FictionBook><body><section><p><a l:href="#next">On</a> <a l:href="#end">Last</a> <a l:href="#bare">Bare</a></p><p id="next"/></section><section id="bare"></section><section><p>One</p><p>Two</p><p id="end"/></section></body></FictionBook>"##;
+        let to: Vec<_> = read(source.as_bytes()).unwrap().chapters[0].blocks[0].links.iter().map(|link| link.to).collect();
+        assert_eq!(to, [Some((1, 0)), Some((1, 1)), Some((1, 0))]);
     }
 
     #[test]

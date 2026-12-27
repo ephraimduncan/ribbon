@@ -460,7 +460,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 });
             row().key(key).w(width).h(laid.height).pt(ty.line).justify_center().items_start().child(picture)
         }
-        Shape::Opening { label, title, italic, hang } => {
+        Shape::Opening { label, title, italic, struck, hang } => {
             memo(format!("blk-{key}-{chapter}-{index}"), (r.row.id, flow_rev, *p), || {
                 let placed = |words: El| match laid.align {
                     Side::Center => words.align(Align::Center),
@@ -472,7 +472,7 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                     head = head.child(placed(running_head(label, p).w_full()).h(LABEL_LINE).mb(LABEL_GAP));
                 }
                 let italic = italic.iter().map(|range| Span::new(range.start, range.end).italic()).collect();
-                let mut words = rich(title.clone(), italic).font(ty.title()).color(p.ink).w_full().wrap();
+                let mut words = rich(title.clone(), italic).strikes(struck.iter().map(|range| (range.start, range.end, None))).font(ty.title()).color(p.ink).w_full().wrap();
                 if *hang > 0.0 {
                     words = words.pl(*hang).text_indent(-*hang);
                 }
@@ -549,7 +549,8 @@ fn block(r: &Reader, p: &Palette, chapter: usize, index: usize, laid: &Laid, key
                 }
                 let found = sought.into_iter().flatten().map(|range| TextHighlight::new(composed.display_at(range.start)..composed.display_at(range.end), p.band).radius(3.0).pad(2.0).vpad(0.0).color(p.ink));
                 let bands = with(Stroke::Marker).map(|(range, h)| TextHighlight::new(range.clone(), theme::tint(h.tint).0).radius(3.0).pad(2.0).vpad(0.0).color(Palette::day().ink)).chain(found);
-                let words = words.text_highlights(bands).strikes(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1))));
+                let struck = src_block.struck.iter().map(|range| (composed.display_at(range.start), composed.display_at(range.end), None));
+                let words = words.text_highlights(bands).strikes(struck.chain(with(Stroke::Strike).map(|(range, h)| (range.start, range.end, Some(theme::tint(h.tint).1)))));
                 if heading {
                     el().key(key.clone()).w(width).pt(ty.line).child(words.key("words"))
                 } else if !laid.marker.is_empty() {
