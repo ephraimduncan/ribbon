@@ -1369,7 +1369,7 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 let app = Library::open(&root).unwrap();
-                app.shelve(&app.db.books().unwrap()[0], "Sea").unwrap();
+                app.shelve(&app.db.books().unwrap(), "Sea").unwrap();
                 fs::write(scratch.join("moved"), "").unwrap();
             });
             commit(&lib).unwrap();

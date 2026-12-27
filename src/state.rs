@@ -286,6 +286,8 @@ pub struct App {
     pub added: Vec<BookId>,
     /// What Ribbon did not add since the queue was empty, each with the reason.
     missed: Vec<(String, String)>,
+    /// If `missed` has files that are not in the message yet.
+    untold: bool,
     /// The files in the library folder that are not books of the library, with their sizes: the new ones, and those that Ribbon cannot read.
     strays: FastMap<PathBuf, u64>,
     /// When the timer of `keep_time` ends.
@@ -380,6 +382,7 @@ impl App {
             incoming_total: 0,
             added: Vec::new(),
             missed: Vec::new(),
+            untold: false,
             strays: FastMap::default(),
             wake: 0,
             notice: None,
@@ -1187,12 +1190,16 @@ impl App {
         self.incoming.extend(known.into_iter().map(|path| (path, shelf.to_string())));
     }
 
-    /// Puts all that Ribbon did not add in one message, so that a new failure does not hide the one before it.
     pub fn miss(&mut self, name: String, why: &str) {
-        self.missed.push((name, why.trim_end_matches('.').to_string()));
+        self.missed.push((name, why.to_string()));
+        self.tell_missed();
+    }
+
+    /// Puts all that Ribbon did not add in one message, so that a new failure does not hide the one before it.
+    fn tell_missed(&mut self) {
         let reasons = self.missed.chunk_by(|a, b| a.1 == b.1).map(|same| {
             let names: Vec<&str> = same.iter().map(|(name, _)| name.as_str()).collect();
-            format!("{}: {}.", names.join(", "), same[0].1)
+            format!("{}: {}.", names.join(", "), same[0].1.trim_end_matches('.'))
         });
         let list = reasons.collect::<Vec<_>>().join(" ");
         self.notice = Some(if self.missed.len() == 1 { list } else { format!("Ribbon could not add {} files. {list}", self.missed.len()) });
@@ -1206,9 +1213,16 @@ impl App {
                 self.added.push(id);
                 self.strays.remove(&path);
             }
-            Err(e) => self.miss(file_name(&path), &e),
+            // The message waits for the last book, because the window lays out all of a new text for each frame.
+            Err(e) => {
+                self.missed.push((file_name(&path), e));
+                self.untold = true;
+            }
         }
         if self.incoming.is_empty() {
+            if std::mem::take(&mut self.untold) {
+                self.tell_missed();
+            }
             self.refresh();
         }
         true
@@ -1734,7 +1748,7 @@ mod tests {
             home.join(name)
         };
         let good = file("good.fb2", BOOK);
-        let batch = [file("bad1.epub", "x"), good, file("notes.pdf", ""), file("bad2.epub", "x")];
+        let batch = [file("bad1.epub", "x"), file("notes.pdf", ""), file("bad2.epub", "x"), good];
         app.take_in(&batch);
         assert_eq!(app.incoming.len(), 3);
         while app.take_in_next() {}
