@@ -12,6 +12,11 @@ use std::sync::mpsc::{Sender, channel};
 /// Raise this when the index keeps other text or other tokens. Each library then builds its index again.
 const VERSION: i64 = 3;
 
+/// The version is in the name, so that a new version starts with a new file. SQLite can need seconds to empty a large index.
+pub fn file_name(library: u64) -> String {
+    format!("{library:016x}-{VERSION}.db")
+}
+
 /// The rowid of a block holds the id of its book in the high bits, so that the blocks of one book are one range of rowids.
 const BOOK_BITS: u32 = 24;
 
@@ -345,6 +350,7 @@ impl Indexer {
     pub fn start(file: PathBuf, root: PathBuf, tell: impl Fn(Progress) + Send + 'static) -> Indexer {
         let (ask, asked) = channel::<Vec<Listed>>();
         std::thread::spawn(move || {
+            delete_other_versions(&file);
             let mut index = None;
             let mut level = None;
             let mut away: Vec<PathBuf> = Vec::new();
@@ -371,6 +377,17 @@ impl Indexer {
     /// Asks for an index of these books. The same list runs again after a run that failed, or when the file of a book is back.
     pub fn keep(&self, books: Vec<Listed>) {
         let _ = self.ask.send(books);
+    }
+}
+
+/// Deletes the indexes that other versions of Ribbon made for the same library.
+fn delete_other_versions(file: &Path) {
+    let Some((folder, name)) = file.parent().zip(file.file_name().and_then(|name| name.to_str())) else { return };
+    let Some((library, _)) = name.split_once('-') else { return };
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(|other| other.starts_with(library) && !other.starts_with(name)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -689,6 +706,18 @@ mod tests {
         std::fs::write(root.join("b.fb2"), FB2).unwrap();
         indexer.keep(books);
         assert_eq!(end_of_run(), (5, 0), "the file of a book is back");
+    }
+
+    #[test]
+    fn only_the_other_versions_of_the_same_index_go() {
+        let folder = scratch("versions");
+        for name in ["aa.db", "aa.db-wal", "aa-2.db", "aa-3.db", "aa-3.db-wal", "aa-30.db", "bb.db", "bb-2.db"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        delete_other_versions(&folder.join("aa-3.db"));
+        let mut left: Vec<_> = std::fs::read_dir(&*folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["aa-3.db", "aa-3.db-wal", "bb-2.db", "bb.db"]);
     }
 
     #[test]
