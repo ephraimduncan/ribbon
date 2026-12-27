@@ -6,7 +6,7 @@ use crate::library::Library;
 use crate::library::backup;
 use crate::library::db::{BookId, BookRow, Db, Highlight, Named, Read, Status};
 use crate::library::search::{Context, Query, column_name, contains_ci, fold};
-use crate::library::text::{Indexer, Listed, Progress};
+use crate::library::text::{self, Indexer, Listed, Progress};
 use crate::reader::Reader;
 use crate::text_search::TextSearch;
 use crate::views::Pace;
@@ -345,7 +345,7 @@ fn keep_restoring(config: &Path, root: Option<&Path>) -> Option<()> {
 fn index_file(root: &Path) -> Option<PathBuf> {
     let mut hasher = crate::hash::FastHasher::default();
     hasher.write(root.as_os_str().as_encoded_bytes());
-    Some(rune::dirs::AppDirs::new("Ribbon")?.cache().join("search").join(format!("{:016x}.db", hasher.finish())))
+    Some(rune::dirs::AppDirs::new("Ribbon")?.cache().join("search").join(text::file_name(hasher.finish())))
 }
 
 impl App {
