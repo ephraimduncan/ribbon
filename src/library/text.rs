@@ -127,12 +127,16 @@ impl TextIndex {
                 put.execute(params![row, b.text, chapter as i64, block as i64, through as i64])?;
                 let heading = matches!(b.kind, Kind::Heading(_));
                 let mut quotation = !heading;
-                for (at, passage) in reference::all(&b.text).filter(|(at, passage)| cites_verses(&b.text[at.start..], passage)) {
-                    let alone = quotes_alone(&b.text, at.clone());
+                let cited: Vec<_> = reference::all(&b.text).filter(|(at, passage)| cites_verses(&b.text[at.start..], passage)).collect();
+                // The passages of one reference start at the same byte, and the last one ends where the reference ends.
+                for passages in cited.chunk_by(|a, b| a.0.start == b.0.start) {
+                    let alone = passages.last().is_some_and(|(at, _)| quotes_alone(&b.text, at.clone()));
                     quotation &= !alone;
                     let quote = above.filter(|_| !heading && alone);
-                    for (first, last) in passage.runs() {
-                        cite.execute(params![row, at.start as i64, at.end as i64, quote, passage.book as i64, passage.chapter, first, last])?;
+                    for (at, passage) in passages {
+                        for (first, last) in passage.runs() {
+                            cite.execute(params![row, at.start as i64, at.end as i64, quote, passage.book as i64, passage.chapter, first, last])?;
+                        }
                     }
                 }
                 above = quotation.then_some(row);
@@ -211,7 +215,8 @@ impl TextIndex {
             if !passage.verses.is_empty() && !passage.verses.iter().any(|verse| verses.contains(verse)) {
                 continue;
             }
-            let &(row, start, end, quote, _, _, chapter, block, through, ref text) = &runs[0];
+            let &(row, start, _, quote, _, _, chapter, block, through, ref text) = &runs[0];
+            let end = runs[runs.len() - 1].2;
             let book = row >> BOOK_BITS;
             let place = Place { chapter: chapter as usize, block: block as usize, offset: start };
             let found: Vec<Range<usize>> = std::iter::once(start..end).collect();
@@ -721,6 +726,22 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_to_many_chapters_is_one_citation_in_each() {
+        let (_dir, index) = index("chapters");
+        let quotation = "For all have sinned, and come short of the glory of God.";
+        let list = "Rom. 3:23; 6:23; 3:25; 8:1; 10:9; 12:1";
+        index.add(&listed(1), &book(&[("One", &[quotation, list, "Read Rom. 5:8; 5:10; 6:4 before you go on with the rest of this page."])])).unwrap();
+        let cites = |words: &str| -> Vec<(String, String, Vec<String>)> {
+            let cites = index.citing(&reference::whole(words).unwrap()).unwrap();
+            cites.iter().map(|c| (c.passage.label(), c.hit.text.clone(), marked(&c.hit).iter().map(|m| m.to_string()).collect())).collect()
+        };
+        assert_eq!(cites("Romans 3:25"), [("Romans 3:23, 25".to_string(), quotation.to_string(), vec![])]);
+        assert_eq!(cites("Romans 12:1"), [("Romans 12:1".to_string(), quotation.to_string(), vec![])]);
+        let read = cites("Romans 5:10");
+        assert_eq!((read.len(), read[0].0.as_str(), &read[0].2[..]), (1, "Romans 5:8, 10", &["Rom. 5:8; 5:10".to_string()][..]));
+    }
+
+    #[test]
     fn a_heading_has_no_quotation_and_is_none() {
         let (_dir, index) = index("headings");
         let mut book = book(&[("One", &["He went home."]), ("Two", &["John 3:16", "John 3:17", "For God sent not his Son to condemn.", "John 3:18", "John 3:19"])]);
@@ -760,8 +781,8 @@ mod tests {
     #[test]
     fn a_long_quotation_counts_for_its_first_verses() {
         let (_dir, index) = index("long");
-        index.add(&listed(1), &book(&[("One", &["Read Psalm 118:1-40, then Psalm 119:1-176 and Psalm 78:1-39, 41, 43."])])).unwrap();
-        for (chapter, last) in [(118, 40), (119, 40), (78, 41)] {
+        index.add(&listed(1), &book(&[("One", &["Read Psalm 37:1-40, then Psalm 119:1-176 and Psalm 78:1-39, 41, 43."])])).unwrap();
+        for (chapter, last) in [(37, 40), (119, 40), (78, 41)] {
             let counted = index.quoted(reference::find("Psalm 119").unwrap().book, chapter).unwrap();
             assert_eq!((counted.len(), counted.last()), (40, Some(&(last, 1))), "{chapter}");
         }
