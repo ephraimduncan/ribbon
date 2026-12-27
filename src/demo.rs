@@ -37,7 +37,7 @@ pub fn survey(folder: &Path, dump: Option<&str>) {
             count(&|b| b.align == html::Align::Center),
             count(&|b| b.align == html::Align::End),
             count(&bold),
-            count(&|b| b.text.starts_with("• ")),
+            count(&|b| b.marker > 0),
             joined(|a, b, c| a.is_lowercase() && matches!(b, '.' | '!' | '?') && c.is_uppercase()),
             joined(|a, b, c| a.is_lowercase() && b.is_lowercase() && c.is_uppercase()),
             joined(|a, b, c| a.is_alphabetic() && b.is_ascii_digit() && c.is_uppercase()),
@@ -105,11 +105,16 @@ pub fn search(folder: &Path, words: &str, book: Option<i64>) {
 
 /// Opens the library in RIBBON_LIBRARY on the page that searches the text. The search starts when setup gives the app its waker.
 /// The index goes in the cache folder of HOME, so run the scene with HOME set to a scratch folder.
+/// A copy of a library must not have its backup: the daily backup would push the copy over the real one.
 pub fn text(s: &mut App) {
     let waker = s.waker.take();
     *s = App::blank(std::env::temp_dir());
     s.waker = waker;
     let Some(root) = std::env::var_os("RIBBON_LIBRARY") else { return };
+    if crate::library::backup::is_on(Path::new(&root)) {
+        eprintln!("{} has a backup. Remove .git from a copy of the library, then run the scene again.", root.display());
+        return;
+    }
     s.open_library(Path::new(&root));
     s.go(Nav::Text);
 }
@@ -187,7 +192,7 @@ struct Quote {
 
 const QUOTES: [Quote; 7] = [
     Quote { book: "Moby-Dick", text: "Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries.", note: "Everyone ends up at the water. Compare the pulpit in chapter 8.", label: "Chapter 1, Loomings", page: 23, days_ago: 2 },
-    Quote { book: "Moby-Dick", text: "Yes, as every one knows, meditation and water are wedded for ever.", note: "", label: "Chapter 1, Loomings", page: 24, days_ago: 2 },
+    Quote { book: "Moby-Dick", text: "Yes, as everyone knows, meditation and water are wedded forever.", note: "", label: "Chapter 1, Loomings", page: 24, days_ago: 2 },
     Quote { book: "Moby-Dick", text: "It is not down in any map; true places never are.", note: "", label: "Chapter 12, Biographical", page: 86, days_ago: 12 },
     Quote { book: "Middlemarch", text: "If we had a keen vision and feeling of all ordinary human life, it would be like hearing the grass grow and the squirrel’s heart beat, and we should die of that roar which lies on the other side of silence.", note: "", label: "Chapter 20", page: 181, days_ago: 18 },
     Quote { book: "Middlemarch", text: "It is a narrow mind which cannot look at a subject from various points of view.", note: "", label: "Chapter 7", page: 62, days_ago: 23 },
@@ -197,14 +202,20 @@ const QUOTES: [Quote; 7] = [
 
 const COUNTS: [(&str, usize); 9] = [("Moby-Dick", 3), ("Middlemarch", 2), ("Meditations", 2), ("Walden", 16), ("Frankenstein", 14), ("Jane Eyre", 15), ("Heart of Darkness", 13), ("The Iliad", 12), ("Dubliners", 10)];
 
-fn scratch() -> PathBuf {
-    let home = std::env::temp_dir().join(format!("ribbon-demo-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    home
+fn home() -> PathBuf {
+    std::env::temp_dir().join(format!("ribbon-demo-{}", std::process::id()))
+}
+
+/// Removes the library of the scene. The one of first-run stays, because a script can import books into it to examine them later.
+pub fn clear() {
+    if !std::env::args().any(|arg| arg == "first-run") {
+        let _ = std::fs::remove_dir_all(home());
+    }
 }
 
 fn base() -> App {
-    let mut app = App::blank(scratch());
+    let _ = std::fs::remove_dir_all(home());
+    let mut app = App::blank(home());
     app.demo = true;
     app.now = NOW;
     app
@@ -267,6 +278,12 @@ fn read(s: &mut App, layout: Layout) -> Option<&mut Reader> {
     let book = moby(&row.title, &row.author);
     let chapter = book.toc.iter().position(|t| t.title.ends_with("Loomings"))?;
     let mut reader = Reader::new(s.lib.as_ref()?, row, book, Place { chapter, block: 0, offset: 0 }, None);
+    for mark in &mut reader.highlights {
+        if let Some((start, end)) = find(&reader.book, &mark.text) {
+            (mark.start, mark.end) = (start, end);
+        }
+    }
+    reader.highlights.sort_by_key(|h| (h.start, h.end));
     reader.look.layout = layout;
     reader.retype();
     s.screen = Screen::Reader;
@@ -274,9 +291,8 @@ fn read(s: &mut App, layout: Layout) -> Option<&mut Reader> {
     s.reader.as_mut()
 }
 
-fn find(r: &Reader, phrase: &str) -> Option<(Place, Place)> {
-    let chapter = r.place.chapter;
-    r.book.chapters[chapter].blocks.iter().enumerate().find_map(|(block, b)| {
+fn find(book: &Book, phrase: &str) -> Option<(Place, Place)> {
+    book.chapters.iter().enumerate().flat_map(|(chapter, c)| c.blocks.iter().enumerate().map(move |(block, b)| (chapter, block, b))).find_map(|(chapter, block, b)| {
         let offset = b.text.find(phrase)?;
         Some((Place { chapter, block, offset }, Place { chapter, block, offset: offset + phrase.len() }))
     })
@@ -319,13 +335,11 @@ pub fn reader_scroll(s: &mut App) {
     r.panel = Some(Panel::Contents);
     r.bar = Bar::Shown;
     r.retype();
-    if let Some((start, end)) = find(r, "Posted like silent sentinels all around the town, stand thousands upon thousands of mortal men fixed in ocean reveries.") {
-        r.highlights.push(Highlight { id: -1, start, end, note: "Everyone ends up at the water. Compare the pulpit in chapter 8.".into(), created: NOW - 2 * DAY, ..Highlight::default() });
-        r.highlights.sort_by_key(|h| (h.start, h.end));
+    if let Some(start) = r.highlights.first().map(|h| h.start) {
         r.go(Place { block: start.block - 1, offset: 0, ..start });
     }
     let chosen = "They must get just as nigh the water as they possibly can without falling in.";
-    if let Some((start, end)) = find(r, chosen) {
+    if let Some((start, end)) = find(&r.book, chosen) {
         r.picked = Some(Picked { start, end, text: chosen.into() });
     }
 }

@@ -282,6 +282,22 @@ mod tests {
         rt.frame(0.2);
     }
 
+    #[test]
+    fn space_turns_the_page_after_a_click_on_a_chapter_of_the_bible() {
+        let (dir, mut rt) = reading("bible-space", Layout::Pages);
+        rt.update(crate::bible::view::toggle);
+        open(&mut rt).bible.index = Some(crate::bible::Tab::Chapter);
+        rt.invalidate();
+        rt.frame(0.2);
+        rt.frame(0.2);
+        tap(&mut rt, "bible-cell-1");
+        assert!(matches!(open(&mut rt).bible.index, Some(crate::bible::Tab::Verse)));
+        let place = open(&mut rt).place;
+        press(&mut rt, Key::Text(" ".into()), false);
+        assert!(open(&mut rt).bible.index.is_some() && open(&mut rt).place > place);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Shows the place where the reader is, as the poll of the app does.
     fn settle(rt: &mut Runtime<App>) {
         rt.update(|s, tx| {

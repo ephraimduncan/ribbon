@@ -1,22 +1,34 @@
 use crate::book::Meta;
 use crate::book::html::{self, Token};
 use crate::library::db::BookRow;
+use crate::library::search::fold;
 use crate::state::{App, decode};
-use crate::theme::{self, Palette, RADIUS_COVER, RADIUS_SHEET, face, italic, tabular};
+use crate::theme::{self, Palette, RADIUS_CONTROL, RADIUS_COVER, RADIUS_SHEET, face, italic, tabular};
 use crate::ui;
 use crate::views;
+use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use rune::{El, Key, KeyEvent, Pixels, ScrollSpec, Waker, col, el, row, text};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 pub const APPLE_BOOKS: &str = "Apple Books";
 pub const GOODREADS: &str = "Goodreads";
 pub const OPEN_LIBRARY: &str = "Open Library";
 pub const LIBGEN: &str = "Library Genesis";
+/// The room beside the scrolled part of the dialog for the rings around its first cover.
+const RINGS: f32 = 6.0;
 /// Library Genesis mirrors come and go.
 const LIBGEN_SITE: &str = "https://libgen.li";
-const AGENT: &str = "Ribbon/0.1 (ebook reader)";
+pub const AGENT: &str = concat!("Ribbon/", env!("CARGO_PKG_VERSION"), " (ebook reader)");
+const SOURCES: [(&str, Ask); 4] = [(APPLE_BOOKS, ask_apple_books), (GOODREADS, ask_goodreads), (OPEN_LIBRARY, ask_open_library), (LIBGEN, ask_libgen)];
+/// Each source searches for this many books at a time. More would run out of open files.
+const SEARCHES: usize = 4;
+static WEB: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into());
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Match {
@@ -27,31 +39,37 @@ pub struct Match {
     pub published: String,
     pub tags: Vec<String>,
     pub series: String,
+    pub series_index: f64,
     pub description: String,
     pub cover: Option<Vec<u8>>,
 }
 
-pub enum Search {
-    Searching,
-    Found(Vec<Match>),
-    Failed(String),
-}
+type Ask = fn(&str, &str) -> Result<Vec<Match>, String>;
+type Found = (Vec<Match>, Vec<Option<Pixels>>);
+type Answer = (i64, &'static str, Result<Found, String>);
 
 pub const FIELDS: [&str; 7] = ["Title", "Author", "Translator", "Published", "Tags", "Series", "Description"];
 
 pub struct Job {
     pub book: BookRow,
-    pub search: Search,
     pub pick: usize,
     pub take: [bool; 7],
     pub take_cover: bool,
+    matches: Vec<Match>,
     covers: Vec<Option<Pixels>>,
+    /// How many sources did not answer yet.
+    waiting: usize,
+    /// The dialog showed a match of this book.
+    seen: bool,
+    failures: Vec<String>,
 }
 
 pub struct Fetch {
     pub jobs: Vec<Job>,
     pub at: usize,
-    answers: Receiver<(i64, Result<(Vec<Match>, Vec<Option<Pixels>>), String>)>,
+    /// The library did not save the last choice, and `App.notice` says why.
+    failed: bool,
+    answers: Receiver<Answer>,
 }
 
 impl Match {
@@ -62,10 +80,14 @@ impl Match {
             2 => self.translator.clone(),
             3 => self.published.clone(),
             4 => self.tags.join(", "),
-            5 => self.series.clone(),
+            5 => numbered(&self.series, self.series_index),
             _ => self.description.clone(),
         }
     }
+}
+
+fn numbered(series: &str, number: f64) -> String {
+    if !series.is_empty() && number > 0.0 { format!("{series}, {number}") } else { series.to_string() }
 }
 
 fn held(book: &BookRow, i: usize) -> String {
@@ -75,54 +97,63 @@ fn held(book: &BookRow, i: usize) -> String {
         2 => book.translator.clone(),
         3 => book.published.clone(),
         4 => book.tags.join(", "),
-        5 => book.series.clone(),
+        5 => numbered(&book.series, book.series_index),
         _ => book.description.clone(),
     }
 }
 
 impl Job {
     pub fn new(book: BookRow) -> Job {
-        Job { book, search: Search::Searching, pick: 0, take: [true; 7], take_cover: true, covers: Vec::new() }
+        Job { book, pick: 0, take: [true; 7], take_cover: true, matches: Vec::new(), covers: Vec::new(), waiting: SOURCES.len(), seen: false, failures: Vec::new() }
     }
 
     #[cfg(any(debug_assertions, test))]
     pub fn found(&mut self, matches: Vec<Match>) {
-        let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
-        self.found_decoded(matches, covers);
+        self.covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
+        self.matches = matches;
+        self.waiting = 0;
     }
 
-    fn found_decoded(&mut self, matches: Vec<Match>, covers: Vec<Option<Pixels>>) {
-        self.covers = covers;
-        self.search = Search::Found(matches);
-        self.pick = 0;
+    /// Keeps the matches in the order of `SOURCES`, but puts them last if the user saw one, so that its place stays.
+    fn hear(&mut self, source: &str, answer: Result<Found, String>) {
+        self.waiting -= 1;
+        match answer {
+            Ok((matches, covers)) => {
+                let rank = |name: &str| SOURCES.iter().position(|(source, _)| *source == name);
+                let at = if self.seen { self.matches.len() } else { self.matches.partition_point(|m| rank(m.source) < rank(source)) };
+                self.matches.splice(at..at, matches);
+                self.covers.splice(at..at, covers);
+            }
+            Err(e) => self.failures.push(format!("{source} ({e})")),
+        }
+    }
+
+    fn searching(&self) -> bool {
+        self.matches.is_empty() && self.waiting > 0
     }
 
     fn shown(&self) -> Option<&Match> {
-        match &self.search {
-            Search::Found(matches) => matches.get(self.pick),
-            _ => None,
-        }
-    }
-
-    fn count(&self) -> usize {
-        match &self.search {
-            Search::Found(matches) => matches.len(),
-            _ => 0,
-        }
+        self.matches.get(self.pick)
     }
 
     fn merged(&self) -> Option<(Meta, Option<&[u8]>)> {
         let found = self.shown()?;
         let pick = |i: usize| if self.take[i] && !found.field(i).is_empty() { found.field(i) } else { held(&self.book, i) };
         let tags = if self.take[4] && !found.tags.is_empty() { found.tags.clone() } else { self.book.tags.clone() };
+        let same = found.series.to_lowercase() == self.book.series.to_lowercase();
+        let (series, series_index) = match found.series_index {
+            _ if !self.take[5] || found.series.is_empty() => (&self.book.series, self.book.series_index),
+            0.0 if same => (&found.series, self.book.series_index),
+            number => (&found.series, number),
+        };
         let meta = Meta {
             title: pick(0),
             author: pick(1),
             translator: pick(2),
             published: pick(3),
             tags,
-            series: pick(5),
-            series_index: self.book.series_index,
+            series: series.clone(),
+            series_index,
             description: pick(6),
             language: String::new(),
         };
@@ -132,33 +163,52 @@ impl Job {
 
 impl Fetch {
     pub fn start(books: Vec<BookRow>, waker: Option<Waker>, demo: bool) -> Fetch {
-        let (send, answers) = channel();
-        for book in books.iter().filter(|_| !demo) {
-            let (send, waker, id, title, author) = (send.clone(), waker.clone(), book.id, book.title.clone(), book.author.clone());
+        let answers = search_all(if demo { &[] } else { &books }, waker, SOURCES);
+        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, failed: false, answers }
+    }
+
+    fn mark_seen(&mut self) {
+        if let Some(job) = self.jobs.get_mut(self.at) {
+            job.seen |= !job.matches.is_empty();
+        }
+    }
+}
+
+fn search_all(books: &[BookRow], waker: Option<Waker>, sources: [(&'static str, Ask); 4]) -> Receiver<Answer> {
+    let (send, answers) = channel();
+    let waiting: Vec<_> = books.iter().map(|book| (book.id, book.title.clone(), book.author.clone())).collect();
+    for (source, ask) in sources {
+        let waiting = Arc::new(Mutex::new(waiting.clone().into_iter()));
+        for _ in 0..SEARCHES.min(books.len()) {
+            let (send, waker, waiting) = (send.clone(), waker.clone(), waiting.clone());
             std::thread::spawn(move || {
-                let result = search(&title, &author).map(|matches| {
-                    let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
-                    (matches, covers)
-                });
-                let _ = send.send((id, result));
-                if let Some(wake) = waker {
-                    wake();
+                while let Some((id, title, author)) = waiting.lock().ok().and_then(|mut books| books.next()) {
+                    let search = || {
+                        let matches = ask(&title, &author)?;
+                        let covers = matches.iter().map(|m| m.cover.as_deref().and_then(decode)).collect();
+                        Ok((matches, covers))
+                    };
+                    let answer = std::panic::catch_unwind(search).unwrap_or_else(|_| Err("the search stopped".into()));
+                    if send.send((id, source, answer)).is_err() {
+                        return;
+                    }
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
                 }
             });
         }
-        Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 0, answers }
     }
+    answers
 }
 
 pub fn poll(s: &mut App) -> bool {
     let Some(fetch) = &mut s.fetch else { return false };
+    fetch.mark_seen();
     let mut changed = false;
-    while let Ok((id, answer)) = fetch.answers.try_recv() {
+    while let Ok((id, source, answer)) = fetch.answers.try_recv() {
         if let Some(job) = fetch.jobs.iter_mut().find(|j| j.book.id == id) {
-            match answer {
-                Ok((matches, covers)) => job.found_decoded(matches, covers),
-                Err(e) => job.search = Search::Failed(e),
-            }
+            job.hear(source, answer);
             changed = true;
         }
     }
@@ -182,7 +232,7 @@ fn leave(s: &mut App) {
 
 fn step_match(s: &mut App, by: isize) {
     if let Some(job) = s.fetch.as_mut().and_then(|f| f.jobs.get_mut(f.at)) {
-        let count = job.count().max(1) as isize;
+        let count = job.matches.len().max(1) as isize;
         job.pick = (job.pick as isize + by).rem_euclid(count) as usize;
     }
 }
@@ -215,24 +265,33 @@ fn next(s: &mut App) {
 }
 
 fn apply(s: &mut App, all: bool) {
-    let Some(fetch) = &s.fetch else { return };
+    let Some(fetch) = &mut s.fetch else { return };
     let chosen: Vec<&Job> = if all { fetch.jobs.iter().collect() } else { fetch.jobs.get(fetch.at).into_iter().collect() };
     let result = if let Some(lib) = &s.lib {
         lib.db.transaction(|db| chosen.into_iter().try_for_each(|job| write(db, job))).map_err(|e| e.to_string())
     } else {
         Ok(())
     };
+    let failed_before = std::mem::replace(&mut fetch.failed, result.is_err());
     if let Err(e) = result {
-        s.notice = Some(e);
+        s.notice = Some(format!("Ribbon could not save the metadata: {e}. Try again."));
+        return;
     }
-    if all {
-        for job in s.fetch.iter().flat_map(|f| &f.jobs) {
-            s.drop_cover(job.book.id);
-        }
-        leave(s);
-    } else {
-        next(s);
+    if failed_before {
+        s.notice = None;
     }
+    if !all {
+        return next(s);
+    }
+    let (searching, done) = std::mem::take(&mut fetch.jobs).into_iter().partition::<Vec<_>, _>(Job::searching);
+    (fetch.jobs, fetch.at) = (searching, 0);
+    if fetch.jobs.is_empty() {
+        s.fetch = None;
+    }
+    for job in done {
+        s.drop_cover(job.book.id);
+    }
+    s.refresh();
 }
 
 pub fn view(s: &App) -> Option<El> {
@@ -247,14 +306,15 @@ pub fn view(s: &App) -> Option<El> {
         col().w(740.0).max_h(720.0).child(heading.px(40.0).pt(28.0)).child(detail(s, fetch, job, &p))
     } else {
         let list = col().children(fetch.jobs.iter().enumerate().map(|(i, job)| {
-            let state = match &job.search {
-                Search::Searching => "searching…".to_string(),
-                Search::Failed(_) => "no answer".to_string(),
-                Search::Found(matches) if matches.is_empty() => "no match".to_string(),
-                Search::Found(matches) => views::plural(matches.len(), "match", "matches"),
+            let state = match job.matches.len() {
+                0 if job.searching() => "searching…".to_string(),
+                0 if !job.failures.is_empty() => "no answer".to_string(),
+                0 => "no match".to_string(),
+                count => views::plural(count, "match", "matches"),
             };
             ui::nav_row(format!("job-{}", job.book.id), &job.book.title, state, i == fetch.at, &p).on_press(move |s: &mut App| {
                 if let Some(fetch) = &mut s.fetch {
+                    fetch.mark_seen();
                     fetch.at = i;
                 }
             })
@@ -274,53 +334,62 @@ fn detail(s: &App, fetch: &Fetch, job: &Job, p: &Palette) -> El {
     if let Some(found) = found {
         found_here = found_here.child(covers(s, job, found, p)).child(fields(job, found, p));
     } else {
-        let words = match &job.search {
-            Search::Searching => "Searching…".to_string(),
-            Search::Failed(e) => format!("The search did not come back: {e}"),
-            Search::Found(_) => "Nothing found for this book. Edit its title or author and try again.".to_string(),
+        let words = if job.searching() {
+            "Searching…".to_string()
+        } else if job.failures.is_empty() {
+            "Nothing found for this book. Edit its title or author and try again.".to_string()
+        } else {
+            format!("Nothing found. No answer came from {}. Try again later, or edit the title or author of the book.", job.failures.join(", "))
         };
         found_here = found_here.child(text(words).font(face(13.0, 400.0, 19.0)).color(p.label).w_full().wrap());
     }
-    let found_here = found_here.scroll(ScrollSpec::default()).shrink().min_h(0.0);
+    let found_here = found_here.mx(-RINGS).px(RINGS).scroll(ScrollSpec::default()).shrink().min_h(0.0);
     let found_here = if many { found_here.grow(1.0) } else { found_here };
-    let place = if job.count() > 0 { format!("Match {} of {}", job.pick + 1, job.count()) } else { String::new() };
+    let count = job.matches.len();
+    let more = if job.waiting > 0 { ", searching…" } else { "" };
+    let place = if count > 0 { format!("Match {} of {count}{more}", job.pick + 1) } else { String::new() };
     let mut counter = row().key("match-count").h(32.0).center_y().child(text(place).font(tabular(face(13.0, 400.0, 16.0))).color(p.label));
-    if job.count() > 1 {
-        counter = counter.role("button").label("Next match").on_press(|s: &mut App| step_match(s, 1));
+    if count > 1 {
+        counter = counter.role("button").label("Next match").radius(RADIUS_CONTROL).focusable(true).focus_ring(2.0, 2.0, p.ink).on_press(|s: &mut App| step_match(s, 1));
     }
     let mut buttons = row().gap(12.0).child(ui::button("skip", "Skip", s).on_press(next));
     if found.is_some() {
         buttons = buttons.child(ui::button("apply", "Apply to this book", s).on_press(|s: &mut App| apply(s, false)));
     }
-    if many && fetch.jobs.iter().any(|j| j.count() > 0) {
+    if many && fetch.jobs.iter().any(|j| !j.matches.is_empty()) {
         buttons = buttons.child(ui::primary("apply-all", format!("Apply to all {}", fetch.jobs.len())).on_press(|s: &mut App| apply(s, true)));
     }
     col().key("match").min_h(0.0).px(40.0).pt(28.0).pb(24.0).gap(28.0)
         .child(found_here)
+        .children(s.notice.as_ref().filter(|_| fetch.failed).map(|notice| text(notice).key("fetch-notice").font(face(12.0, 400.0, 16.0)).color(theme::ribbon()).w_full().wrap()))
         .child(row().h(32.0).center_y().justify_between().child(counter).child(buttons))
 }
 
 fn covers(s: &App, job: &Job, found: &Match, p: &Palette) -> El {
     let chosen = |on: bool, frame: El| if on { frame.box_shadow(theme::ring(2.0, p.wall)).box_shadow(theme::ring(4.0, p.ink)) } else { frame };
-    let tile = |key: &'static str, picture: El, caption: &str, on: bool, take: bool| {
+    let picture = job.covers.get(job.pick).and_then(Option::as_ref);
+    let tile = |key: &'static str, picture: El, caption: &str, on: bool| {
         col().key(key).role("radio").checked(on).w(96.0).gap(10.0)
             .child(chosen(on, el().size(96.0, 144.0).radius(RADIUS_COVER).child(picture)))
             .child(text(caption).font(face(12.0, 400.0, 16.0)).color(if on { p.ink } else { p.label }))
-            .on_press(move |s: &mut App| {
-                if let Some(job) = s.fetch.as_mut().and_then(|f| f.jobs.get_mut(f.at)) {
-                    job.take_cover = take;
-                }
-            })
     };
-    let mut choices = row().gap(24.0);
-    if let Some(Some(pixels)) = job.covers.get(job.pick) {
-        let picture = el().size(96.0, 144.0).pixels_fit(pixels, rune::SurfaceFit::Fill).clip_rounded(RADIUS_COVER);
-        choices = choices.child(tile("cover-found", picture, found.source, job.take_cover, true));
-    }
+    let choice = |tile: El, take: bool| {
+        tile.focusable(true).focus_ring(2.0, 4.0, p.ink).focus_ring_radius(RADIUS_CONTROL).on_press(move |s: &mut App| {
+            if let Some(job) = s.fetch.as_mut().and_then(|f| f.jobs.get_mut(f.at)) {
+                job.take_cover = take;
+            }
+        })
+    };
     let has = job.book.has_cover;
     let mine = views::cover(s, &job.book, 96.0, 144.0, false);
-    let kept = !job.take_cover || !matches!(job.covers.get(job.pick), Some(Some(_)));
-    choices = choices.child(tile("cover-kept", mine, if has { "In your library" } else { "None in the file" }, kept, false));
+    let mine = tile("cover-kept", mine, if has { "In your library" } else { "None in the file" }, !job.take_cover || picture.is_none());
+    let mut choices = row().gap(24.0);
+    if let Some(pixels) = picture {
+        let picture = el().size(96.0, 144.0).pixels_fit(pixels, rune::SurfaceFit::Fill).clip_rounded(RADIUS_COVER);
+        choices = choices.child(choice(tile("cover-found", picture, found.source, job.take_cover), true)).child(choice(mine, false));
+    } else {
+        choices = choices.child(mine);
+    }
     col().gap(12.0).child(text("Cover").font(italic(12.0, 16.0)).color(p.label)).child(choices)
 }
 
@@ -333,101 +402,116 @@ fn fields(job: &Job, found: &Match, p: &Palette) -> El {
     let dash = |value: String| if value.is_empty() { "—".to_string() } else { value };
     let rows = FIELDS.iter().enumerate().map(|(i, name)| {
         let value = found.field(i);
-        let on = job.take[i] && !value.is_empty();
+        let empty = value.is_empty();
+        let on = job.take[i] && !empty;
         let long = *name == "Description";
-        let found_cell = if value.is_empty() {
+        let found_cell = if empty {
             text("Nothing found").font(face(13.0, 400.0, 16.0)).color(p.label)
         } else {
             text(value).font(face(13.0, 400.0, if long { 19.0 } else { 16.0 })).color(p.ink).wrap().max_lines(if long { 6 } else { 2 })
         };
-        let line = row().key(format!("field-{name}")).role("checkbox").checked(on).min_h(38.0).gap(16.0).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        let mut line = row().key(format!("field-{name}")).min_h(38.0).gap(16.0).border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
             .child(ui::checkbox(on))
             .child(text(*name).font(italic(12.0, 16.0)).color(p.label).w(88.0))
             .child(text(dash(held(&job.book, i))).font(face(13.0, 400.0, 16.0)).color(p.label).w(150.0).truncate())
-            .child(found_cell.grow(1.0).min_w(0.0))
-            .on_press(move |s: &mut App| {
+            .child(found_cell.grow(1.0).min_w(0.0));
+        if !empty {
+            line = line.role("checkbox").checked(on).focusable(true).focus_ring(2.0, 2.0, p.ink).focus_ring_radius(RADIUS_CONTROL).on_press(move |s: &mut App| {
                 if let Some(job) = s.fetch.as_mut().and_then(|f| f.jobs.get_mut(f.at)) {
                     job.take[i] = !job.take[i];
                 }
             });
+        }
         if long { line.items_start().py(10.0) } else { line.center_y() }
     });
     col().key("fields").child(head).children(rows)
 }
 
-fn search(title: &str, author: &str) -> Result<Vec<Match>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).build().into();
-    let get = |url: &str| -> Result<Vec<u8>, String> {
-        let mut answer = agent.get(url).header("User-Agent", AGENT).call().map_err(|e| e.to_string())?;
-        answer.body_mut().read_to_vec().map_err(|e| e.to_string())
-    };
-    let json = |url: &str| get(url).and_then(|body| serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()));
+fn get(url: &str) -> Result<Vec<u8>, String> {
+    let mut answer = WEB.get(url).header("User-Agent", AGENT).call().map_err(|e| e.to_string())?;
+    answer.body_mut().read_to_vec().map_err(|e| e.to_string())
+}
+
+fn json(url: &str) -> Result<Value, String> {
+    get(url).and_then(|body| serde_json::from_slice(&body).map_err(|e| e.to_string()))
+}
+
+fn ask_apple_books(title: &str, author: &str) -> Result<Vec<Match>, String> {
     let words = query(&format!("{title} {author}"));
-    let apple = || {
-        let found = json(&format!("https://itunes.apple.com/search?media=ebook&limit=8&term={words}"))?;
-        Ok(nearest(title, author, apple_books(&found)).into_iter().map(|(mut m, cover)| {
-            m.cover = cover.and_then(|url| get(&url).ok());
-            m
-        }).collect::<Vec<_>>())
-    };
-    let goodreads = || {
-        let found = json(&format!("https://www.goodreads.com/book/auto_complete?format=json&q={words}"))?;
-        Ok(nearest(title, author, goodreads(&found)).into_iter().map(|(mut m, (page, cover))| {
-            // The search answer cuts the description short. The page of the book has all of it.
-            let page = get(&format!("https://www.goodreads.com{page}")).map(|body| String::from_utf8_lossy(&body).into_owned()).unwrap_or_default();
-            (m.description, m.published) = goodreads_page(&page);
-            m.cover = cover.and_then(|url| get(&url).ok());
-            m
-        }).collect::<Vec<_>>())
-    };
-    let open = || {
-        let found = json(&format!("https://openlibrary.org/search.json?q={words}&lang=en&limit=5&fields=key,title,author_name,first_publish_year,subject,cover_i,editions,editions.title"))?;
-        Ok(nearest(title, author, open_library(&found)).into_iter().map(|(mut m, (work, cover))| {
-            m.description = json(&format!("https://openlibrary.org{work}.json")).map(|w| description(&w)).unwrap_or_default();
-            m.cover = cover.and_then(|id| get(&format!("https://covers.openlibrary.org/b/id/{id}-L.jpg")).ok());
-            m
-        }).collect::<Vec<_>>())
-    };
-    let libgen = || {
-        let url = format!("{LIBGEN_SITE}/index.php?req={words}&columns%5B%5D=t&columns%5B%5D=a&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&filesuns=all");
-        let mut answer = agent.get(&url).header("User-Agent", AGENT).header("Cookie", "covers=on").call().map_err(|e| e.to_string())?;
-        let page = answer.body_mut().read_to_string().map_err(|e| e.to_string())?;
-        Ok(nearest(title, author, self::libgen(&page)).into_iter().map(|(mut m, cover)| {
-            // The site gives a cover only to a request that comes from one of its own pages.
-            m.cover = cover.and_then(|path| {
-                let mut answer = agent.get(&format!("{LIBGEN_SITE}{path}")).header("User-Agent", AGENT).header("Referer", &format!("{LIBGEN_SITE}/")).call().ok()?;
-                answer.body_mut().read_to_vec().ok().filter(|picture| !picture.is_empty())
-            });
-            m
-        }).collect::<Vec<_>>())
-    };
-    let answers: [Result<Vec<Match>, String>; 4] = std::thread::scope(|scope| {
-        let asked = (scope.spawn(apple), scope.spawn(goodreads), scope.spawn(open), scope.spawn(libgen));
-        [asked.0.join(), asked.1.join(), asked.2.join(), asked.3.join()].map(|answer| answer.unwrap_or_else(|_| Err("the search stopped".into())))
-    });
-    if answers.iter().all(Result::is_err) {
-        let failures = [APPLE_BOOKS, GOODREADS, OPEN_LIBRARY, LIBGEN].iter().zip(&answers).map(|(source, answer)| format!("{source}: {}", answer.as_ref().err().map_or("", String::as_str)));
-        return Err(failures.collect::<Vec<_>>().join(". "));
-    }
-    Ok(answers.into_iter().flatten().flatten().collect())
+    let found = json(&format!("https://itunes.apple.com/search?media=ebook&limit=8&term={words}"))?;
+    Ok(nearest(title, author, apple_books(&found)).into_iter().map(|(mut m, cover)| {
+        m.cover = cover.and_then(|url| get(&url).ok());
+        m
+    }).collect())
+}
+
+fn ask_goodreads(title: &str, author: &str) -> Result<Vec<Match>, String> {
+    let words = query(&format!("{title} {author}"));
+    let found = json(&format!("https://www.goodreads.com/book/auto_complete?format=json&q={words}"))?;
+    Ok(nearest(title, author, goodreads(&found)).into_iter().map(|(mut m, (page, cover))| {
+        // The search answer cuts the description short. The page of the book has all of it.
+        let page = get(&format!("https://www.goodreads.com{page}")).map(|body| String::from_utf8_lossy(&body).into_owned()).unwrap_or_default();
+        (m.description, m.published) = goodreads_page(&page);
+        m.cover = cover.and_then(|url| get(&url).ok());
+        m
+    }).collect())
+}
+
+fn ask_open_library(title: &str, author: &str) -> Result<Vec<Match>, String> {
+    let words = query(&format!("{title} {author}"));
+    let found = json(&format!("https://openlibrary.org/search.json?q={words}&lang=en&limit=5&fields=key,title,author_name,first_publish_year,subject,cover_i,editions,editions.title"))?;
+    Ok(nearest(title, author, open_library(&found, title)).into_iter().map(|(mut m, (work, cover))| {
+        m.description = json(&format!("https://openlibrary.org{work}.json")).map(|w| description(&w)).unwrap_or_default();
+        m.cover = cover.and_then(|id| get(&format!("https://covers.openlibrary.org/b/id/{id}-L.jpg")).ok());
+        m
+    }).collect())
+}
+
+fn ask_libgen(title: &str, author: &str) -> Result<Vec<Match>, String> {
+    let words = query(&format!("{title} {author}"));
+    let url = format!("{LIBGEN_SITE}/index.php?req={words}&columns%5B%5D=t&columns%5B%5D=a&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&filesuns=all");
+    let mut answer = WEB.get(&url).header("User-Agent", AGENT).header("Cookie", "covers=on").call().map_err(|e| e.to_string())?;
+    let page = answer.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    Ok(nearest(title, author, libgen(&page)).into_iter().map(|(mut m, cover)| {
+        // The site gives a cover only to a request that comes from one of its own pages.
+        m.cover = cover.and_then(|path| {
+            let mut answer = WEB.get(&format!("{LIBGEN_SITE}{path}")).header("User-Agent", AGENT).header("Referer", &format!("{LIBGEN_SITE}/")).call().ok()?;
+            answer.body_mut().read_to_vec().ok().filter(|picture| !picture.is_empty())
+        });
+        m
+    }).collect())
 }
 
 fn nearest<T>(title: &str, author: &str, found: Vec<(Match, T)>) -> Vec<(Match, T)> {
-    let words = |text: &str| -> BTreeSet<String> { text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
-    let (asked, by) = (words(title), words(author));
+    let (asked, by) = (word_set(title), word_set(author));
     let mut near: Vec<(usize, (Match, T))> = found.into_iter().filter_map(|(m, rest)| {
-        let (got, written) = (words(&m.title), words(&m.author));
-        let titles = !got.is_empty() && (asked.is_subset(&got) || got.is_subset(&asked));
+        let (got, written) = (word_set(&m.title), word_set(&m.author));
         let authors = by.is_empty() || written.is_empty() || !by.is_disjoint(&written);
-        (titles && authors).then(|| (asked.symmetric_difference(&got).count(), (m, rest)))
+        (agree(&asked, &got) && authors).then(|| (asked.symmetric_difference(&got).count(), (m, rest)))
     }).collect();
     near.sort_by_key(|(apart, _)| *apart);
     near.into_iter().take(2).map(|(_, found)| found).collect()
 }
 
-pub(crate) fn query(words: &str) -> String {
-    let plain: String = words.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-    plain.split_whitespace().map(|w| w.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()).collect::<Vec<_>>().join("+")
+fn agree(asked: &BTreeSet<String>, got: &BTreeSet<String>) -> bool {
+    !got.is_empty() && (asked.is_subset(got) || got.is_subset(asked))
+}
+
+fn word_set(text: &str) -> BTreeSet<String> {
+    words(&fold(text)).map(String::from).collect()
+}
+
+/// Thai and Hindi words have marks that are not letters, and Sinhala words also have joiners.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let kinds = CodePointMapData::<GeneralCategory>::new();
+    let inside = move |c: char| c.is_alphanumeric() || c == '\u{200d}' || GeneralCategoryGroup::Mark.contains(kinds.get(c));
+    text.split(move |c| !inside(c)).filter(|word| word.contains(char::is_alphanumeric))
+}
+
+pub(crate) fn query(text: &str) -> String {
+    let text = ComposingNormalizerBorrowed::new_nfc().normalize(text);
+    let escape = |word: &str| word.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    words(&text).map(escape).collect::<Vec<_>>().join("+")
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -460,12 +544,16 @@ fn goodreads(found: &Value) -> Vec<(Match, (String, Option<String>))> {
     found.as_array().into_iter().flatten().map(|book| {
         let (full, bare) = (book["title"].as_str().unwrap_or_default(), book["bookTitleBare"].as_str().unwrap_or_default());
         // "Barchester Towers (Chronicles of Barsetshire, #2)": the series follows the bare title.
-        let series = full.strip_prefix(bare).and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')).map(|series| series.split(", #").next().unwrap_or(series));
+        let series = full.strip_prefix(bare).and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')')).unwrap_or_default();
+        let (series, number) = series.split_once(", #").unwrap_or((series, ""));
+        // A book in two series has "(One, #2; Two, #5)".
+        let number = number.split(';').next().and_then(|n| n.trim().parse::<f64>().ok()).filter(|n| n.is_finite() && *n > 0.0);
         let m = Match {
             source: GOODREADS,
             title: bare.to_string(),
             author: book["author"]["name"].as_str().unwrap_or_default().to_string(),
-            series: series.unwrap_or_default().to_string(),
+            series: series.to_string(),
+            series_index: number.unwrap_or_default(),
             ..Match::default()
         };
         // The address names a thumbnail's size between "._" and "_.". Without it the cover is whole.
@@ -520,7 +608,7 @@ fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
             },
             Token::Text(text) | Token::Literal(text) if in_cell && aside == 0 => {
                 if let Some(cell) = cells.last_mut() {
-                    cell.push_str(&html_escape::decode_html_entities(text));
+                    cell.push_str(&html::decoded(text));
                 }
             }
             Token::Text(_) | Token::Literal(_) => {}
@@ -529,16 +617,18 @@ fn libgen(page: &str) -> Vec<(Match, Option<String>)> {
     out
 }
 
-fn open_library(found: &Value) -> Vec<(Match, (String, Option<u64>))> {
+fn open_library(found: &Value, asked: &str) -> Vec<(Match, (String, Option<u64>))> {
+    let asked = word_set(asked);
     found["docs"].as_array().into_iter().flatten().map(|doc| {
         let mut tags = strings(&doc["subject"]);
         // Open Library lists dozens of subjects; the short plain ones read as tags.
         tags.retain(|t| t.len() <= 24 && !t.contains(':') && !t.contains('/') && !t.contains('_'));
         tags.truncate(4);
+        // A work has its first title. The edition can have the title of the book, or one in some other language.
+        let edition = doc["editions"]["docs"][0]["title"].as_str().filter(|title| agree(&asked, &word_set(title)));
         let m = Match {
             source: OPEN_LIBRARY,
-            // A work is filed under its first title; the edition in the asked language has the one to show.
-            title: doc["editions"]["docs"][0]["title"].as_str().or(doc["title"].as_str()).unwrap_or_default().to_string(),
+            title: edition.or(doc["title"].as_str()).unwrap_or_default().to_string(),
             author: strings(&doc["author_name"]).join(", "),
             published: doc["first_publish_year"].as_u64().map(|y| y.to_string()).unwrap_or_default(),
             tags,
@@ -561,10 +651,11 @@ mod tests {
     #[test]
     fn reads_an_open_library_answer() {
         let answer: Value = serde_json::from_str(r#"{"docs":[{"author_name":["Leo Tolstoy"],"cover_i":2560652,"first_publish_year":1876,"key":"/works/OL267096W","title":"Анна Каренина","editions":{"docs":[{"title":"Anna Karenina"}]},"subject":["Fiction","Adultery","nyt:paperback=2010","FICTION / Classics","Russia","Love stories","Drama"]}]}"#).unwrap();
-        let (m, (work, cover)) = open_library(&answer).remove(0);
+        let (m, (work, cover)) = open_library(&answer, "Anna Karenina").remove(0);
         assert_eq!((m.title.as_str(), m.author.as_str(), m.published.as_str()), ("Anna Karenina", "Leo Tolstoy", "1876"));
         assert_eq!(m.tags, ["Fiction", "Adultery", "Russia", "Love stories"]);
         assert_eq!((work.as_str(), cover), ("/works/OL267096W", Some(2560652)));
+        assert_eq!(open_library(&answer, "Анна Каренина")[0].0.title, "Анна Каренина");
         assert_eq!(description(&serde_json::json!({"description": {"type": "/type/text", "value": "*A married* woman.\n----------\nSee also"}})), "A married woman.");
         assert_eq!(description(&serde_json::json!({"description": "Plain."})), "Plain.");
     }
@@ -586,7 +677,12 @@ mod tests {
             {"title": "Frugality", "bookTitleBare": "Frugality", "author": {"name": "Dag Heward-Mills"}, "bookUrl": "/book/show/33891784", "imageUrl": "https://i.test/nophoto/book/111x148._SX50_.png"},
         ]);
         let found = goodreads(&answer);
-        assert_eq!((found[0].0.title.as_str(), found[0].0.series.as_str()), ("Barchester Towers", "Chronicles of Barsetshire"));
+        assert_eq!((found[0].0.title.as_str(), found[0].0.series.as_str(), found[0].0.series_index), ("Barchester Towers", "Chronicles of Barsetshire", 2.0));
+        for (series, name, number) in [("One, #1.5", "One", 1.5), ("One, #1-3", "One", 0.0), ("One", "One", 0.0), ("One, #2; Two, #5", "One", 2.0), ("One, #inf", "One", 0.0), ("One, #-1", "One", 0.0)] {
+            let answer = serde_json::json!([{"title": format!("A ({series})"), "bookTitleBare": "A"}]);
+            let (m, _) = goodreads(&answer).remove(0);
+            assert_eq!((m.series.as_str(), m.series_index), (name, number), "{series}");
+        }
         assert_eq!(found[0].1, ("/book/show/125321".to_string(), Some("https://i.test/books/1l/125321.jpg".to_string())));
         assert_eq!((found[1].0.series.as_str(), &found[1].1.1), ("", &None));
         let page = r#"{"Contributor:1":{"name":"A","description":"The author."},"Book:2":{"title":"Frugality","titleComplete":"Frugality","description":"An \"old\" principle.\u003cbr /\u003eIt works.","details":{"publicationTime":852105600000}}}"#;
@@ -616,6 +712,10 @@ mod tests {
         let near: Vec<String> = nearest("The Art of Shepherding", "Dag Heward-Mills", found).into_iter().map(|(m, ())| m.title).collect();
         assert_eq!(near, ["The Art Of Shepherding", "The Art of Shepherding: A Manual"]);
         assert_eq!(nearest("Moby-Dick; or, The Whale", "", vec![book("Moby Dick", "Herman Melville")]).len(), 1);
+        for (title, author, other) in [("Les Miserables", "Victor Hugo", "Les Misérables"), ("Les Mise\u{301}rables", "Victor Hugo", "Les Misérables"), ("Wuthering Heights", "Bronte", "Wuthering Heights")] {
+            assert_eq!(nearest(title, author, vec![book(other, "Victor Hugo"), book(other, "Emily Brontë")]).len(), 1, "{title}");
+        }
+        assert_eq!(nearest("ข้างหลังภาพ", "", vec![book("ข้าง", "")]).len(), 0);
     }
 
     #[test]
@@ -630,8 +730,159 @@ mod tests {
     }
 
     #[test]
+    fn a_series_brings_its_own_number() {
+        let merged = |held: (&str, f64), found: (&str, f64), take: bool| {
+            let mut job = Job::new(BookRow { series: held.0.into(), series_index: held.1, ..BookRow::default() });
+            job.found(vec![Match { series: found.0.into(), series_index: found.1, ..Match::default() }]);
+            job.take[5] = take;
+            let (meta, _) = job.merged().unwrap();
+            (meta.series, meta.series_index)
+        };
+        let is = |series: &str, number: f64| (series.to_string(), number);
+        assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 2.0), true), is("Barsetshire", 2.0));
+        assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 0.0), true), is("Barsetshire", 0.0));
+        assert_eq!(merged(("Barsetshire", 2.0), ("Barsetshire", 0.0), true), is("Barsetshire", 2.0));
+        assert_eq!(merged(("émile zola", 2.0), ("Émile Zola", 0.0), true), is("Émile Zola", 2.0));
+        assert_eq!(merged(("Penguin", 12.0), ("", 0.0), true), is("Penguin", 12.0));
+        assert_eq!(merged(("Penguin", 12.0), ("Barsetshire", 2.0), false), is("Penguin", 12.0));
+    }
+
+    #[test]
+    fn each_source_adds_its_matches() {
+        let titled = |title: &str| Ok((vec![Match { title: title.into(), ..Match::default() }], vec![None]));
+        let none = || Ok((Vec::new(), Vec::new()));
+        let mut job = Job::new(BookRow::default());
+        job.hear(OPEN_LIBRARY, none());
+        assert!(job.searching());
+        job.hear(APPLE_BOOKS, Ok((vec![Match::default(); 2], vec![None; 2])));
+        job.pick = 1;
+        job.hear(GOODREADS, titled("late"));
+        job.hear(LIBGEN, Err("down".into()));
+        assert_eq!((job.pick, job.matches.len(), job.covers.len(), job.waiting), (1, 3, 3, 0));
+
+        for (seen, order) in [(false, [APPLE_BOOKS, GOODREADS, LIBGEN]), (true, [LIBGEN, GOODREADS, APPLE_BOOKS])] {
+            let mut job = Job::new(BookRow::default());
+            for source in [LIBGEN, GOODREADS, APPLE_BOOKS] {
+                job.hear(source, Ok((vec![Match { source, ..Match::default() }], vec![None])));
+                job.seen = seen;
+            }
+            assert_eq!(job.matches.iter().map(|m| m.source).collect::<Vec<_>>(), order);
+        }
+
+        let mut job = Job::new(BookRow::default());
+        for (source, answer) in [(APPLE_BOOKS, none()), (GOODREADS, Err("down".into())), (OPEN_LIBRARY, none()), (LIBGEN, Err("down".into()))] {
+            assert!(job.searching());
+            job.hear(source, answer);
+        }
+        assert!(!job.searching());
+        assert_eq!(job.failures, ["Goodreads (down)", "Library Genesis (down)"]);
+    }
+
+    #[test]
+    fn a_few_searches_run_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+        let four = |ask: Ask| SOURCES.map(|(source, _)| (source, ask));
+        let books: Vec<BookRow> = (0..40).map(|id| BookRow { id, ..BookRow::default() }).collect();
+        let answers = search_all(&books, None, four(|_, _| {
+            MOST.fetch_max(NOW.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            NOW.fetch_sub(1, SeqCst);
+            Ok(Vec::new())
+        }));
+        let mut asked: Vec<(i64, &str)> = answers.iter().map(|(id, source, _)| (id, source)).collect();
+        asked.sort();
+        asked.dedup();
+        assert_eq!(asked.len(), 160);
+        assert!((2..=4 * SEARCHES).contains(&MOST.load(SeqCst)));
+
+        drop(search_all(&books, None, four(|_, _| {
+            CLOSED.fetch_add(1, SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(Vec::new())
+        })));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(CLOSED.load(SeqCst) < 160);
+    }
+
+    #[test]
+    fn a_slow_source_holds_back_no_other() {
+        let mut sources = SOURCES.map(|(source, _)| (source, (|_, _| Ok(vec![Match::default()])) as Ask));
+        sources[1].1 = |_, _| panic!("a page that Ribbon cannot read");
+        sources[3].1 = |_, _| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(Vec::new())
+        };
+        let books: Vec<BookRow> = (0..10).map(|id| BookRow { id, ..BookRow::default() }).collect();
+        let answers = search_all(&books, None, sources);
+        for _ in 0..30 {
+            let (_, source, answer) = answers.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(answer.is_err(), source == GOODREADS);
+        }
+    }
+
+    #[test]
+    fn apply_keeps_the_books_that_it_did_not_save() {
+        let root = std::env::temp_dir().join(format!("ribbon-check-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::blank(root.clone());
+        let lib = crate::library::Library::open(&root.join("Books")).unwrap();
+        for title in ["one", "two", "three"] {
+            lib.db.add_book(&format!("{title}.epub"), "epub", &Meta { title: title.into(), ..Meta::default() }, (1, 1), None, 0).unwrap();
+        }
+        let books = lib.db.books().unwrap();
+        let id = |title: &str| books.iter().find(|b| b.title == title).unwrap().id;
+        let (one, two, three) = (id("one"), id("two"), id("three"));
+        app.lib = Some(lib);
+        app.refresh();
+        let (send, answers) = channel();
+        app.fetch = Some(Fetch { jobs: books.into_iter().map(Job::new).collect(), at: 1, failed: false, answers });
+        let titled = |title: &str| Ok((vec![Match { title: title.into(), ..Match::default() }], vec![None]));
+
+        send.send((one, APPLE_BOOKS, titled("New one"))).unwrap();
+        assert!(poll(&mut app));
+        let disk = rusqlite::Connection::open(root.join("Books").join(crate::library::DB_NAME)).unwrap();
+        disk.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON books BEGIN SELECT RAISE(ABORT, 'disk is full'); END;").unwrap();
+        app.fetch.as_mut().unwrap().jobs.iter_mut().for_each(|job| job.take[1] = false);
+        for all in [false, true] {
+            app.fetch.as_mut().unwrap().at = 0;
+            apply(&mut app, all);
+            let jobs = &app.fetch.as_ref().unwrap().jobs;
+            assert!(jobs.len() == 3 && jobs.iter().all(|job| !job.take[1]));
+            assert!(app.notice.as_ref().is_some_and(|notice| notice.contains("disk is full")));
+        }
+        disk.execute_batch("DROP TRIGGER full;").unwrap();
+        apply(&mut app, true);
+        assert_eq!(app.notice.replace("Two books have no file.".into()), None);
+        assert!(app.data.books.iter().any(|b| b.title == "New one"));
+        let fetch = app.fetch.as_ref().expect("the dialog stays open");
+        assert_eq!((fetch.jobs.len(), fetch.at), (2, 0));
+
+        send.send((two, APPLE_BOOKS, titled("New two"))).unwrap();
+        assert!(poll(&mut app));
+        apply(&mut app, true);
+        for (source, _) in SOURCES {
+            send.send((three, source, Err("no".into()))).unwrap();
+        }
+        assert!(poll(&mut app));
+        apply(&mut app, true);
+        assert!(app.fetch.is_none() && app.notice.is_some());
+        let mut titles: Vec<&str> = app.data.books.iter().map(|b| b.title.as_str()).collect();
+        titles.sort();
+        assert_eq!(titles, ["New one", "New two", "three"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn queries_keep_letters_of_any_script() {
         assert_eq!(query("Anna Karenina: Tolstoy, Leo"), "Anna+Karenina+Tolstoy+Leo");
         assert_eq!(query("Brontë"), "Bront%C3%AB");
+        assert_eq!(query("Bronte\u{308}"), "Bront%C3%AB");
+        assert_eq!(query("I ❤\u{fe0f} Books"), "I+Books");
+        for title in ["ข้างหลังภาพ", "เด็ก", "सत्य के प्रयोग", "ශ්\u{200d}රී ලංකා"] {
+            assert_eq!(query(title).split('+').count(), title.split(' ').count(), "{title}");
+        }
     }
 }

@@ -103,7 +103,7 @@ Ribbon counts the time from one move through a book to the next, and the words t
 
 ## Backup
 
-**Back up to GitHub…** at the foot of the sidebar makes a private repository on your GitHub account. It uses the `gh` tool, which must be installed and signed in. The repository holds the book files, the covers and `library.json`: the metadata, the highlights, the notes, the bookmarks, the reading positions and the statistics. After that, Ribbon commits and pushes the library one time each day. A press on **Backup** in the sidebar does it immediately. A file larger than 95 MB stays out of the backup, because GitHub refuses it.
+**Backup** at the foot of the sidebar makes a private repository on your GitHub account. It uses the `gh` tool, which must be installed and signed in. The repository holds the book files, the covers and `library.json`: the metadata, the highlights, the notes, the bookmarks, the reading positions and the statistics. After that, Ribbon commits and pushes the library one time each day. Another press on **Backup** does it immediately. A file larger than 95 MB stays out of the backup, because GitHub refuses it.
 
 On a new machine, use **Restore a backup from GitHub…** on the first screen. You can also clone the repository and choose its folder as the library.
 
